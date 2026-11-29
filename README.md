@@ -58,6 +58,12 @@ LEPTRIS_LIB_PATH=build-shared/src cargo test
 On macOS you may also need `DYLD_LIBRARY_PATH` pointing at the same
 directory when running the test binaries.
 
+On Windows (MSVC) no runtime search-path flag is emitted — `-Wl,-rpath`
+is GNU-ld syntax that `link.exe` rejects. Place `libleptris.dll`
+beside the executable or add the engine build directory to `PATH`;
+the build script records the directory in the crate's
+`LEPTRIS_LIB_DIR` environment variable either way.
+
 ## The descriptor layout gate
 
 `leptris-descriptor` mirrors the `#[repr(C)]` layout of the engine's

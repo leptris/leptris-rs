@@ -63,7 +63,19 @@ fn main() {
         println!("cargo:rustc-link-lib=dylib={name}");
         // Let test binaries find the dylib at run time without
         // requiring DYLD_LIBRARY_PATH.
-        println!("cargo:rustc-link-arg=-Wl,-rpath,{}", dir.display());
+        // #88: `-Wl,-rpath` is GNU-ld wrapper syntax. MSVC's link.exe
+        // rejects it outright, which broke every LEPTRIS_LIB_PATH
+        // build on the windows-msvc toolchain. Guard on the target
+        // env so msvc skips it (windows has no runtime search-path
+        // flag — the loader finds libleptris.dll beside the exe or on
+        // PATH; LEPTRIS_LIB_DIR below still records the directory for
+        // consumers). CARGO_CFG_TARGET_ENV is "gnu"/"musl" on Linux
+        // and "unix" on macOS, so every existing unix target keeps
+        // the exact same directives.
+        let is_msvc = env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc");
+        if !is_msvc {
+            println!("cargo:rustc-link-arg=-Wl,-rpath,{}", dir.display());
+        }
         println!("cargo:rustc-env=LEPTRIS_LIB_DIR={}", dir.display());
         return;
     }
