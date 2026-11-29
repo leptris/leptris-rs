@@ -62,6 +62,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - The parent face (the live-face siblings ride it) by @[object]
 
+### Fixed
+
+- Guard -Wl,-rpath by target env - msvc links ([#88](https://github.com/leptris/leptris-rs/pull/88)) by @[object]
+
 ## [1.6.2] - 2026-11-02
 
 ### Added
