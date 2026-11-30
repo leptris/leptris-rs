@@ -280,23 +280,14 @@ static void wdt(void) {
 char* g_environ_null[1] = { 0 };
 char** environ = g_environ_null;
 
-/* slice-1 stub: XSD pattern facets ride the RNG regex engine, whose
- * utf8proc dependency is not in this build. Permissive match keeps
- * patterned types valid; tightening arrives with the utf8proc bundle
- * (issue #1900 scope question 3). */
-int rng_regex_matches(const char* pat, const char* s) {
-    (void)pat; (void)s;
-    return 1;
-}
-
-/* 1.9.403 rides: the XSD compile now validates pattern facets at
- * schema-compile time (leptris#1936) through rng_regex_supported.
- * Same permissive stub contract as matches: the wasm build's
- * engine subset excludes /rng/, and patterned types stay valid. */
-int rng_regex_supported(const char* pat) {
-    (void)pat;
-    return 1;
-}
+/* The slice-1 permissive rng_regex_matches/rng_regex_supported stubs
+ * are RETIRED: rng_regex.c compiles into the wasm face since the
+ * engine #2184 dialect split (its utf8proc dependency is optional —
+ * the no-utf8proc path refuses \p{} escapes loudly, identical to the
+ * native no-utf8proc build). The stubs became duplicate symbols the
+ * moment rng_regex.o joined the archive, and the engine had already
+ * moved the XSD pattern lanes onto the _dialect entry points, which
+ * the stubs never covered — that is what broke the wasm link. */
 
 char* getenv(const char* name) {
     (void)name;
