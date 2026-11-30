@@ -194,6 +194,30 @@ extern "C" {
         flags: c_int,
     ) -> *mut c_char;
 
+    /* ---- HTML faces (leptris/html.h — rs#91). Both engines share
+     * the tolerant tokenizer and the one DOM; leptris_parse_html_string
+     * is the WHATWG-conformant entry (full implied-head set, foster
+     * parenting, adoption agency), leptris_parse_html4_string the
+     * libxml2/Nokogiri compatibility lane (leading script/style stay
+     * in body, no implied tbody). The flags entry rides the engine's
+     * per-call parse options (leptris#1771 — the parse-lint bit). */
+    pub fn leptris_parse_html_string(
+        html: *const c_char,
+        len: usize,
+        status: *mut LeptrisStatus,
+    ) -> *mut LeptrisDocument;
+    pub fn leptris_parse_html4_string(
+        html: *const c_char,
+        len: usize,
+        status: *mut LeptrisStatus,
+    ) -> *mut LeptrisDocument;
+    pub fn leptris_parse_html_string_flags(
+        buf: *const c_char,
+        len: usize,
+        flags: c_int,
+        status: *mut LeptrisStatus,
+    ) -> *mut LeptrisDocument;
+
     /* XSD (leptris#1900 wasm face; the full mirror lives in the
      * hand-maintained surface above once native wrappers adopt it). */
     pub fn leptris_xsd_compile(
@@ -239,11 +263,6 @@ extern "C" {
         count: usize,
         status: *mut LeptrisStatus,
     ) -> *mut LeptrisXsdSchema;
-    pub fn leptris_parse_html_string(
-        html: *const c_char,
-        len: usize,
-        status: *mut LeptrisStatus,
-    ) -> *mut LeptrisDocument;
     pub fn leptris_capabilities() -> LeptrisCapabilities;
 
     /* Errors */

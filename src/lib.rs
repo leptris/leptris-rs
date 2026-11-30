@@ -13,6 +13,17 @@
 //! assert_eq!(hits.element(0).unwrap().text(), Some("hello"));
 //! ```
 //!
+//! HTML parses through the same DOM — [`Document::parse_html`] rides
+//! the WHATWG-conformant engine, [`Document::parse_html4`] the
+//! libxml2/Nokogiri compatibility lane:
+//!
+//! ```no_run
+//! use leptris::Document;
+//!
+//! let doc = Document::parse_html(b"<ul><li>one<li>two</ul>").unwrap();
+//! assert_eq!(doc.xpath("//li").unwrap().len(), 2);
+//! ```
+//!
 //! The C library is resolved at link time: set `LEPTRIS_LIB_PATH`
 //! (see `build.rs`) or install libleptris on the library path.
 
@@ -157,6 +168,55 @@ impl Document {
         let mut status: i32 = ffi::LEPTRIS_OK;
         let raw = unsafe {
             ffi::leptris_parse_string(xml.as_ptr() as *const c_char, xml.len(), &mut status)
+        };
+        if raw.is_null() {
+            return Err(Error::from_status(status));
+        }
+        Ok(Document { raw })
+    }
+
+    /// Parse HTML through the WHATWG-conformant engine (rs#91; the
+    /// same entry the C/Python/Ruby/JS bindings expose).
+    ///
+    /// Tolerant HTML parse into the standard DOM: implied end tags
+    /// (`p`/`li`/`td`/`tr`/...), void elements, raw-text
+    /// `<script>`/`<style>`, minimized + unquoted attribute values,
+    /// case-insensitive tag/attribute names, and the HTML
+    /// named-entity table. The WHATWG implied-head set lifts leading
+    /// `title`/`script`/`style`/... into the synthesized head, and
+    /// the document always carries the `<html><head/><body>` shape.
+    /// Malformed input never fails the parse — it degrades to text;
+    /// an empty input still yields the synthesized shape. The result
+    /// serializes (HTML method) and queries (XPath/XSLT) like any
+    /// libleptris document.
+    ///
+    /// The bytes must be valid UTF-8 (same contract as
+    /// [`Document::parse`]).
+    pub fn parse_html(html: &[u8]) -> Result<Document> {
+        let mut status: i32 = ffi::LEPTRIS_OK;
+        let raw = unsafe {
+            ffi::leptris_parse_html_string(html.as_ptr() as *const c_char, html.len(), &mut status)
+        };
+        if raw.is_null() {
+            return Err(Error::from_status(status));
+        }
+        Ok(Document { raw })
+    }
+
+    /// Parse HTML through the libxml2/Nokogiri compatibility engine:
+    /// the identical tolerant tokenizer and Nokogiri document shape
+    /// (`<html><body>...</body></html>` — no empty head), except
+    /// leading `script`/`style` stay in `body` (title/meta/link/base
+    /// still lift into the implied head) and table rows keep no
+    /// implied `<tbody>`. The lane bindings that must match Nokogiri
+    /// byte-for-byte pin.
+    ///
+    /// Memory and error contracts are identical to
+    /// [`Document::parse_html`].
+    pub fn parse_html4(html: &[u8]) -> Result<Document> {
+        let mut status: i32 = ffi::LEPTRIS_OK;
+        let raw = unsafe {
+            ffi::leptris_parse_html4_string(html.as_ptr() as *const c_char, html.len(), &mut status)
         };
         if raw.is_null() {
             return Err(Error::from_status(status));

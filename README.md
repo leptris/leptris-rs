@@ -15,7 +15,7 @@ many binding repositories, each with its own CI and releases.
 
 | Crate | Purpose |
 |---|---|
-| `leptris` | Safe wrapper over the engine's public C API: documents, elements, XPath/XQuery evaluation, serialization. `build.rs` links the engine through the `LEPTRIS_LIB_PATH` environment variable. |
+| `leptris` | Safe wrapper over the engine's public C API: documents (XML parse, plus the HTML faces — `Document::parse_html` for the WHATWG engine and `Document::parse_html4` for the libxml2/Nokogiri compatibility lane), elements, XPath/XQuery evaluation, serialization. `build.rs` links the engine through the `LEPTRIS_LIB_PATH` environment variable. |
 | `leptris-descriptor` | `no_std` `#[repr(C)]` mirror of the engine's `src/include/leptris/descriptor.h` ABI descriptors. With the `link` feature it calls the engine directly and checks its layouts against the engine's own introspection. |
 
 ## Mapping to the C engine
