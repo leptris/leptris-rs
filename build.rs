@@ -137,16 +137,32 @@ fn build_wasm() {
     }
     // The same exclusions the probe validated: encoding conversion,
     // utf8proc, and the arch SIMD TUs (scalar dispatch serves).
+    // The RNG subsystem stays out of the wasm face EXCEPT
+    // rng_regex.c: engine #2184 ("the pattern-facet dash laws split
+    // by dialect") wired the XSD pattern facets to its dialect entry
+    // points (rng_regex_supported_dialect / rng_regex_matches_dialect),
+    // so the blanket /rng/ exclusion broke the wasm link with
+    // undefined symbols. The matcher is freestanding-safe — calloc/
+    // free/ctype only, no utf8proc/iconv (the \p{} category escapes
+    // fail loudly without utf8proc, identical to the native
+    // no-utf8proc build) — and does not reference rng/parse.c,
+    // rng/validate.c, or rng_public.c.
     let engine_src = src_root.join("src/leptris");
     let mut files: Vec<PathBuf> = Vec::new();
     collect_c(&engine_src, &mut files);
     files.retain(|f| {
         let p = f.to_string_lossy();
-        !(p.contains("encoding/encoding.c")
+        if p.contains("encoding/encoding.c")
             || p.contains("unicode/unicode.c")
             || p.contains("simd_text_avx2.c")
             || p.contains("simd_text_neon.c")
-            || p.contains("/rng/"))
+        {
+            return false;
+        }
+        if p.contains("/rng/") {
+            return p.contains("rng_regex.c");
+        }
+        true
     });
     for f in &files {
         build.file(f);
