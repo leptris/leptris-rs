@@ -71,6 +71,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Ride rng_regex.c - the #2184 dialect split broke the wasm link by @[object]
 - Guard -Wl,-rpath by target env - msvc links ([#88](https://github.com/leptris/leptris-rs/pull/88)) by @[object]
 
+### Added
+
+- The HTML faces - Document::parse_html (WHATWG engine) + parse_html4 (Nokogiri lane) ([#91](https://github.com/leptris/leptris-rs/pull/91)) by @[object]
+
+### Fixed
+
+- Ride rng_regex.c - the #2184 dialect split broke the wasm link by @[object]
+- Guard -Wl,-rpath by target env - msvc links ([#88](https://github.com/leptris/leptris-rs/pull/88)) by @[object]
+
+### Other
+
+- Release v1.10.0 by @[object]
+
 ## [1.6.2] - 2026-11-02
 
 ### Added
