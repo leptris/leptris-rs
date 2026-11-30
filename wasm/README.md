@@ -12,11 +12,14 @@ unpack):
     ENGINE=~/src/leptris/wt/1874-ns-bulk ./build_probe.sh
     node run11.js
 
-Excluded from the wasm build (slice-1 scope): iconv, utf8proc/unicode,
-the AVX2/NEON SIMD TUs (scalar paths serve), rng/ (pattern facets run
-permissive — `rng_regex_matches` stub in the shim). POSIX regex is a
-stub (regcomp reports unsupported). time() returns a fixed epoch.
-File IO fails cleanly. getenv returns NULL.
+Excluded from the wasm build: iconv, utf8proc/unicode, the AVX2/NEON
+SIMD TUs (scalar paths serve), and rng/ EXCEPT rng_regex.c — the
+pattern matcher rides the build (freestanding-safe; its utf8proc
+dependency is optional, the no-utf8proc path refuses \p{} escapes
+loudly) since engine #2184 wired the XSD pattern facets to its
+dialect entry points. The slice-1 permissive `rng_regex_matches`
+stub is retired. POSIX regex is a stub (regcomp reports unsupported).
+time() returns a fixed epoch. File IO fails cleanly. getenv returns NULL.
 
 ## The three wasm-bare-metal traps this kit encodes
 
