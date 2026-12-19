@@ -891,6 +891,17 @@ pub fn last_parse_error() -> Option<ParseError> {
 }
 
 impl Document {
+    /// Create an empty document (no root element) to build trees
+    /// bottom-up with [`Document::create_element`] and
+    /// [`Document::set_root`].
+    pub fn new() -> Result<Document> {
+        let raw = unsafe { ffi::leptris_document_create() };
+        if raw.is_null() {
+            return Err(Error::Memory);
+        }
+        Ok(Document { raw })
+    }
+
     /// Parse XML with per-call options (nesting cap, strict/lenient
     /// mode, recover, and the [`parse_flags`] bitset).
     pub fn parse_with_options(xml: &[u8], options: &ParseOptions) -> Result<Document> {
@@ -1008,6 +1019,62 @@ impl Document {
             raw,
             doc: PhantomData,
         })
+    }
+
+    /// Add a document-level processing instruction at the end of
+    /// the prolog (before the root element).
+    pub fn add_pi(&self, target: &str, data: &str) -> Result<Node<'_>> {
+        let ctarget = CString::new(target).map_err(|_| Error::InvalidArg)?;
+        let cdata = CString::new(data).map_err(|_| Error::InvalidArg)?;
+        let raw =
+            unsafe { ffi::leptris_document_add_pi(self.raw, ctarget.as_ptr(), cdata.as_ptr()) };
+        if raw.is_null() {
+            return Err(Error::InvalidArg);
+        }
+        Ok(Node {
+            raw,
+            doc: PhantomData,
+        })
+    }
+
+    /// Append a document-level processing instruction at the end of
+    /// the document-children chain (epilog, after the root element).
+    pub fn append_pi(&self, target: &str, data: &str) -> Result<Node<'_>> {
+        let ctarget = CString::new(target).map_err(|_| Error::InvalidArg)?;
+        let cdata = CString::new(data).map_err(|_| Error::InvalidArg)?;
+        let raw =
+            unsafe { ffi::leptris_document_append_pi(self.raw, ctarget.as_ptr(), cdata.as_ptr()) };
+        if raw.is_null() {
+            return Err(Error::InvalidArg);
+        }
+        Ok(Node {
+            raw,
+            doc: PhantomData,
+        })
+    }
+
+    /// Append a document-level comment at the end of the
+    /// document-children chain (epilog, after the root element).
+    pub fn add_comment(&self, content: &str) -> Result<Node<'_>> {
+        let ccontent = CString::new(content).map_err(|_| Error::InvalidArg)?;
+        let raw = unsafe { ffi::leptris_document_add_comment(self.raw, ccontent.as_ptr()) };
+        if raw.is_null() {
+            return Err(Error::InvalidArg);
+        }
+        Ok(Node {
+            raw,
+            doc: PhantomData,
+        })
+    }
+
+    /// Remove a document-level comment or PI node from the
+    /// document-children chain.
+    pub fn remove_child(&self, node: Node<'_>) -> Result<()> {
+        let st = unsafe { ffi::leptris_document_remove_child(self.raw, node.raw) };
+        if st != ffi::LEPTRIS_OK {
+            return Err(Error::from_status(st));
+        }
+        Ok(())
     }
 
     /// Set (attach) the document's root element.
