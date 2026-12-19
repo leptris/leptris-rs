@@ -29,7 +29,6 @@
 
 mod ffi;
 
-#[cfg(any(test, all(target_arch = "wasm32", feature = "wasm")))]
 mod guards;
 
 // #1900: the wasm-bindgen face (wasm32 + `wasm` feature only —
@@ -808,5 +807,627 @@ mod serialize_c14n_tests {
         let doc = Document::parse(br#"<r a="1" b="2"><x>  t </x></r>"#).expect("parses");
         let canonical = c14n_canonicalize(&doc, C14NVersion::V10).expect("c14n");
         assert_eq!(canonical, r#"<r a="1" b="2"><x>  t </x></r>"#);
+    }
+}
+
+/* ---- native faces (leptris-rs#98): the wasmface's parse-option,
+ * node-kind, namespace and mutation surfaces, natively. ---- */
+
+use std::os::raw::c_int;
+
+/// Parse flags for [`Document::parse_with_options`] (the engine's
+/// `LeptrisParseFlags` bitset).
+pub mod parse_flags {
+    /// Discard whitespace-only text nodes.
+    pub const DROP_WS_TEXT: u32 = 1;
+    /// Apply DTD `ATTLIST` default (and `#FIXED`) attribute values.
+    pub const DTDATTR: u32 = 2;
+    /// Keep `&name;` references unexpanded as entity-reference nodes.
+    pub const KEEP_ENTITY_REFS: u32 = 4;
+    /// Admit duplicate attributes silently.
+    pub const SKIP_DUP_DETECTION: u32 = 8;
+    /// Skip source-position tracking.
+    pub const SKIP_SOURCE_POSITIONS: u32 = 16;
+    /// Structural error recovery (a failed parse yields the best-effort tree).
+    pub const RECOVER: u32 = 32;
+    /// Record the WHATWG §13.2.5 diagnostic stream on HTML parses.
+    pub const COLLECT_HTML_ERRORS: u32 = 64;
+    /// Lift the entity-expansion resource limits (trusted documents).
+    pub const ALLOW_HUGE_EXPANSION: u32 = 128;
+}
+
+/// Per-call parse options (the engine's `LeptrisParseOptions`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ParseOptions {
+    /// 0 = engine default (256); >0 = nesting cap.
+    pub max_depth: u32,
+    /// -1 = keep the thread default, 0 = lenient, 1 = strict W3C.
+    pub strict_mode: i32,
+    /// A failed parse yields an empty document instead of an error.
+    pub recover: bool,
+    /// A [`parse_flags`] bitset.
+    pub flags: u32,
+}
+
+impl Default for ParseOptions {
+    fn default() -> Self {
+        ParseOptions {
+            max_depth: 0,
+            strict_mode: -1,
+            recover: false,
+            flags: 0,
+        }
+    }
+}
+
+/// The engine's record of the most recent failed parse on this
+/// thread.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParseError {
+    pub message: String,
+    /// 1-based line (0 when the engine recorded none).
+    pub line: i32,
+    /// 1-based byte column (0 when the engine recorded none).
+    pub column: i32,
+}
+
+/// The engine's record of the most recent failed parse on this
+/// thread, or `None` when none was recorded.
+pub fn last_parse_error() -> Option<ParseError> {
+    unsafe {
+        let p = ffi::leptris_last_error();
+        if p.is_null() {
+            return None;
+        }
+        let message = CStr::from_ptr(p).to_string_lossy().into_owned();
+        let (mut line, mut column): (c_int, c_int) = (0, 0);
+        ffi::leptris_last_error_position(&mut line, &mut column);
+        Some(ParseError {
+            message,
+            line,
+            column,
+        })
+    }
+}
+
+impl Document {
+    /// Parse XML with per-call options (nesting cap, strict/lenient
+    /// mode, recover, and the [`parse_flags`] bitset).
+    pub fn parse_with_options(xml: &[u8], options: &ParseOptions) -> Result<Document> {
+        let flags = guards::checked_flags(options.flags).map_err(|_| Error::InvalidArg)?;
+        let max_depth =
+            guards::checked_max_depth(options.max_depth).map_err(|_| Error::InvalidArg)?;
+        let opts = ffi::LeptrisParseOptions {
+            flags,
+            strict_mode: options.strict_mode as c_int,
+            max_depth,
+            recover: options.recover as c_int,
+        };
+        let mut status: i32 = ffi::LEPTRIS_OK;
+        let raw = unsafe {
+            ffi::leptris_parse_string_ex(
+                xml.as_ptr() as *const c_char,
+                xml.len(),
+                &opts,
+                &mut status,
+            )
+        };
+        if raw.is_null() {
+            return Err(Error::from_status(status));
+        }
+        Ok(Document { raw })
+    }
+
+    /// The document's child chain: prolog nodes, the root element,
+    /// then epilog nodes — every kind, document order.
+    pub fn children(&self) -> NodeChildren<'_> {
+        let first = unsafe { ffi::leptris_document_first_child(self.raw) };
+        NodeChildren {
+            next: if first.is_null() {
+                None
+            } else {
+                Some(Node {
+                    raw: first,
+                    doc: PhantomData,
+                })
+            },
+        }
+    }
+
+    /// Create a detached element owned by this document.
+    pub fn create_element(&self, name: &str) -> Result<Node<'_>> {
+        let cname = CString::new(name).map_err(|_| Error::InvalidArg)?;
+        let raw = unsafe {
+            ffi::leptris_element_new_with_attributes(
+                self.raw,
+                cname.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                0,
+            )
+        };
+        if raw.is_null() {
+            return Err(Error::Memory);
+        }
+        Ok(Node {
+            raw: raw as ffi::LeptrisNodeRef,
+            doc: PhantomData,
+        })
+    }
+
+    /// Create a detached text node owned by this document.
+    pub fn create_text(&self, text: &str) -> Result<Node<'_>> {
+        let ctext = CString::new(text).map_err(|_| Error::InvalidArg)?;
+        let raw = unsafe { ffi::leptris_text_node_create(self.raw, ctext.as_ptr()) };
+        if raw.is_null() {
+            return Err(Error::Memory);
+        }
+        Ok(Node {
+            raw,
+            doc: PhantomData,
+        })
+    }
+
+    /// Create a detached comment node owned by this document.
+    pub fn create_comment(&self, text: &str) -> Result<Node<'_>> {
+        let ctext = CString::new(text).map_err(|_| Error::InvalidArg)?;
+        let raw = unsafe { ffi::leptris_comment_node_create(self.raw, ctext.as_ptr()) };
+        if raw.is_null() {
+            return Err(Error::Memory);
+        }
+        Ok(Node {
+            raw,
+            doc: PhantomData,
+        })
+    }
+
+    /// Create a detached CDATA section owned by this document.
+    pub fn create_cdata(&self, text: &str) -> Result<Node<'_>> {
+        let ctext = CString::new(text).map_err(|_| Error::InvalidArg)?;
+        let raw = unsafe { ffi::leptris_cdata_node_create(self.raw, ctext.as_ptr()) };
+        if raw.is_null() {
+            return Err(Error::Memory);
+        }
+        Ok(Node {
+            raw,
+            doc: PhantomData,
+        })
+    }
+
+    /// Create a detached processing-instruction node owned by this
+    /// document. `data` may be empty.
+    pub fn create_pi(&self, target: &str, data: &str) -> Result<Node<'_>> {
+        let ctarget = CString::new(target).map_err(|_| Error::InvalidArg)?;
+        let cdata = CString::new(data).map_err(|_| Error::InvalidArg)?;
+        let raw =
+            unsafe { ffi::leptris_pi_node_create(self.raw, ctarget.as_ptr(), cdata.as_ptr()) };
+        if raw.is_null() {
+            return Err(Error::Memory);
+        }
+        Ok(Node {
+            raw,
+            doc: PhantomData,
+        })
+    }
+
+    /// Set (attach) the document's root element.
+    pub fn set_root(&self, root: Node<'_>) -> Result<()> {
+        let st = unsafe {
+            ffi::leptris_document_set_root(self.raw, root.raw as *mut ffi::LeptrisElement)
+        };
+        if st != ffi::LEPTRIS_OK {
+            return Err(Error::from_status(st));
+        }
+        Ok(())
+    }
+}
+
+/// Node kinds for mixed child walks (the engine's node-type codes).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NodeKind {
+    Element,
+    Text,
+    Comment,
+    CData,
+    Pi,
+    DocType,
+    Attribute,
+    Other,
+}
+
+/// A node of any kind, borrowed from its document for its lifetime.
+#[derive(Clone, Copy)]
+pub struct Node<'doc> {
+    raw: ffi::LeptrisNodeRef,
+    doc: PhantomData<&'doc Document>,
+}
+
+impl<'doc> Node<'doc> {
+    /// The node's kind.
+    pub fn kind(&self) -> NodeKind {
+        match unsafe { ffi::leptris_node_get_type(self.raw) } {
+            ffi::LEPTRIS_NODE_TYPE_ELEMENT => NodeKind::Element,
+            ffi::LEPTRIS_NODE_TYPE_TEXT => NodeKind::Text,
+            ffi::LEPTRIS_NODE_TYPE_COMMENT => NodeKind::Comment,
+            ffi::LEPTRIS_NODE_TYPE_CDATA => NodeKind::CData,
+            ffi::LEPTRIS_NODE_TYPE_PI => NodeKind::Pi,
+            ffi::LEPTRIS_NODE_TYPE_DOCTYPE => NodeKind::DocType,
+            ffi::LEPTRIS_NODE_TYPE_ATTRIBUTE => NodeKind::Attribute,
+            _ => NodeKind::Other,
+        }
+    }
+
+    /// The element handle for an element-kind node.
+    pub fn element(&self) -> Option<Element<'doc>> {
+        if self.kind() != NodeKind::Element {
+            return None;
+        }
+        Some(Element {
+            raw: self.raw as *mut ffi::LeptrisElement,
+            doc: PhantomData,
+        })
+    }
+
+    /// The node's text content (borrowed): a text/CDATA node's data,
+    /// a comment's content, a PI's data, or an element's concatenated
+    /// text. `None` for kinds that carry no text.
+    pub fn text(&self) -> Option<&'doc str> {
+        unsafe {
+            let p: *const c_char = match self.kind() {
+                NodeKind::Text => ffi::leptris_text_node_get_content(self.raw) as *const c_char,
+                NodeKind::Comment => ffi::leptris_comment_node_get_content(self.raw),
+                NodeKind::CData => ffi::leptris_cdata_node_get_content(self.raw),
+                NodeKind::Pi => ffi::leptris_pi_node_get_data(self.raw),
+                NodeKind::Element => {
+                    ffi::leptris_element_text(self.raw as *mut ffi::LeptrisElement)
+                }
+                _ => return None,
+            };
+            cstr_opt(p)
+        }
+    }
+
+    /// The processing instruction's target (PI-kind nodes only).
+    pub fn pi_target(&self) -> Option<&'doc str> {
+        if self.kind() != NodeKind::Pi {
+            return None;
+        }
+        unsafe { cstr_opt(ffi::leptris_pi_node_get_target(self.raw)) }
+    }
+
+    /// The parent element as a node handle (`None` at the root).
+    pub fn parent(&self) -> Option<Node<'doc>> {
+        let raw = unsafe { ffi::leptris_node_parent(self.raw) };
+        if raw.is_null() {
+            None
+        } else {
+            Some(Node {
+                raw: raw as ffi::LeptrisNodeRef,
+                doc: PhantomData,
+            })
+        }
+    }
+
+    /// The next sibling node, any kind.
+    pub fn next_sibling(&self) -> Option<Node<'doc>> {
+        let raw = unsafe { ffi::leptris_node_next_sibling(self.raw) };
+        if raw.is_null() {
+            None
+        } else {
+            Some(Node {
+                raw,
+                doc: PhantomData,
+            })
+        }
+    }
+
+    /// Child nodes across every kind, document order.
+    pub fn children(&self) -> NodeChildren<'doc> {
+        let first = unsafe { ffi::leptris_node_first_child(self.raw) };
+        NodeChildren {
+            next: if first.is_null() {
+                None
+            } else {
+                Some(Node {
+                    raw: first,
+                    doc: PhantomData,
+                })
+            },
+        }
+    }
+
+    /// Detach this node from its parent. The node survives, owned by
+    /// its document.
+    pub fn remove(&self) -> Result<()> {
+        let st = unsafe { ffi::leptris_node_unlink(self.raw) };
+        if st != ffi::LEPTRIS_OK {
+            return Err(Error::from_status(st));
+        }
+        Ok(())
+    }
+}
+
+/// Iterator over mixed child nodes.
+pub struct NodeChildren<'doc> {
+    next: Option<Node<'doc>>,
+}
+
+impl<'doc> Iterator for NodeChildren<'doc> {
+    type Item = Node<'doc>;
+
+    fn next(&mut self) -> Option<Node<'doc>> {
+        let cur = self.next?;
+        self.next = cur.next_sibling();
+        Some(cur)
+    }
+}
+
+/// One namespace declaration on an element (`xmlns` / `xmlns:p`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NamespaceDecl<'doc> {
+    /// `None` for the default namespace (`xmlns="..."`).
+    pub prefix: Option<&'doc str>,
+    pub uri: &'doc str,
+}
+
+/// One attribute row with its namespace data (batched snapshot).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AttributeRow {
+    /// The attribute's name as written (`p:x` or `x`).
+    pub name: String,
+    pub value: String,
+    /// The prefix as spelled (`None` when no-namespace).
+    pub prefix: Option<String>,
+    /// The resolved namespace URI (`None` when no-namespace).
+    pub namespace: Option<String>,
+}
+
+impl<'doc> Element<'doc> {
+    /// This element as a node handle (mixed child lists, unlink).
+    pub fn as_node(&self) -> Node<'doc> {
+        Node {
+            raw: self.raw as ffi::LeptrisNodeRef,
+            doc: PhantomData,
+        }
+    }
+
+    /// The element's namespace prefix, if any.
+    pub fn prefix(&self) -> Option<&'doc str> {
+        unsafe { cstr_opt(ffi::leptris_element_prefix(self.raw)) }
+    }
+
+    /// The element's resolved namespace URI, if any.
+    pub fn namespace_uri(&self) -> Option<&'doc str> {
+        unsafe {
+            let ns = ffi::leptris_element_namespace(self.raw);
+            if ns.is_null() {
+                return None;
+            }
+            cstr_opt(ffi::leptris_namespace_uri(ns))
+        }
+    }
+
+    /// The namespace declarations written on this element, in
+    /// document order.
+    pub fn namespace_declarations(&self) -> Vec<NamespaceDecl<'doc>> {
+        let count = unsafe { ffi::leptris_element_namespace_count(self.raw) };
+        let mut out = Vec::with_capacity(count);
+        for i in 0..count {
+            unsafe {
+                let prefix = cstr_opt(ffi::leptris_element_namespace_decl_prefix(self.raw, i));
+                let uri =
+                    cstr_opt(ffi::leptris_element_namespace_decl_uri(self.raw, i)).unwrap_or("");
+                out.push(NamespaceDecl { prefix, uri });
+            }
+        }
+        out
+    }
+
+    /// Child nodes across every kind, document order.
+    pub fn child_nodes(&self) -> NodeChildren<'doc> {
+        self.as_node().children()
+    }
+
+    /// Every attribute's name, value, prefix and resolved namespace
+    /// URI in one batched snapshot (the engine's
+    /// `leptris_element_attributes_snapshot`).
+    pub fn attribute_rows(&self) -> Result<Vec<AttributeRow>> {
+        let elem = self.raw;
+        let count = unsafe { ffi::leptris_element_attribute_count(elem) };
+        if count == 0 {
+            return Ok(Vec::new());
+        }
+        let cap = unsafe {
+            ffi::leptris_element_attributes_snapshot(
+                elem,
+                std::ptr::null_mut(),
+                0,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                0,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                0,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                0,
+                std::ptr::null_mut(),
+            )
+        };
+        if cap == usize::MAX {
+            return Err(Error::InvalidArg);
+        }
+        for _ in 0..2 {
+            let mut names = vec![0u8; cap];
+            let mut values = vec![0u8; cap];
+            let mut prefixes = vec![0u8; cap];
+            let mut uris = vec![0u8; cap];
+            let mut name_offsets = vec![0usize; count + 1];
+            let mut value_offsets = vec![0usize; count + 1];
+            let mut prefix_offsets = vec![0usize; count + 1];
+            let mut uri_offsets = vec![0usize; count + 1];
+            let st = unsafe {
+                ffi::leptris_element_attributes_snapshot(
+                    elem,
+                    names.as_mut_ptr() as *mut c_char,
+                    cap,
+                    name_offsets.as_mut_ptr(),
+                    values.as_mut_ptr() as *mut c_char,
+                    cap,
+                    value_offsets.as_mut_ptr(),
+                    prefixes.as_mut_ptr() as *mut c_char,
+                    cap,
+                    prefix_offsets.as_mut_ptr(),
+                    uris.as_mut_ptr() as *mut c_char,
+                    cap,
+                    uri_offsets.as_mut_ptr(),
+                )
+            };
+            if st != 0 {
+                continue;
+            }
+            let lane = |blob: &[u8], offsets: &[usize], i: usize| -> Result<String> {
+                guards::lane_str(blob, offsets[i]).map_err(|_| Error::InvalidArg)
+            };
+            let mut out = Vec::with_capacity(count);
+            for i in 0..count {
+                let no_ns = uri_offsets[i] == usize::MAX;
+                out.push(AttributeRow {
+                    name: lane(&names, &name_offsets, i)?,
+                    value: lane(&values, &value_offsets, i)?,
+                    prefix: if no_ns {
+                        None
+                    } else {
+                        Some(lane(&prefixes, &prefix_offsets, i)?)
+                    },
+                    namespace: if no_ns {
+                        None
+                    } else {
+                        Some(lane(&uris, &uri_offsets, i)?)
+                    },
+                });
+            }
+            return Ok(out);
+        }
+        Err(Error::InvalidArg)
+    }
+
+    /// Set (or replace) an attribute on this element.
+    pub fn set_attribute(&self, name: &str, value: &str) -> Result<()> {
+        let cname = CString::new(name).map_err(|_| Error::InvalidArg)?;
+        let cvalue = CString::new(value).map_err(|_| Error::InvalidArg)?;
+        let st = unsafe {
+            ffi::leptris_element_set_attribute(self.raw, cname.as_ptr(), cvalue.as_ptr())
+        };
+        if st != ffi::LEPTRIS_OK {
+            return Err(Error::from_status(st));
+        }
+        Ok(())
+    }
+
+    /// Remove an attribute by its name as spelled. `Ok(true)` when
+    /// removed, `Ok(false)` when there is no such attribute.
+    pub fn remove_attribute(&self, name: &str) -> Result<bool> {
+        let cname = CString::new(name).map_err(|_| Error::InvalidArg)?;
+        let st = unsafe { ffi::leptris_element_remove_attribute(self.raw, cname.as_ptr()) };
+        match st {
+            ffi::LEPTRIS_OK => Ok(true),
+            ffi::LEPTRIS_ERROR_NOT_FOUND => Ok(false),
+            other => Err(Error::from_status(other)),
+        }
+    }
+
+    /// Declare `xmlns[:prefix]="uri"` on this element.
+    pub fn add_namespace_definition(&self, prefix: Option<&str>, uri: &str) -> Result<()> {
+        let cprefix = match prefix {
+            Some(p) => Some(CString::new(p).map_err(|_| Error::InvalidArg)?),
+            None => None,
+        };
+        let curi = CString::new(uri).map_err(|_| Error::InvalidArg)?;
+        let st = unsafe {
+            ffi::leptris_element_add_namespace_definition(
+                self.raw,
+                cprefix.as_ref().map_or(std::ptr::null(), |p| p.as_ptr()),
+                curi.as_ptr(),
+            )
+        };
+        if st != ffi::LEPTRIS_OK {
+            return Err(Error::from_status(st));
+        }
+        Ok(())
+    }
+
+    /// Set (or, with `None`, detach) the element's namespace.
+    pub fn set_namespace(&self, uri: Option<&str>) -> Result<()> {
+        let curi = match uri {
+            Some(u) => Some(CString::new(u).map_err(|_| Error::InvalidArg)?),
+            None => None,
+        };
+        let st = unsafe {
+            ffi::leptris_element_set_namespace(
+                self.raw,
+                curi.as_ref().map_or(std::ptr::null(), |u| u.as_ptr()),
+            )
+        };
+        if st != ffi::LEPTRIS_OK {
+            return Err(Error::from_status(st));
+        }
+        Ok(())
+    }
+
+    /// Append a child node owned by the same document. Returns the
+    /// installed node handle.
+    pub fn add_child(&self, child: Node<'doc>) -> Result<Node<'doc>> {
+        let mut installed: usize = 0;
+        let st = unsafe {
+            ffi::leptris_element_add_child_addr_installed(
+                self.raw as usize,
+                child.raw as usize,
+                &mut installed,
+            )
+        };
+        if st != ffi::LEPTRIS_OK || installed == 0 {
+            let code = if st != ffi::LEPTRIS_OK {
+                st
+            } else {
+                ffi::LEPTRIS_ERROR_MEMORY
+            };
+            return Err(Error::from_status(code));
+        }
+        Ok(Node {
+            raw: installed as ffi::LeptrisNodeRef,
+            doc: PhantomData,
+        })
+    }
+
+    /// Insert `node` immediately before this element.
+    pub fn insert_before(&self, node: Node<'doc>) -> Result<()> {
+        let st = unsafe {
+            ffi::leptris_element_insert_before(self.raw, node.raw as *mut ffi::LeptrisElement)
+        };
+        if st != ffi::LEPTRIS_OK {
+            return Err(Error::from_status(st));
+        }
+        Ok(())
+    }
+
+    /// Insert `node` immediately after this element.
+    pub fn insert_after(&self, node: Node<'doc>) -> Result<()> {
+        let st = unsafe {
+            ffi::leptris_element_insert_after(self.raw, node.raw as *mut ffi::LeptrisElement)
+        };
+        if st != ffi::LEPTRIS_OK {
+            return Err(Error::from_status(st));
+        }
+        Ok(())
+    }
+
+    /// Detach every child of this element.
+    pub fn clear_children(&self) -> Result<()> {
+        let st = unsafe { ffi::leptris_element_remove_children(self.raw) };
+        if st != ffi::LEPTRIS_OK {
+            return Err(Error::from_status(st));
+        }
+        Ok(())
     }
 }

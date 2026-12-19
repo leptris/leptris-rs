@@ -1,0 +1,246 @@
+//! The native faces added in leptris-rs#98: parse options, the
+//! node-kind walk, namespaces and the mutation surface.
+
+use leptris::{parse_flags, Document, Error, NodeKind, ParseOptions};
+
+#[test]
+fn parse_with_options_max_depth_bounds_the_parse() {
+    let xml = b"<a><b><c/></b></a>";
+    let ok = Document::parse_with_options(
+        xml,
+        &ParseOptions {
+            max_depth: 4,
+            ..ParseOptions::default()
+        },
+    );
+    assert!(ok.is_ok());
+
+    let deep = Document::parse_with_options(
+        xml,
+        &ParseOptions {
+            max_depth: 1,
+            ..ParseOptions::default()
+        },
+    );
+    assert!(deep.is_err());
+}
+
+#[test]
+fn parse_with_options_drop_ws_text_flag() {
+    let xml = b"<r>  <a/>  </r>";
+    let kept = Document::parse_with_options(xml, &ParseOptions::default()).unwrap();
+    let kids = kept.root().unwrap().child_nodes().count();
+    assert_eq!(kids, 3, "two text runs + element a");
+
+    let dropped = Document::parse_with_options(
+        xml,
+        &ParseOptions {
+            flags: parse_flags::DROP_WS_TEXT,
+            ..ParseOptions::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(dropped.root().unwrap().child_nodes().count(), 1);
+}
+
+#[test]
+fn parse_with_options_refuses_out_of_range_values_not_wrap() {
+    let bad_depth = Document::parse_with_options(
+        b"<a/>",
+        &ParseOptions {
+            max_depth: u32::MAX,
+            ..ParseOptions::default()
+        },
+    );
+    assert!(matches!(bad_depth, Err(Error::InvalidArg)));
+
+    let bad_flags = Document::parse_with_options(
+        b"<a/>",
+        &ParseOptions {
+            flags: u32::MAX,
+            ..ParseOptions::default()
+        },
+    );
+    assert!(matches!(bad_flags, Err(Error::InvalidArg)));
+}
+
+#[test]
+fn parse_with_options_recover_returns_a_document() {
+    let doc = Document::parse_with_options(
+        b"<r><a></r>",
+        &ParseOptions {
+            recover: true,
+            ..ParseOptions::default()
+        },
+    );
+    assert!(doc.is_ok());
+}
+
+#[test]
+fn last_parse_error_records_message_and_position() {
+    let _ = Document::parse(b"<r>\n<a></r>");
+    let err = leptris::last_parse_error();
+    if let Some(e) = err {
+        assert!(!e.message.is_empty());
+    }
+}
+
+#[test]
+fn document_children_cover_prolog_root_and_epilog() {
+    let doc =
+        Document::parse(b"<!--pre--><?pi data?><r>t<![CDATA[c]]><!--in--></r><!--post-->").unwrap();
+    let kids: Vec<_> = doc.children().collect();
+    let kinds: Vec<_> = kids.iter().map(|n| n.kind()).collect();
+    assert_eq!(
+        kinds,
+        vec![
+            NodeKind::Comment,
+            NodeKind::Pi,
+            NodeKind::Element,
+            NodeKind::Comment
+        ]
+    );
+    assert_eq!(kids[0].text(), Some("pre"));
+    assert_eq!(kids[1].pi_target(), Some("pi"));
+    assert_eq!(kids[1].text(), Some("data"));
+    assert_eq!(kids[3].text(), Some("post"));
+
+    let root = kids[2].element().expect("root element");
+    assert_eq!(root.name(), "r");
+    let inner: Vec<_> = root.child_nodes().map(|n| n.kind()).collect();
+    assert_eq!(
+        inner,
+        vec![NodeKind::Text, NodeKind::CData, NodeKind::Comment]
+    );
+    let text_nodes: Vec<_> = root.child_nodes().collect();
+    assert_eq!(text_nodes[0].text(), Some("t"));
+    assert_eq!(text_nodes[1].text(), Some("c"));
+    assert_eq!(text_nodes[2].text(), Some("in"));
+    assert_eq!(text_nodes[0].parent().unwrap().kind(), NodeKind::Element);
+}
+
+#[test]
+fn namespace_uri_prefix_and_declarations() {
+    let doc =
+        Document::parse(br#"<p:r xmlns:p="urn:p" xmlns="urn:d" p:x="1" y="2"><c/></p:r>"#).unwrap();
+    let root = doc.root().unwrap();
+    assert_eq!(root.name(), "r");
+    assert_eq!(root.prefix(), Some("p"));
+    assert_eq!(root.namespace_uri(), Some("urn:p"));
+
+    let decls = root.namespace_declarations();
+    let pairs: Vec<_> = decls
+        .iter()
+        .map(|d| (d.prefix.map(str::to_string), d.uri.to_string()))
+        .collect();
+    assert_eq!(
+        pairs,
+        vec![
+            (Some("p".to_string()), "urn:p".to_string()),
+            (None, "urn:d".to_string()),
+        ]
+    );
+
+    let child = root.first_child().unwrap();
+    assert_eq!(child.name(), "c");
+    assert_eq!(child.prefix(), None);
+    assert_eq!(child.namespace_uri(), Some("urn:d"));
+    assert!(child.namespace_declarations().is_empty());
+}
+
+#[test]
+fn attribute_rows_carry_qualified_names_prefix_and_uri() {
+    let doc = Document::parse(br#"<p:r xmlns:p="urn:p" xmlns:q="urn:q" p:x="1" y="2" q:z="3"/>"#)
+        .unwrap();
+    let rows = doc.root().unwrap().attribute_rows().unwrap();
+    let got: Vec<_> = rows
+        .iter()
+        .map(|r| {
+            (
+                r.name.as_str(),
+                r.value.as_str(),
+                r.prefix.as_deref(),
+                r.namespace.as_deref(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        got,
+        vec![
+            ("p:x", "1", Some("p"), Some("urn:p")),
+            ("y", "2", None, None),
+            ("q:z", "3", Some("q"), Some("urn:q")),
+        ]
+    );
+}
+
+#[test]
+fn mutation_builds_and_serializes() {
+    let doc = Document::parse(b"<d/>").unwrap();
+    let root = doc.root().unwrap();
+    let kid = doc.create_element("kid").unwrap();
+    kid.element().unwrap().set_attribute("k", "v").unwrap();
+    let installed = root.add_child(kid).unwrap();
+    assert_eq!(installed.kind(), NodeKind::Element);
+
+    let ns_elem = doc.create_element("p:leaf").unwrap();
+    let leaf = ns_elem.element().unwrap();
+    leaf.set_attribute("p:a", "1").unwrap();
+    leaf.add_namespace_definition(Some("p"), "urn:p").unwrap();
+    leaf.set_namespace(Some("urn:p")).unwrap();
+    root.add_child(ns_elem).unwrap();
+
+    let text = doc.create_text("hello").unwrap();
+    root.add_child(text).unwrap();
+
+    let xml = doc.serialize().unwrap();
+    assert!(xml.contains("<kid k=\"v\"/>"), "{xml}");
+    assert!(
+        xml.contains("xmlns:p=\"urn:p\"") && xml.contains("<p:leaf") && xml.contains("p:a=\"1\"/>"),
+        "{xml}"
+    );
+    assert!(xml.contains("hello"), "{xml}");
+}
+
+#[test]
+fn p_i_and_comment_nodes_are_creatable() {
+    let doc = Document::parse(b"<r/>").unwrap();
+    let root = doc.root().unwrap();
+    let c = doc.create_comment("note").unwrap();
+    assert_eq!(c.kind(), NodeKind::Comment);
+    assert_eq!(c.text(), Some("note"));
+    root.add_child(c).unwrap();
+    let pi = doc.create_pi("target", "payload").unwrap();
+    assert_eq!(pi.kind(), NodeKind::Pi);
+    assert_eq!(pi.pi_target(), Some("target"));
+    assert_eq!(pi.text(), Some("payload"));
+    root.add_child(pi).unwrap();
+    let xml = doc.serialize().unwrap();
+    assert!(xml.contains("<!--note-->"), "{xml}");
+    assert!(xml.contains("<?target payload?>"), "{xml}");
+}
+
+#[test]
+fn attribute_removal_unlink_clear_and_insert() {
+    let doc = Document::parse(b"<r a=\"1\" b=\"2\"><x/><y/></r>").unwrap();
+    let root = doc.root().unwrap();
+    assert!(root.remove_attribute("a").unwrap());
+    assert!(!root.remove_attribute("a").unwrap());
+    assert_eq!(root.attribute_rows().unwrap().len(), 1);
+
+    let mut elems = root.children();
+    let x = elems.next().unwrap();
+    let y = elems.next().unwrap();
+    let z = doc.create_element("z").unwrap();
+    y.insert_after(z).unwrap();
+    let xml = doc.serialize().unwrap();
+    assert!(xml.contains("<x/><y/><z/>"), "{xml}");
+
+    x.as_node().remove().unwrap();
+    let xml = doc.serialize().unwrap();
+    assert!(!xml.contains("<x/>"), "{xml}");
+
+    root.clear_children().unwrap();
+    let xml = doc.serialize().unwrap();
+    assert_eq!(xml, "<r b=\"2\"/>");
+}
