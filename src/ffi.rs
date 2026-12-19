@@ -433,3 +433,36 @@ pub struct LeptrisParseOptions {
     /// Non-zero: a failed parse yields an empty document.
     pub recover: c_int,
 }
+
+/* ---- native safe-API faces (leptris-rs#98) — the wasmface's
+ * namespace/node/mutation symbols exposed for the native wrappers.
+ * All mirror src/include/leptris.h. */
+extern "C" {
+    pub fn leptris_document_first_child(doc: *mut LeptrisDocument) -> LeptrisNodeRef;
+    pub fn leptris_node_first_child(node: LeptrisNodeRef) -> LeptrisNodeRef;
+    pub fn leptris_node_next_sibling(node: LeptrisNodeRef) -> LeptrisNodeRef;
+    pub fn leptris_element_expanded_name(
+        elem: *mut LeptrisElement,
+        local_name: *mut *const c_char,
+        prefix: *mut *const c_char,
+        namespace_uri: *mut *const c_char,
+    );
+    pub fn leptris_element_namespace_count(elem: *mut LeptrisElement) -> usize;
+    pub fn leptris_element_namespace_decl_prefix(
+        elem: *mut LeptrisElement,
+        index: usize,
+    ) -> *const c_char;
+    pub fn leptris_element_namespace_decl_uri(
+        elem: *mut LeptrisElement,
+        index: usize,
+    ) -> *const c_char;
+    pub fn leptris_element_add_namespace_definition(
+        elem: *mut LeptrisElement,
+        prefix: *const c_char,
+        href: *const c_char,
+    ) -> LeptrisStatus;
+    pub fn leptris_element_set_namespace(
+        elem: *mut LeptrisElement,
+        uri: *const c_char,
+    ) -> LeptrisStatus;
+}
