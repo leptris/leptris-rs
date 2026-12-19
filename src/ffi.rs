@@ -386,6 +386,24 @@ extern "C" {
     ) -> c_int;
     pub fn leptris_document_set_root(doc: *mut LeptrisDocument, elem: *mut LeptrisElement)
         -> c_int;
+    pub fn leptris_document_add_pi(
+        doc: *mut LeptrisDocument,
+        target: *const c_char,
+        data: *const c_char,
+    ) -> LeptrisNodeRef;
+    pub fn leptris_document_append_pi(
+        doc: *mut LeptrisDocument,
+        target: *const c_char,
+        data: *const c_char,
+    ) -> LeptrisNodeRef;
+    pub fn leptris_document_add_comment(
+        doc: *mut LeptrisDocument,
+        content: *const c_char,
+    ) -> LeptrisNodeRef;
+    pub fn leptris_document_remove_child(
+        doc: *mut LeptrisDocument,
+        node: LeptrisNodeRef,
+    ) -> LeptrisStatus;
 }
 
 /* ---- wasm codec faces (moxml-ts#9): comment/cdata/PI creation,
@@ -438,6 +456,7 @@ pub struct LeptrisParseOptions {
  * namespace/node/mutation symbols exposed for the native wrappers.
  * All mirror src/include/leptris.h. */
 extern "C" {
+    pub fn leptris_document_create() -> *mut LeptrisDocument;
     pub fn leptris_document_first_child(doc: *mut LeptrisDocument) -> LeptrisNodeRef;
     pub fn leptris_node_first_child(node: LeptrisNodeRef) -> LeptrisNodeRef;
     pub fn leptris_node_next_sibling(node: LeptrisNodeRef) -> LeptrisNodeRef;

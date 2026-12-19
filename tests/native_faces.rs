@@ -244,3 +244,37 @@ fn attribute_removal_unlink_clear_and_insert() {
     let xml = doc.serialize().unwrap();
     assert_eq!(xml, "<r b=\"2\"/>");
 }
+
+#[test]
+fn empty_document_build_and_doc_level_writers() {
+    // The prolog PI is added before set_root so the document-children
+    // chain exists (set_root maintains an existing chain; see the
+    // engine issue on built documents without one).
+    let doc = Document::new().unwrap();
+    let pre = doc.add_pi("pre", "x").unwrap();
+    assert_eq!(pre.pi_target(), Some("pre"));
+    let root = doc.create_element("r").unwrap();
+    doc.set_root(root).unwrap();
+
+    let tail = doc.add_comment("tail").unwrap();
+    assert_eq!(tail.kind(), NodeKind::Comment);
+    let post = doc.append_pi("post", "y").unwrap();
+    assert_eq!(post.pi_target(), Some("post"));
+
+    let kinds: Vec<_> = doc.children().map(|n| n.kind()).collect();
+    assert_eq!(
+        kinds,
+        vec![
+            NodeKind::Pi,
+            NodeKind::Element,
+            NodeKind::Comment,
+            NodeKind::Pi
+        ]
+    );
+    let xml = doc.serialize().unwrap();
+    assert_eq!(xml, "<?pre x?><r/><!--tail--><?post y?>");
+
+    doc.remove_child(tail).unwrap();
+    let kinds: Vec<_> = doc.children().map(|n| n.kind()).collect();
+    assert_eq!(kinds, vec![NodeKind::Pi, NodeKind::Element, NodeKind::Pi]);
+}
