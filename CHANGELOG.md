@@ -86,6 +86,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Expose Node::set_text_content over the node content setters by @[object]
 
+### Fixed
+
+- Expose Node::set_text_content over the node content setters by @[object]
+
+### Other
+
+- Release v1.11.1 by @[object]
+
 ## [1.6.2] - 2026-11-02
 
 ### Added
