@@ -95,6 +95,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Split release-plz release / publish / release-pr steps by @[object]
 
+### Other
+
+- Restore the 1.10.x line — version 1.10.1 + patch-only guard by @[object]
+
 ## [1.6.2] - 2026-11-02
 
 ### Added
