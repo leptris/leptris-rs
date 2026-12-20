@@ -67,17 +67,26 @@ jobs:
         if: matrix.os == 'ubuntu-latest'
         run: cargo fmt --all --check
 
+  vendored:
+    name: cargo test (vendored build, ${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      # No engine checkout and no LEPTRIS_LIB_PATH: the vendored feature
+      # compiles the bundled vendor/libleptris sources (issue #113).
+      - name: cargo test --features vendored (no system libleptris)
+        run: cargo test -p leptris --features vendored
+
   wasm-node:
-    name: wasm-pack test (node)
+    name: wasm-pack test (node — bundled engine tree)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Checkout engine repository
-        uses: actions/checkout@v4
-        with:
-          repository: leptris/leptris
-          ref: main
-          path: engine
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: wasm32-unknown-unknown
@@ -88,13 +97,14 @@ jobs:
       # crates.io instead: same tool, free of the releases-download path.
       - name: Install wasm-pack from crates.io
         run: cargo install wasm-pack --locked
-      - name: wasm-pack test (node; engine compiled in via cc)
+      - name: wasm-pack test (node; bundled engine compiled via cc)
         shell: bash
         run: |
-          # #1900: the wasm feature compiles the engine INTO the crate
-          # (wasm/shim/ is the freestanding libc); LEPTRIS_SRC_PATH
-          # points at the checked-out engine tree.
-          LEPTRIS_SRC_PATH="$PWD/engine" wasm-pack test --node -- --features wasm
+          # #1900 + #113: the wasm feature compiles the engine INTO the
+          # crate (wasm/shim/ is the freestanding libc); with no
+          # LEPTRIS_SRC_PATH it uses the bundled vendor/libleptris tree.
+          # The browser leg keeps the LEPTRIS_SRC_PATH (engine main) path.
+          wasm-pack test --node -- --features wasm
 
   wasm-browser:
     name: wasm-pack test (headless chrome)

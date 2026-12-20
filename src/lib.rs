@@ -265,35 +265,90 @@ impl Document {
     }
 }
 
-/// Serialize with options: indent, declaration, and the
-/// expand-empty knob (leptris#882 — `<a></a>` instead of `<a/>`,
-/// the shape the moxml conformance dataset pins).
+/// Which serialization method to use (§16.2; the engine's
+/// `LeptrisSerializeExtOptions.html_method`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum HtmlMethod {
+    /// `0` — the document default: HTML-parsed (`parse_html` /
+    /// `parse_html4`) and `create_html` documents serialize as HTML;
+    /// every other document serializes as XML.
+    #[default]
+    DocumentDefault,
+    /// `1` — force the HTML method on any document (XSLT
+    /// `method="html"`).
+    Html,
+    /// `-1` — force the XML method even on an HTML document.
+    Xml,
+}
+
+impl HtmlMethod {
+    fn as_c(self) -> c_int {
+        match self {
+            HtmlMethod::DocumentDefault => 0,
+            HtmlMethod::Html => 1,
+            HtmlMethod::Xml => -1,
+        }
+    }
+}
+
+/// Serialization options for [`serialize_with`] — the full safe wrapper
+/// over the engine's frozen options plus `LeptrisSerializeExtOptions`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SerializeOptions {
+    /// `0` = compact; `> 0` = pretty-print with N spaces.
+    pub indent: i32,
+    /// Include the `<?xml ...?>` declaration.
+    pub xml_declaration: bool,
+    /// Emit `<a></a>` for empty elements instead of `<a/>` (leptris#882;
+    /// XML method only — HTML void elements keep their HTML shapes).
+    pub expand_empty: bool,
+    /// Serialization method control (see [`HtmlMethod`]).
+    pub html_method: HtmlMethod,
+    /// `true` = the HTML-method layout nests with the indent machinery
+    /// (libxml2 `htmlNodeDumpFormatOutput` format=1, leptris#1635):
+    /// leads before block children and close tags, mixed content follows
+    /// the actual text children, raw text stays verbatim. `false` = the
+    /// §16.2 newline-only shape. Meaningful only with
+    /// `html_method = HtmlMethod::Html` and `indent > 0`.
+    pub indent_html: bool,
+}
+
+impl Default for SerializeOptions {
+    fn default() -> Self {
+        SerializeOptions {
+            indent: 0,
+            xml_declaration: false,
+            expand_empty: false,
+            html_method: HtmlMethod::DocumentDefault,
+            indent_html: false,
+        }
+    }
+}
+
+/// Serialize with the full option struct — indent, declaration,
+/// expand-empty, and the HTML-method knobs (`html_method` /
+/// `indent_html`).
 ///
 /// The ext struct is size-aware (leptris#644): every field defaults
 /// to zero, so only the knobs the caller sets ride through.
-pub fn serialize_with_options(
-    doc: &Document,
-    indent: i32,
-    xml_declaration: bool,
-    expand_empty: bool,
-) -> Result<String> {
+pub fn serialize_with(doc: &Document, options: &SerializeOptions) -> Result<String> {
     let encoding = b"UTF-8\0";
-    let options = ffi::LeptrisSerializeOptionsFull {
-        indent: indent as std::os::raw::c_int,
-        xml_declaration: xml_declaration as std::os::raw::c_int,
+    let opts = ffi::LeptrisSerializeOptionsFull {
+        indent: options.indent as c_int,
+        xml_declaration: options.xml_declaration as std::os::raw::c_int,
         encoding: encoding.as_ptr() as *const c_char,
     };
     let ext = ffi::LeptrisSerializeExtOptions {
         indent_text: 0,
         indent_unit: std::ptr::null(),
-        expand_empty: expand_empty as std::os::raw::c_int,
-        html_method: 0,
-        indent_html: 0,
+        expand_empty: options.expand_empty as std::os::raw::c_int,
+        html_method: options.html_method.as_c(),
+        indent_html: options.indent_html as std::os::raw::c_int,
     };
     let raw = unsafe {
         ffi::leptris_document_serialize_ext_sized(
             doc.raw,
-            &options,
+            &opts,
             &ext,
             std::mem::size_of::<ffi::LeptrisSerializeExtOptions>(),
         )
@@ -307,6 +362,29 @@ pub fn serialize_with_options(
         s
     };
     Ok(s)
+}
+
+/// Serialize with options: indent, declaration, and the
+/// expand-empty knob (leptris#882 — `<a></a>` instead of `<a/>`,
+/// the shape the moxml conformance dataset pins).
+///
+/// A convenience over [`serialize_with`] with the HTML-method knobs at
+/// their document defaults.
+pub fn serialize_with_options(
+    doc: &Document,
+    indent: i32,
+    xml_declaration: bool,
+    expand_empty: bool,
+) -> Result<String> {
+    serialize_with(
+        doc,
+        &SerializeOptions {
+            indent,
+            xml_declaration,
+            expand_empty,
+            ..SerializeOptions::default()
+        },
+    )
 }
 
 /// Canonical XML version for [`c14n_canonicalize`].
