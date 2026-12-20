@@ -95,6 +95,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Split release-plz release / publish / release-pr steps by @[object]
 
+### Fixed
+
+- Fetch tags before release-plz release-pr by @[object]
+
 ## [1.6.2] - 2026-11-02
 
 ### Added
