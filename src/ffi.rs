@@ -199,6 +199,13 @@ extern "C" {
         version: c_int,
         flags: c_int,
     ) -> *mut c_char;
+    pub fn leptris_c14n_canonicalize_ex(
+        doc: *mut LeptrisDocument,
+        version: c_int,
+        mode: c_int,
+        inclusive_ns_prefixes: *const *const c_char,
+        with_comments: c_int,
+    ) -> *mut c_char;
 
     /* ---- HTML faces (leptris/html.h — rs#91). Both engines share
      * the tolerant tokenizer and the one DOM; leptris_parse_html_string

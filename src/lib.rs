@@ -344,6 +344,38 @@ pub fn c14n_canonicalize(doc: &Document, version: C14NVersion) -> Result<String>
     Ok(s)
 }
 
+/// Canonicalize the document (C14N 1.0/1.1) with an explicit comment
+/// policy (`leptris_c14n_canonicalize_ex`): `with_comments = true`
+/// preserves comment nodes, `false` strips them (the
+/// [`c14n_canonicalize`] shape).
+pub fn c14n_canonicalize_with_comments(
+    doc: &Document,
+    version: C14NVersion,
+    with_comments: bool,
+) -> Result<String> {
+    let raw = unsafe {
+        ffi::leptris_c14n_canonicalize_ex(
+            doc.raw,
+            match version {
+                C14NVersion::V10 => 0,
+                C14NVersion::V11 => 1,
+            },
+            0,
+            std::ptr::null(),
+            if with_comments { 1 } else { 0 },
+        )
+    };
+    if raw.is_null() {
+        return Err(Error::Unknown(0));
+    }
+    let s = unsafe {
+        let s = CStr::from_ptr(raw).to_string_lossy().into_owned();
+        ffi::leptris_free_string(raw);
+        s
+    };
+    Ok(s)
+}
+
 impl Drop for Document {
     fn drop(&mut self) {
         unsafe { ffi::leptris_document_free(self.raw) };
@@ -786,6 +818,15 @@ mod serialize_c14n_tests {
         let doc = Document::parse(b"<r b=\"2\" a=\"1\"><a/></r>").expect("parses");
         let canonical = c14n_canonicalize(&doc, C14NVersion::V10).expect("c14n");
         assert_eq!(canonical, "<r a=\"1\" b=\"2\"><a></a></r>");
+    }
+
+    #[test]
+    fn c14n_with_comments_preserves_or_drops_comment_nodes() {
+        let doc = Document::parse(b"<r><!-- c --><a/></r>").expect("parses");
+        let stripped = c14n_canonicalize(&doc, C14NVersion::V11).expect("c14n");
+        assert_eq!(stripped, "<r><a></a></r>");
+        let kept = c14n_canonicalize_with_comments(&doc, C14NVersion::V11, true).expect("c14n");
+        assert_eq!(kept, "<r><!-- c --><a></a></r>");
     }
 
     /// Conformance dataset rows (schema 5, serialization + c14n
