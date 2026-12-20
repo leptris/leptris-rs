@@ -84,6 +84,14 @@ jobs:
             echo "published leptris $VER"
           fi
 
+      # The release step above created this run's tag on the remote; the
+      # checkout predates it. Fetch tags so release-pr sees the fresh tag
+      # and does not re-propose the version that was just released
+      # (#115: after the 1.10.1 release it proposed 1.10.2 as a fresh
+      # bump).
+      - name: Fetch tags for release-pr
+        run: git fetch --tags --force
+
       - name: release-plz release-pr
         uses: MarcoIeni/release-plz-action@v0.5
         with:
