@@ -1305,10 +1305,45 @@ impl<'doc> Element<'doc> {
     /// `leptris_element_attributes_snapshot`).
     pub fn attribute_rows(&self) -> Result<Vec<AttributeRow>> {
         let elem = self.raw;
-        let count = unsafe { ffi::leptris_element_attribute_count(elem) };
-        if count == 0 {
+        // The engine's per-element attr_count is a single byte: past 255
+        // attributes it wraps (leptris#1456/#2xxx class), and the
+        // snapshot's offset arrays must still cover every linked
+        // attribute or the write overruns them. Count the linked list
+        // and take the larger of the two.
+        let linked = self.attributes().count();
+        let declared = unsafe { ffi::leptris_element_attribute_count(elem) };
+        if linked == 0 {
             return Ok(Vec::new());
         }
+        if linked != declared {
+            // attr_count wrapped (a byte): the snapshot's trailing
+            // offset write lands on an interior slot. Walk the
+            // attribute handles instead.
+            let mut out = Vec::with_capacity(linked);
+            let mut attr = unsafe { ffi::leptris_element_first_attribute(elem) };
+            while !attr.is_null() {
+                unsafe {
+                    let name = cstr_opt(ffi::leptris_attribute_get_name(attr))
+                        .unwrap_or("")
+                        .to_string();
+                    let value = cstr_opt(ffi::leptris_attribute_get_value(elem, attr))
+                        .unwrap_or("")
+                        .to_string();
+                    let prefix = cstr_opt(ffi::leptris_attribute_prefix(attr)).map(str::to_string);
+                    let namespace =
+                        cstr_opt(ffi::leptris_attribute_namespace_uri(attr)).map(str::to_string);
+                    out.push(AttributeRow {
+                        name,
+                        value,
+                        prefix,
+                        namespace,
+                    });
+                    attr = ffi::leptris_attribute_next(attr);
+                }
+            }
+            return Ok(out);
+        }
+        let count = linked;
         let cap = unsafe {
             ffi::leptris_element_attributes_snapshot(
                 elem,

@@ -288,3 +288,16 @@ fn has_doctype_reports_the_declaration() {
             .has_doctype()
     );
 }
+
+#[test]
+fn attribute_rows_survive_more_than_a_byte_of_attributes() {
+    let mut xml = String::from("<r");
+    for i in 0..300 {
+        xml.push_str(&format!(" a{i}=\"v\""));
+    }
+    xml.push_str("/>");
+    let doc = Document::parse(xml.as_bytes()).unwrap();
+    let rows = doc.root().unwrap().attribute_rows().unwrap();
+    assert_eq!(rows.len(), 300);
+    assert_eq!(rows[299].name, "a299");
+}
