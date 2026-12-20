@@ -278,3 +278,13 @@ fn empty_document_build_and_doc_level_writers() {
     let kinds: Vec<_> = doc.children().map(|n| n.kind()).collect();
     assert_eq!(kinds, vec![NodeKind::Pi, NodeKind::Element, NodeKind::Pi]);
 }
+
+#[test]
+fn has_doctype_reports_the_declaration() {
+    assert!(!Document::parse(b"<r/>").unwrap().has_doctype());
+    assert!(
+        Document::parse(br#"<!DOCTYPE r [<!ENTITY e "x">]><r>&e;</r>"#)
+            .unwrap()
+            .has_doctype()
+    );
+}

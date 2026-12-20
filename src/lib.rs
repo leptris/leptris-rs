@@ -929,6 +929,11 @@ impl Document {
         Ok(Document { raw })
     }
 
+    /// Whether the document carries a DOCTYPE declaration.
+    pub fn has_doctype(&self) -> bool {
+        !unsafe { ffi::leptris_document_internal_subset(self.raw) }.is_null()
+    }
+
     /// The document's child chain: prolog nodes, the root element,
     /// then epilog nodes — every kind, document order.
     pub fn children(&self) -> NodeChildren<'_> {
