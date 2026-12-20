@@ -81,6 +81,10 @@ pub struct LeptrisSerializeExtOptions {
 pub struct LeptrisNamespace {
     _private: [u8; 0],
 }
+#[repr(C)]
+pub struct LeptrisDoctype {
+    _private: [u8; 0],
+}
 /// The capability descriptor (leptris#1905): `leptris_capabilities()`
 /// returns this by value — bits append per the engine's contract.
 #[repr(C)]
@@ -458,6 +462,7 @@ pub struct LeptrisParseOptions {
 extern "C" {
     pub fn leptris_document_create() -> *mut LeptrisDocument;
     pub fn leptris_document_first_child(doc: *mut LeptrisDocument) -> LeptrisNodeRef;
+    pub fn leptris_document_internal_subset(doc: *mut LeptrisDocument) -> *mut LeptrisDoctype;
     pub fn leptris_node_first_child(node: LeptrisNodeRef) -> LeptrisNodeRef;
     pub fn leptris_node_next_sibling(node: LeptrisNodeRef) -> LeptrisNodeRef;
     pub fn leptris_element_expanded_name(
