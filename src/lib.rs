@@ -1200,6 +1200,26 @@ impl<'doc> Node<'doc> {
         }
     }
 
+    /// Replace a text, comment, or CDATA node's content.
+    ///
+    /// Returns [`Error::InvalidArg`] for any other node kind or for
+    /// content containing a NUL byte.
+    pub fn set_text_content(&self, content: &str) -> Result<()> {
+        let c = CString::new(content).map_err(|_| Error::InvalidArg)?;
+        let st = unsafe {
+            match self.kind() {
+                NodeKind::Text => ffi::leptris_text_node_set_content(self.raw, c.as_ptr()),
+                NodeKind::Comment => ffi::leptris_comment_node_set_content(self.raw, c.as_ptr()),
+                NodeKind::CData => ffi::leptris_cdata_node_set_content(self.raw, c.as_ptr()),
+                _ => return Err(Error::InvalidArg),
+            }
+        };
+        if st != ffi::LEPTRIS_OK {
+            return Err(Error::from_status(st));
+        }
+        Ok(())
+    }
+
     /// The processing instruction's target (PI-kind nodes only).
     pub fn pi_target(&self) -> Option<&'doc str> {
         if self.kind() != NodeKind::Pi {

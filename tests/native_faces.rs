@@ -301,3 +301,21 @@ fn attribute_rows_survive_more_than_a_byte_of_attributes() {
     assert_eq!(rows.len(), 300);
     assert_eq!(rows[299].name, "a299");
 }
+
+#[test]
+fn node_set_text_content_replaces_text_comment_and_cdata() {
+    let doc = Document::parse(b"<r>old<!--c--><![CDATA[d]]></r>").unwrap();
+    let root = doc.root().unwrap();
+    let nodes: Vec<_> = root.child_nodes().collect();
+    assert_eq!(nodes.len(), 3);
+    nodes[0].set_text_content("new").unwrap();
+    nodes[1].set_text_content("cc").unwrap();
+    nodes[2].set_text_content("dd").unwrap();
+    assert_eq!(
+        doc.serialize().unwrap(),
+        "<r>new<!--cc--><![CDATA[dd]]></r>"
+    );
+
+    let err = root.as_node().set_text_content("nope").unwrap_err();
+    assert!(matches!(err, Error::InvalidArg));
+}
