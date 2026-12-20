@@ -18,15 +18,33 @@ permissions:
 on:
   release:
     types: [published]
+  # Re-attach the bundle to an already-published release (a retry after
+  # a failed release-triggered run).
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Published release tag to (re)attach the wasm bundle to'
+        required: true
+        type: string
 
 jobs:
   build:
     name: Build + attach wasm bundle
     runs-on: ubuntu-latest
     steps:
+      - name: Resolve release tag
+        shell: bash
+        run: |
+          TAG="${{ github.event.release.tag_name || github.event.inputs.tag }}"
+          if [ -z "$TAG" ]; then
+            echo "::error::no release tag (release event or dispatch input)"
+            exit 1
+          fi
+          echo "RELEASE_TAG=$TAG" >> "$GITHUB_ENV"
+
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.event.release.tag_name }}
+          ref: ${{ github.event.release.tag_name || github.event.inputs.tag }}
 
       - name: Checkout engine repository
         uses: actions/checkout@v4
@@ -39,9 +57,13 @@ jobs:
         with:
           targets: wasm32-unknown-unknown
 
-      - uses: jetli/wasm-pack-action@v0.4.0
-        with:
-          version: latest
+      # Install from crates.io, same as ci.yml — the jetli action's
+      # "latest" lookup resolved to wasm-pack v0.9.1 on 2026-12-20,
+      # whose old wasm-opt rejects the current multi-table wasm output
+      # ("Only 1 table definition allowed in MVP"); crates.io's
+      # wasm-pack builds and optimizes the bundle cleanly.
+      - name: Install wasm-pack from crates.io
+        run: cargo install wasm-pack --locked
 
       - name: Build the wasm bundle
         shell: bash
@@ -64,7 +86,7 @@ jobs:
       - name: Package
         shell: bash
         run: |
-          VERSION="${GITHUB_REF_NAME#v}"
+          VERSION="${RELEASE_TAG#v}"
           VERSION="${VERSION#leptris-v}"
           tar -czf "leptris-wasm-${VERSION}.tgz" -C pkg .
           echo "ARTIFACT=leptris-wasm-${VERSION}.tgz" >> "$GITHUB_ENV"
@@ -73,7 +95,7 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          gh release upload "$GITHUB_REF_NAME" "$ARTIFACT" --clobber
+          gh release upload "$RELEASE_TAG" "$ARTIFACT" --clobber
 
       - name: Record the size budget
         env:
@@ -81,7 +103,7 @@ jobs:
         run: |
           # gh release comment does not exist on older gh builds —
           # append to the release body via the API instead.
-          RID=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$GITHUB_REF_NAME" \
+          RID=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$RELEASE_TAG" \
             --jq '.id')
           gh api "repos/$GITHUB_REPOSITORY/releases/$RID" \
             --jq '.body' > body.md
