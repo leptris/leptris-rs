@@ -153,6 +153,8 @@ extern "C" {
         elem: *mut LeptrisElement,
         attr: *mut LeptrisAttribute,
     ) -> *const c_char;
+    pub fn leptris_attribute_prefix(attr: *mut LeptrisAttribute) -> *const c_char;
+    pub fn leptris_attribute_namespace_uri(attr: *mut LeptrisAttribute) -> *const c_char;
 
     /* XPath */
     pub fn leptris_xpath_eval(
