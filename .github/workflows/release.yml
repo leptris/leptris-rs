@@ -60,8 +60,13 @@ jobs:
         run: |
           VER=$(cargo metadata --no-deps --format-version 1 | \
             jq -r '.packages[] | select(.name=="leptris") | .version')
-          if cargo search leptris --limit 1 2>/dev/null | \
-              grep -q "^leptris = \"$VER\""; then
+          # Existence check against the sparse index cargo publish itself
+          # consults. `cargo search` hits the crates.io search API, which
+          # can be unavailable/rate-limited on runners — a silent miss
+          # fell through to `cargo publish` and made every push to main
+          # after a release red with "already exists on crates.io index".
+          if curl -fsS "https://index.crates.io/le/pt/leptris" 2>/dev/null | \
+              grep -q "\"vers\":\"$VER\""; then
             echo "leptris $VER already published"
           else
             cargo publish --no-verify -p leptris \
