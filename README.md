@@ -28,32 +28,53 @@ returned from a document are document-owned and live until
 `leptris_document_free`; the wrappers encode that lifetime in Rust
 types.
 
-## Pointing the crate at an engine build
+## Build and link contract
 
-The crate does not build the C engine itself. It links a prebuilt shared
-library, resolved in this order:
+The crate never reimplements XML; it builds or links the C engine. Three
+modes, in resolution order:
 
-1. `LEPTRIS_LIB_PATH` — full path to the shared library file, or a
-   directory containing it.
-2. Fallback to the system linker search (`-lleptris`).
+### 1. Vendored build (recommended for downstream crates)
 
-The simplest engine build for development:
+```toml
+[dependencies]
+leptris = { version = "1.10", features = ["vendored"] }
+```
+
+With the `vendored` feature the crate compiles the engine sources bundled
+in `vendor/libleptris` (pinned to engine **v1.10.6** —
+`vendor/libleptris/ENGINE_VERSION`) into a static library via `cc`. No
+system `libleptris` install is needed on any supported native target
+(Linux, macOS, Windows). `LEPTRIS_SRC_PATH` may point at an unpacked
+engine source tree to build a different engine revision instead.
+
+Vendored build characteristics (the engine's default CMake source set):
+
+- **87 TUs** — the same source list as the engine's default CMake build.
+- Encoding conversion (iconv), utf8proc, and the DUCET/UCA collation
+  table are **not** built: UTF-8/UTF-16 only, codepoint and
+  `html-ascii-case-insensitive` collations apply (UCA URIs are rejected
+  as unknown, exactly like the engine's no-utf8proc build).
+- SIMD text scanning is included: NEON on aarch64; AVX2 on x86_64 when
+  the compiler accepts `-mavx2` (runtime-dispatched by the engine — the
+  baseline objects stay scalar-free of AVX2 instructions).
+- `leptris_version()` reports the bundled engine version.
+
+### 2. Prebuilt shared library
+
+`LEPTRIS_LIB_PATH` — full path to the shared library file, or a
+directory containing it. CI uses this after building the C library from
+source:
 
 ```sh
 cmake -B build-shared -S /path/to/leptris \
   -DCMAKE_BUILD_TYPE=Release \
   -DLEPTRIS_BUILD_SHARED=ON
 cmake --build build-shared -j4
+LEPTRIS_LIB_PATH=build-shared/src cargo test
 ```
 
 > **Warning:** the CMake option is `LEPTRIS_BUILD_SHARED`, *not*
 > `BUILD_SHARED`.
-
-Then run the crate against it:
-
-```sh
-LEPTRIS_LIB_PATH=build-shared/src cargo test
-```
 
 On macOS you may also need `DYLD_LIBRARY_PATH` pointing at the same
 directory when running the test binaries.
@@ -63,6 +84,48 @@ is GNU-ld syntax that `link.exe` rejects. Place `libleptris.dll`
 beside the executable or add the engine build directory to `PATH`;
 the build script records the directory in the crate's
 `LEPTRIS_LIB_DIR` environment variable either way.
+
+### 3. System linker fallback
+
+Plain `-lleptris` (the platform linker's search path, e.g. a distro
+package or an installed `libleptris`).
+
+### wasm32-unknown-unknown
+
+```toml
+leptris = { version = "1.10", features = ["wasm"] }
+```
+
+The `wasm` feature compiles the engine into the crate with the
+freestanding libc shim in `wasm/shim/`. It uses `LEPTRIS_SRC_PATH` when
+set, else the bundled `vendor/libleptris` tree — no source checkout is
+required for a downstream wasm build.
+
+## Serialization options
+
+`Document::serialize` uses the engine defaults. `serialize_with_options`
+covers indent / declaration / `expand_empty`; the full
+`SerializeOptions` struct adds the HTML-method knobs
+(`LeptrisSerializeExtOptions.html_method` / `indent_html`):
+
+```rust
+use leptris::{serialize_with, Document, HtmlMethod, SerializeOptions};
+
+let doc = Document::parse(b"<html><body><div><p>x</p></div></body></html>").unwrap();
+let out = serialize_with(&doc, &SerializeOptions {
+    indent: 2,
+    html_method: HtmlMethod::Html,
+    indent_html: true,
+    ..SerializeOptions::default()
+}).unwrap();
+```
+
+`HtmlMethod::DocumentDefault` (0) keeps the document's method (HTML for
+`parse_html`/`parse_html4` documents, XML otherwise); `HtmlMethod::Html`
+(1) forces the HTML method; `HtmlMethod::Xml` (-1) forces XML.
+`indent_html` nests the HTML-method layout with the indent machinery
+(libxml2 `format=1` shape); it is meaningful only with
+`html_method = HtmlMethod::Html` and `indent > 0`.
 
 ## The descriptor layout gate
 

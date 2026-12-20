@@ -24,9 +24,13 @@ js-sys = "0.3"
 [features]
 default = []
 # #1900: compile the engine INTO the crate for wasm32-unknown-unknown
-# (the shim provides the freestanding libc). Requires LEPTRIS_SRC_PATH
-# pointing at an engine source tree (CI fetches the pinned tarball).
+# (the shim provides the freestanding libc). Uses LEPTRIS_SRC_PATH when
+# set, else the bundled vendor/libleptris tree.
 wasm = []
+# Build libleptris from the bundled sources (vendor/libleptris, engine
+# v1.10.6) into a static library — no system libleptris install needed.
+# Native targets; see README "Vendored build".
+vendored = []
 
 [build-dependencies]
 cc = "1"
