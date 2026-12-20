@@ -49,8 +49,18 @@ jobs:
         id: auth
         uses: rust-lang/crates-io-auth-action@v1
 
-      - name: Run release-plz
+      # Split the combined action into its two commands so the custom
+      # publish (publish = false in release-plz.toml — the crate links
+      # the SYSTEM libleptris) sits between them: release tags/publishes
+      # the git release, the publish step uploads the crate, and only
+      # then release-pr runs. Running release-pr before the publish saw
+      # "local version > registry version" on a just-merged release
+      # commit and opened a stray changelog-only PR for the version
+      # already released (#105, #110).
+      - name: release-plz release (tag + GitHub release)
         uses: MarcoIeni/release-plz-action@v0.5
+        with:
+          command: release
         env:
           GITHUB_TOKEN: ${{ secrets.LEPTRIS_CI_PAT_TOKEN || github.token }}
           CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
@@ -73,3 +83,10 @@ jobs:
               --token "${{ steps.auth.outputs.token }}"
             echo "published leptris $VER"
           fi
+
+      - name: release-plz release-pr
+        uses: MarcoIeni/release-plz-action@v0.5
+        with:
+          command: release-pr
+        env:
+          GITHUB_TOKEN: ${{ secrets.LEPTRIS_CI_PAT_TOKEN || github.token }}
