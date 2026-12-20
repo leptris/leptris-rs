@@ -1,0 +1,80 @@
+# PATCH-ONLY LAW: a Cargo.toml version bump must stay on the SAME
+# major.minor line and raise the patch component only (1.10.x ->
+# 1.10.x+1). release-plz computes minor/major bumps from feat:/
+# breaking-change commits, which pushed the crate 1.10.0 -> 1.11.0
+# (2026-12-20); this check fails such a PR so the release PR version is
+# corrected to the next patch before merge.
+name: Version guard
+
+on:
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  patch-only:
+    name: Version bump is patch-only
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Check Cargo.toml version bump
+        shell: bash
+        run: |
+          python3 - "${{ github.event.pull_request.base.sha }}" <<'PY'
+          import re
+          import subprocess
+          import sys
+
+          base_sha = sys.argv[1]
+          base_toml = subprocess.check_output(
+              ["git", "show", f"{base_sha}:Cargo.toml"], text=True)
+          with open("Cargo.toml") as fh:
+              head_toml = fh.read()
+
+
+          def version(text):
+              in_pkg = False
+              for line in text.splitlines():
+                  s = line.strip()
+                  if s.startswith("["):
+                      in_pkg = (s == "[package]")
+                      continue
+                  if in_pkg:
+                      m = re.match(r'version\s*=\s*"([^"]+)"', s)
+                      if m:
+                          return m.group(1)
+              return None
+
+
+          base, head = version(base_toml), version(head_toml)
+          print(f"base version: {base}, head version: {head}")
+          if base is None or head is None:
+              print("::error::could not read [package] version from Cargo.toml")
+              sys.exit(1)
+          if base == head:
+              print("no version change")
+              sys.exit(0)
+          try:
+              b = tuple(int(x) for x in base.split(".")[:3])
+              h = tuple(int(x) for x in head.split(".")[:3])
+          except ValueError:
+              print(f"::error::non-numeric version: {base} -> {head}")
+              sys.exit(1)
+          if h < b:
+              print(f"version decrease (explicit revert): {base} -> {head} OK")
+              sys.exit(0)
+          if h[0] != b[0] or h[1] != b[1]:
+              print(f"::error::version bump {base} -> {head} is NOT patch-only; "
+                    f"stay on {b[0]}.{b[1]}.x and raise the patch component")
+              sys.exit(1)
+          if h[2] <= b[2]:
+              print(f"::error::version bump {base} -> {head} must raise the "
+                    f"patch component")
+              sys.exit(1)
+          print(f"patch-only version bump OK: {base} -> {head}")
+          PY
