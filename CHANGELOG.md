@@ -71,6 +71,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Ride rng_regex.c - the #2184 dialect split broke the wasm link by @[object]
 - Guard -Wl,-rpath by target env - msvc links ([#88](https://github.com/leptris/leptris-rs/pull/88)) by @[object]
 
+### Added
+
+- C14n_canonicalize_with_comments — explicit comment policy over c14n_ex by @[object]
+- Document::has_doctype over leptris_document_internal_subset ([#98](https://github.com/leptris/leptris-rs/pull/98)) by @[object]
+- Document::new + document-level PI/comment writers ([#98](https://github.com/leptris/leptris-rs/pull/98)) by @[object]
+- Native safe-API faces for parse options, node walks, namespaces and mutation ([#98](https://github.com/leptris/leptris-rs/pull/98)) by @[object]
+
+### Fixed
+
+- Attribute_rows past 255 attributes — handle walk when attr_count wraps ([#98](https://github.com/leptris/leptris-rs/pull/98)) by @[object]
+
 ## [1.6.2] - 2026-11-02
 
 ### Added
