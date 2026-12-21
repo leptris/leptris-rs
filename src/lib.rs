@@ -263,6 +263,13 @@ impl Document {
         };
         Ok(s)
     }
+
+    /// Serialize as HTML with the §16.2 HTML method (compact, no XML
+    /// declaration) — the Document convenience over
+    /// [`serialize_html_with_options`].
+    pub fn serialize_html(&self) -> Result<String> {
+        serialize_html_with_options(self, &SerializeOptions::default())
+    }
 }
 
 /// Which serialization method to use (§16.2; the engine's
@@ -383,6 +390,47 @@ pub fn serialize_with_options(
             xml_declaration,
             expand_empty,
             ..SerializeOptions::default()
+        },
+    )
+}
+
+/// Serialize ANY document with the §16.2 HTML method — void elements
+/// unclosed, raw-text `script`/`style`, HTML attribute escaping — the
+/// safe wrapper over the engine's `leptris_document_serialize_html`
+/// entry (#126).
+///
+/// `indent` 0 = compact, >0 = pretty-print with N spaces;
+/// `expand_empty` is honored where the HTML method supports it (void
+/// elements keep their HTML shape either way). For the HTML-specific
+/// `indent_html` layout knob use [`serialize_html_with_options`].
+pub fn serialize_html(
+    doc: &Document,
+    indent: i32,
+    xml_declaration: bool,
+    expand_empty: bool,
+) -> Result<String> {
+    serialize_html_with_options(
+        doc,
+        &SerializeOptions {
+            indent,
+            xml_declaration,
+            expand_empty,
+            ..SerializeOptions::default()
+        },
+    )
+}
+
+/// Serialize with the §16.2 HTML method and the full [`SerializeOptions`]
+/// surface: `indent`, `xml_declaration`, `expand_empty` and the
+/// HTML-specific `indent_html` nesting knob. The `html_method` field is
+/// forced to [`HtmlMethod::Html`] — this works on any document,
+/// HTML-parsed or not (#126).
+pub fn serialize_html_with_options(doc: &Document, options: &SerializeOptions) -> Result<String> {
+    serialize_with(
+        doc,
+        &SerializeOptions {
+            html_method: HtmlMethod::Html,
+            ..options.clone()
         },
     )
 }

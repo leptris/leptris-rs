@@ -128,6 +128,10 @@ extern "C" {
         doc: *mut LeptrisDocument,
         options: *mut LeptrisSerializeOptions, /* NULL = defaults */
     ) -> *mut c_char;
+    pub fn leptris_document_serialize_html(
+        doc: *mut LeptrisDocument,
+        options: *const LeptrisSerializeOptionsFull, /* NULL = defaults */
+    ) -> *mut c_char;
 
     /* Element */
     pub fn leptris_element_name(elem: *mut LeptrisElement) -> *const c_char;
