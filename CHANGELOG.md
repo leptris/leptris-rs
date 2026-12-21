@@ -103,6 +103,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Vendored libleptris build + HTML serialization options ([#113](https://github.com/leptris/leptris-rs/pull/113)) by @[object]
 
+### Fixed
+
+- Vendor libleptris 1.10.7 (WHATWG head-run whitespace fix) by @[object]
+
 ## [1.6.2] - 2026-11-02
 
 ### Added
