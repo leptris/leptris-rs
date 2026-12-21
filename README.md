@@ -127,6 +127,32 @@ let out = serialize_with(&doc, &SerializeOptions {
 (libxml2 `format=1` shape); it is meaningful only with
 `html_method = HtmlMethod::Html` and `indent > 0`.
 
+For HTML output on any document, `serialize_html` is the direct safe
+wrapper over the engine's `leptris_document_serialize_html` entrypoint
+(void elements unclosed, raw `script`/`style`, no XML declaration):
+
+```rust
+use leptris::{serialize_html, serialize_html_with_options, Document, SerializeOptions};
+
+let doc = Document::parse(b"<html><body><br/><p>x</p></body></html>").unwrap();
+let html = serialize_html(&doc, 2, false, true).unwrap(); // indent, xml_declaration, expand_empty
+assert!(html.contains("<br>"));
+
+let nested = serialize_html_with_options(&doc, &SerializeOptions {
+    indent: 2,
+    indent_html: true,
+    ..SerializeOptions::default()
+}).unwrap();
+assert_eq!(doc.serialize_html().unwrap(), serialize_html(&doc, 0, false, false).unwrap());
+```
+
+`serialize_html_with_options` forces `html_method = HtmlMethod::Html`
+and honors the full `SerializeOptions` surface (`indent`,
+`xml_declaration`, `expand_empty`, `indent_html`); `Document::serialize_html`
+is the compact-default convenience. Parity with the engine's C
+`leptris_document_serialize_html` is pinned by
+`tests/serialize_options.rs`.
+
 ## The descriptor layout gate
 
 `leptris-descriptor` mirrors the `#[repr(C)]` layout of the engine's
