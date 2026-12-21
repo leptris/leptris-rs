@@ -115,6 +115,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Normalize source paths in vendored build filters for Windows ([#124](https://github.com/leptris/leptris-rs/pull/124)) by @[object]
 
+### Fixed
+
+- Safe HTML-method serialization — serialize_html/serialize_html_with_options ([#126](https://github.com/leptris/leptris-rs/pull/126)) by @[object]
+
 ## [1.6.2] - 2026-11-02
 
 ### Added
