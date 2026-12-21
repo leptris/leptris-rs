@@ -204,7 +204,7 @@ fn build_vendored() {
     let mut files: Vec<PathBuf> = Vec::new();
     collect_c(&engine_src, &mut files);
     files.retain(|f| {
-        let p = f.to_string_lossy();
+        let p = f.to_string_lossy().replace('\\', "/");
         !(p.contains("encoding/encoding.c")
             || p.contains("encoding/encoders.c")
             || p.contains("unicode/unicode.c")
@@ -307,7 +307,7 @@ fn build_wasm() {
     let mut files: Vec<PathBuf> = Vec::new();
     collect_c(&engine_src, &mut files);
     files.retain(|f| {
-        let p = f.to_string_lossy();
+        let p = f.to_string_lossy().replace('\\', "/");
         if p.contains("encoding/encoding.c")
             || p.contains("unicode/unicode.c")
             || p.contains("simd_text_avx2.c")
