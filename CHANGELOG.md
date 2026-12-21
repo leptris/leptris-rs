@@ -119,6 +119,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Safe HTML-method serialization — serialize_html/serialize_html_with_options ([#126](https://github.com/leptris/leptris-rs/pull/126)) by @[object]
 
+### Fixed
+
+- Use sysctl for x86_64 Darwin CPU detection by @[object]
+
 ## [1.6.2] - 2026-11-02
 
 ### Added
