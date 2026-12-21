@@ -111,6 +111,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Vendor libleptris 1.10.8 (html4 nested-table parity) by @[object]
 
+### Other
+
+- Normalize source paths in vendored build filters for Windows ([#124](https://github.com/leptris/leptris-rs/pull/124)) by @[object]
+
 ## [1.6.2] - 2026-11-02
 
 ### Added
