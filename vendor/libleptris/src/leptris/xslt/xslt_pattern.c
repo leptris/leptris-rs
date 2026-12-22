@@ -13,6 +13,7 @@
  * document node, so child::name cannot select the root itself). */
 #include "xslt_internal.h"
 #include "../dom/element.h"   /* LeptrisAttributeNode */
+#include "../dom/edges.h"     /* O(1) parent / next-sibling edges (#2414) */
 #include <stdio.h>
 
 /* ============================================================
@@ -286,19 +287,36 @@ static int step_nodetest_at(const XsltPatStep* s, LeptrisNodeRef n,
     }
 }
 
-/* Position of n among its siblings matching the step's node test
- * (XPath §2.4: a numeric predicate compares against the context
- * position). Walks BACK from n, so the common [1] stops at the
- * first matching sibling. */
-static unsigned long step_sibling_position(const XsltPatStep* s,
-                                           LeptrisNodeRef n,
-                                           LeptrisXPathNsSet ns) {
-    unsigned long pos = 1;
-    for (LeptrisNodeRef c = (LeptrisNodeRef)leptris_node_previous_sibling(n);
-         c; c = (LeptrisNodeRef)leptris_node_previous_sibling(c)) {
-        if (step_nodetest_at(s, c, ns) == 1) pos++;
+/* Whether n is at position `num` among its siblings matching the
+ * step's node test (XPath §2.4: a numeric predicate compares against
+ * the context position). ONE forward walk of the parent's child chain
+ * from the first child — next-sibling edges are O(1), while the
+ * public previous_sibling() re-walks the chain from the top on every
+ * call — and the walk STOPS the moment the count reaches `num` (the
+ * predicate holds iff that child is n; passing n below `num` is a
+ * miss). A [1] pattern therefore tests the FIRST child, never the
+ * parent's width: the 7c9b6f74 early-exit walk still called
+ * previous_sibling() per candidate, which is O(siblings) per call —
+ * the transform stayed quadratic in the sibling count (leptris#2414). */
+static int step_position_matches(const XsltPatStep* s, LeptrisNodeRef n,
+                                 LeptrisXPathNsSet ns, double num) {
+    if (!(num >= 1.0)) return 0; /* [0], a negative, NaN: no position matches */
+    LeptrisElement parent = leptris_node_parent_inline(n);
+    if (!parent) return num == 1.0; /* parentless: position 1 */
+    int seen_n = 0;
+    unsigned long pos = 0;
+    for (LeptrisNodeRef c = (LeptrisNodeRef)leptris_elem_first_child(parent);
+         c; c = (LeptrisNodeRef)leptris_tree_node_next_sibling(c)) {
+        if (step_nodetest_at(s, c, ns) == 1) {
+            pos++;
+            if ((double)pos == num) return c == n;
+        }
+        if (c == n) {
+            seen_n = 1;
+            break; /* n's position is < num */
+        }
     }
-    return pos;
+    return !seen_n && num == 1.0; /* n not in the chain: the old pos=1 */
 }
 
 /* One ladder step against one node: node test + predicate. 1 match,
@@ -318,7 +336,6 @@ static int step_matches_at(const XsltPatStep* s, LeptrisNodeRef n,
         if (!r) return 0;
         if (r->type == XPATH_RESULT_NUMBER) {
             double num;
-            unsigned long pos;
             if (s->is_attr || pi != 0) {
                 /* attribute order — or a position over the node-set
                  * a preceding predicate filters: general ladder */
@@ -328,9 +345,8 @@ static int step_matches_at(const XsltPatStep* s, LeptrisNodeRef n,
             /* A numeric predicate is true iff the context position
              * equals the number (§2.4). */
             num = leptris_xpath_result_number(r);
-            pos = step_sibling_position(s, n, ns);
             leptris_xpath_result_free(r);
-            if ((double)pos != num) return 0;
+            if (!step_position_matches(s, n, ns, num)) return 0;
             continue;
         }
         m = xpath_to_boolean(r) ? 1 : 0;
