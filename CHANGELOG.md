@@ -127,6 +127,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Vendor libleptris 1.10.9 (xslt positional predicate linear walk) by @[object]
 
+### Fixed
+
+- Vendor libleptris 1.10.10 (compact overflow table process-wide, #2422) by @[object]
+
 ## [1.6.2] - 2026-11-02
 
 ### Added
