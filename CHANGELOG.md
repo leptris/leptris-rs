@@ -131,6 +131,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Vendor libleptris 1.10.10 (compact overflow table process-wide, #2422) by @[object]
 
+### Fixed
+
+- Vendor libleptris 1.10.11 (recover-mode libxml2 parity, #2428) ([#135](https://github.com/leptris/leptris-rs/pull/135)) by @[object]
+
 ## [1.6.2] - 2026-11-02
 
 ### Added
