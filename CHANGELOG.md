@@ -143,6 +143,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Vendor libleptris 1.10.13 (Ractor-safe XPath cache, recover parity) ([#139](https://github.com/leptris/leptris-rs/pull/139)) by @[object]
 
+### Fixed
+
+- Vendor libleptris 1.10.14 (process-wide XSLT dispatch generation) ([#141](https://github.com/leptris/leptris-rs/pull/141)) by @[object]
+
 ## [1.6.2] - 2026-11-02
 
 ### Added
