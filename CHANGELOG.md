@@ -159,6 +159,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Vendor libleptris 1.10.18 (small-document fixed cost; batch-drop RSS) ([#147](https://github.com/leptris/leptris-rs/pull/147)) by @[object]
 
+### Fixed
+
+- Define _BSD_SOURCE so glibc 2.17 (manylinux2014) sees MAP_ANONYMOUS by @[object]
+
 ## [1.6.2] - 2026-11-02
 
 ### Added
