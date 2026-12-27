@@ -10,7 +10,7 @@
 // wrappers currently use — unused decls are intentional.
 #![allow(dead_code)]
 
-use std::os::raw::{c_char, c_int};
+use std::os::raw::{c_char, c_int, c_uint};
 
 pub type LeptrisStatus = c_int;
 
@@ -514,4 +514,282 @@ extern "C" {
         elem: *mut LeptrisElement,
         uri: *const c_char,
     ) -> LeptrisStatus;
+}
+
+/* ---- validation / transform / diff / descriptor faces (rs#151) ----
+ * Mirrors the rest of the public headers: schematron + diff + the
+ * XSD structured report from src/include/leptris.h (1.10.18),
+ * leptris/xquery/xquery.h, and leptris/descriptor.h. */
+
+#[repr(C)]
+pub struct LeptrisSchematron {
+    _private: [u8; 0],
+}
+#[repr(C)]
+pub struct LeptrisXslt {
+    _private: [u8; 0],
+}
+#[repr(C)]
+pub struct LeptrisXQuery {
+    _private: [u8; 0],
+}
+#[repr(C)]
+pub struct LeptrisDiff {
+    _private: [u8; 0],
+}
+#[repr(C)]
+pub struct LeptrisPlan {
+    _private: [u8; 0],
+}
+#[repr(C)]
+pub struct LeptrisPlanResult {
+    _private: [u8; 0],
+}
+
+/* Diff op kinds and flags (leptris/types.h LeptrisDiffOpType /
+ * LeptrisDiffFlags; both enums are int-sized in the C ABI). */
+pub const LEPTRIS_DIFF_DEFAULT: c_int = 0;
+pub const LEPTRIS_DIFF_IGNORE_WS_TEXT: c_int = 1;
+pub const LEPTRIS_DIFF_INSERT: c_int = 1;
+pub const LEPTRIS_DIFF_DELETE: c_int = 2;
+pub const LEPTRIS_DIFF_UPDATE_TEXT: c_int = 3;
+pub const LEPTRIS_DIFF_UPDATE_ATTR: c_int = 4;
+
+/* One XSD validation finding (leptris.h LeptrisXsdErrorRecord,
+ * leptris#1841). All strings are schema-owned. */
+#[repr(C)]
+pub struct LeptrisXsdErrorRecord {
+    pub kind: *const c_char,
+    pub component: *const c_char,
+    pub line: c_uint,
+    pub column: c_uint,
+    pub message: *const c_char,
+}
+
+extern "C" {
+    /* XSD validation report + version + file compile */
+    pub fn leptris_xsd_compile_file(
+        path: *const c_char,
+        status: *mut LeptrisStatus,
+    ) -> *mut LeptrisXsdSchema;
+    pub fn leptris_xsd_declaration_count(schema: *mut LeptrisXsdSchema) -> usize;
+    pub fn leptris_xsd_version(schema: *mut LeptrisXsdSchema) -> *const c_char;
+    pub fn leptris_xsd_error_report(
+        schema: *mut LeptrisXsdSchema,
+        out: *mut *const LeptrisXsdErrorRecord,
+    ) -> usize;
+
+    /* Schematron (leptris.h) */
+    pub fn leptris_schematron_parse(
+        schema: *const c_char,
+        len: usize,
+        status: *mut LeptrisStatus,
+    ) -> *mut LeptrisSchematron;
+    pub fn leptris_schematron_parse_file(
+        path: *const c_char,
+        status: *mut LeptrisStatus,
+    ) -> *mut LeptrisSchematron;
+    pub fn leptris_schematron_parse_phase(
+        schema: *const c_char,
+        len: usize,
+        phase_id: *const c_char,
+        status: *mut LeptrisStatus,
+    ) -> *mut LeptrisSchematron;
+    pub fn leptris_schematron_free(sch: *mut LeptrisSchematron);
+    pub fn leptris_schematron_valid(
+        sch: *mut LeptrisSchematron,
+        doc: *mut LeptrisDocument,
+    ) -> c_int;
+    pub fn leptris_schematron_validate(
+        sch: *mut LeptrisSchematron,
+        doc: *mut LeptrisDocument,
+    ) -> *mut LeptrisDocument;
+    pub fn leptris_schematron_error(sch: *mut LeptrisSchematron) -> *const c_char;
+
+    /* XSLT 1.0-3.0 (leptris.h) */
+    pub fn leptris_xslt_parse(
+        stylesheet_xml: *const c_char,
+        len: usize,
+    ) -> *mut LeptrisXslt;
+    pub fn leptris_xslt_parse_file(path: *const c_char) -> *mut LeptrisXslt;
+    pub fn leptris_xslt_free(xslt: *mut LeptrisXslt);
+    pub fn leptris_xslt_apply(
+        xslt: *mut LeptrisXslt,
+        doc: *mut LeptrisDocument,
+    ) -> *mut LeptrisDocument;
+    pub fn leptris_xslt_apply_string(
+        xslt: *mut LeptrisXslt,
+        doc: *mut LeptrisDocument,
+    ) -> *mut c_char;
+    pub fn leptris_xslt_apply_params(
+        xslt: *mut LeptrisXslt,
+        doc: *mut LeptrisDocument,
+        pairs: *const *const c_char,
+        count: usize,
+    ) -> *mut LeptrisDocument;
+    pub fn leptris_xslt_apply_string_params(
+        xslt: *mut LeptrisXslt,
+        doc: *mut LeptrisDocument,
+        pairs: *const *const c_char,
+        count: usize,
+    ) -> *mut c_char;
+    pub fn leptris_exslt_enable(doc: *mut LeptrisDocument) -> LeptrisStatus;
+
+    /* XQuery 1.0 (leptris/xquery/xquery.h) */
+    pub fn leptris_xquery_parse(query: *const c_char, len: usize) -> *mut LeptrisXQuery;
+    pub fn leptris_xquery_eval(
+        query: *mut LeptrisXQuery,
+        doc: *mut LeptrisDocument,
+        context_node: *mut LeptrisElement,
+    ) -> *mut LeptrisXPathResult;
+    pub fn leptris_xquery_eval_params(
+        query: *mut LeptrisXQuery,
+        doc: *mut LeptrisDocument,
+        context_node: *mut LeptrisElement,
+        names: *const *const c_char,
+        selects: *const *const c_char,
+        count: usize,
+    ) -> *mut LeptrisXPathResult;
+    pub fn leptris_xquery_free(query: *mut LeptrisXQuery);
+
+    /* XML diff (leptris.h) */
+    pub fn leptris_diff(
+        a: *mut LeptrisDocument,
+        b: *mut LeptrisDocument,
+        flags: c_int,
+        status: *mut LeptrisStatus,
+    ) -> *mut LeptrisDiff;
+    pub fn leptris_diff_free(diff: *mut LeptrisDiff);
+    pub fn leptris_diff_op_count(diff: *mut LeptrisDiff) -> usize;
+    pub fn leptris_diff_op_type(diff: *mut LeptrisDiff, index: usize) -> c_int;
+    pub fn leptris_diff_op_path(diff: *mut LeptrisDiff, index: usize) -> *const c_char;
+    pub fn leptris_diff_op_name(diff: *mut LeptrisDiff, index: usize) -> *const c_char;
+    pub fn leptris_diff_op_before(diff: *mut LeptrisDiff, index: usize) -> *const c_char;
+    pub fn leptris_diff_op_after(diff: *mut LeptrisDiff, index: usize) -> *const c_char;
+    pub fn leptris_diff_serialize(diff: *mut LeptrisDiff) -> *mut c_char;
+
+    /* Descriptor plan (leptris/descriptor.h) */
+    pub fn leptris_plan_abi_version() -> u32;
+    pub fn leptris_plan_spec_struct_size() -> usize;
+    pub fn leptris_plan_element_row_size() -> usize;
+    pub fn leptris_plan_child_row_size() -> usize;
+    pub fn leptris_plan_attr_row_size() -> usize;
+    pub fn leptris_plan_predicate_row_size() -> usize;
+    pub fn leptris_plan_build(
+        spec: *const LeptrisPlanSpec,
+        status: *mut LeptrisStatus,
+    ) -> *mut LeptrisPlan;
+    pub fn leptris_plan_free(plan: *mut LeptrisPlan);
+    pub fn leptris_plan_walk(
+        doc: *mut LeptrisDocument,
+        ctx: *mut LeptrisElement,
+        plan: *mut LeptrisPlan,
+        status: *mut LeptrisStatus,
+    ) -> *mut LeptrisPlanResult;
+    pub fn leptris_plan_result_free(result: *mut LeptrisPlanResult);
+    pub fn leptris_plan_value_kind(v: *mut LeptrisPlanResult) -> c_int;
+    pub fn leptris_plan_value_name(v: *mut LeptrisPlanResult) -> *const c_char;
+    pub fn leptris_plan_value_type_tag(v: *mut LeptrisPlanResult) -> u8;
+    pub fn leptris_plan_value_string(v: *mut LeptrisPlanResult) -> *const c_char;
+    pub fn leptris_plan_value_length(v: *mut LeptrisPlanResult) -> usize;
+    pub fn leptris_plan_value_position(v: *mut LeptrisPlanResult) -> usize;
+    pub fn leptris_plan_value_node_kind(v: *mut LeptrisPlanResult) -> u8;
+    pub fn leptris_plan_value_order_index(v: *mut LeptrisPlanResult) -> u32;
+    pub fn leptris_plan_value_count(v: *mut LeptrisPlanResult) -> usize;
+    pub fn leptris_plan_value_at(
+        v: *mut LeptrisPlanResult,
+        i: usize,
+    ) -> *mut LeptrisPlanResult;
+    pub fn leptris_plan_value_attribute(
+        v: *mut LeptrisPlanResult,
+        wire_name: *const c_char,
+    ) -> *const c_char;
+}
+
+/* Plan kind / flag / ns-form / value-kind constants
+ * (leptris/descriptor.h). Enum values only ever append. */
+pub const LEPTRIS_PLAN_ABI_VERSION: u32 = 1;
+pub const LEPTRIS_PLAN_KIND_SCALAR: u8 = 1;
+pub const LEPTRIS_PLAN_KIND_COLLECTION: u8 = 2;
+pub const LEPTRIS_PLAN_KIND_NESTED: u8 = 3;
+pub const LEPTRIS_PLAN_KIND_RAW: u8 = 4;
+pub const LEPTRIS_PLAN_KIND_CONTENT: u8 = 5;
+pub const LEPTRIS_PLAN_KIND_CALLBACK: u8 = 6;
+pub const LEPTRIS_PLAN_KIND_WILDCARD: u8 = 7;
+
+pub const LEPTRIS_PLAN_FLAG_MIXED_CONTENT: u16 = 0x1;
+pub const LEPTRIS_PLAN_FLAG_ORDERED: u16 = 0x2;
+pub const LEPTRIS_PLAN_FLAG_CDATA: u16 = 0x4;
+pub const LEPTRIS_PLAN_FLAG_NS_LENIENT: u16 = 0x8;
+pub const LEPTRIS_PLAN_FLAG_EMIT_ORDER_SPINE: u16 = 0x10;
+
+pub const LEPTRIS_PLAN_NS_NONE: u8 = 0;
+pub const LEPTRIS_PLAN_NS_EXACT: u8 = 1;
+pub const LEPTRIS_PLAN_NS_ANY: u8 = 2;
+pub const LEPTRIS_PLAN_NS_UNQUALIFIED: u8 = 3;
+
+pub const LEPTRIS_PLAN_VALUE_ELEMENT: c_int = 0;
+pub const LEPTRIS_PLAN_VALUE_SCALAR: c_int = 1;
+pub const LEPTRIS_PLAN_VALUE_COLLECTION: c_int = 2;
+pub const LEPTRIS_PLAN_VALUE_RAW: c_int = 3;
+pub const LEPTRIS_PLAN_VALUE_CALLBACK: c_int = 4;
+
+/* `leptris/descriptor.h` POD records. Field order is the ABI — the
+ * layout gate in `plan::tests` compares every size against the
+ * loaded engine's own `leptris_plan_*_row_size` introspection. */
+#[repr(C)]
+pub struct LeptrisAttrPredicate {
+    pub wire_name: *const c_char,
+    pub expected_value: *const c_char,
+}
+
+#[repr(C)]
+pub struct LeptrisAttrPlan {
+    pub wire_name: *const c_char,
+    pub kind: u8,
+    pub type_tag: u8,
+    pub predicate_count: u16,
+    pub pad_pred: u16,
+    pub predicates: *const LeptrisAttrPredicate,
+    pub ns_form: u8,
+    pub pad_ns: u8,
+    pub ns_uri: *const c_char,
+    pub ns_prefix: *const c_char,
+}
+
+#[repr(C)]
+pub struct LeptrisChildPlan {
+    pub wire_name: *const c_char,
+    pub kind: u8,
+    pub type_tag: u8,
+    pub child_plan_index: i32,
+    pub ns_form: u8,
+    pub pad0: u8,
+    pub ns_uri: *const c_char,
+    pub predicate_count: u16,
+    pub pad_pred: u16,
+    pub predicates: *const LeptrisAttrPredicate,
+    pub ns_prefix: *const c_char,
+}
+
+#[repr(C)]
+pub struct LeptrisElementPlan {
+    pub element_name: *const c_char,
+    pub ns_form: u8,
+    pub pad0: u8,
+    pub ns_uri: *const c_char,
+    pub attribute_count: u32,
+    pub child_count: u32,
+    pub attribute_plans: *const LeptrisAttrPlan,
+    pub child_plans: *const LeptrisChildPlan,
+    pub flags: u16,
+    pub pad1: u16,
+    pub ns_prefix: *const c_char,
+}
+
+#[repr(C)]
+pub struct LeptrisPlanSpec {
+    pub abi_version: u32,
+    pub plan_count: u32,
+    pub plans: *const LeptrisElementPlan,
 }

@@ -31,6 +31,17 @@ mod ffi;
 
 mod guards;
 
+// rs#151: the validation / transform / diff / descriptor faces the
+// ruby, python and wasm bindings already serve — XSD, Schematron,
+// XSLT (1.0 through 3.0), XQuery, tree diff and the descriptor plan.
+pub mod diff;
+pub mod plan;
+pub mod schematron;
+pub mod xquery;
+pub mod xsd;
+pub mod xslt;
+pub mod xslt30;
+
 // #1900: the wasm-bindgen face (wasm32 + `wasm` feature only —
 // native targets keep the dynamic-link Document API).
 #[cfg(all(target_arch = "wasm32", feature = "wasm"))]
