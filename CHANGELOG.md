@@ -163,6 +163,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Define _BSD_SOURCE so glibc 2.17 (manylinux2014) sees MAP_ANONYMOUS by @[object]
 
+### Fixed
+
+- Vendor libleptris 1.10.19 (XSLT + scorecard wave) ([#152](https://github.com/leptris/leptris-rs/pull/152)) by @[object]
+
 ## [1.6.2] - 2026-11-02
 
 ### Added
