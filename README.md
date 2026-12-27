@@ -153,6 +153,56 @@ is the compact-default convenience. Parity with the engine's C
 `leptris_document_serialize_html` is pinned by
 `tests/serialize_options.rs`.
 
+## Validation, transform, diff and descriptor faces
+
+Besides parsing and XPath, the crate wraps the engine's validation,
+transform, diff and descriptor faces with the same shape — an owned
+handle freed on drop, `Result<_, Error>` on every fallible call
+(`#151`):
+
+```rust
+use leptris::{xsd, schematron, xslt, xslt30, xquery, diff, plan, Document};
+
+// XSD: compile once, validate many. An empty Vec = valid.
+let schema = xsd::Schema::compile(xsd_text).unwrap();
+let violations = schema.validate(&doc).unwrap();       // Vec<xsd::Violation>
+
+// Schematron: the SVRL report comes back as a queryable Document.
+let sch = schematron::Schema::compile(sch_text, Some("quick")).unwrap();
+let svrl = sch.validate(&doc).unwrap();                  // Document
+assert!(!sch.is_valid(&doc));
+
+// XSLT 1.0 and 3.0 share one compiled face; the processor reads the
+// stylesheet's version attribute.
+let style = xslt::Stylesheet::compile(xsl_text).unwrap();
+let result = style.apply(&doc).unwrap();                 // Document
+let text = style.apply_string(&doc).unwrap();            // String
+let s30 = xslt30::Stylesheet::compile(xsl30_text).unwrap();
+
+// XQuery: a compiled query, or the one-shot eval.
+let hits = xquery::eval(&doc, "for $i in //item where $i/@qty > 3 return $i/name").unwrap();
+let query = xquery::Query::compile("count(//item)").unwrap();
+
+// Tree diff: an ordered edit script between two documents.
+let d = diff::open(&before, &after, diff::Options::default()).unwrap();
+for op in d.ops() { /* DiffOpKind + path + before/after payloads */ }
+
+// Descriptor plan: build a plan tree, materialize a subtree in one call.
+let descriptor = plan::Descriptor::build(
+    plan::NodeSpec::new("catalog").attr("version", 1).nested("item", item_spec),
+).unwrap();
+let walk = descriptor.walk(&doc).unwrap();
+let version = walk.attribute("version");                 // Option<&str>
+```
+
+`xsd::Violation` carries the engine's structured record (`kind`,
+`component`, `line`, `column`, `message`); `plan::Walk`/`plan::Value`
+read the materialized tree (`kind`, `name`, `type_tag`, `string`,
+`attribute`, nested `at(i)`). The `#[repr(C)]` plan records this crate
+packs are gated the same way as the descriptor crate's mirror (below).
+`tests/validation_faces.rs`, `tests/transform_faces.rs` and
+`tests/diff_plan_faces.rs` pin each face against the engine.
+
 ## The descriptor layout gate
 
 `leptris-descriptor` mirrors the `#[repr(C)]` layout of the engine's
