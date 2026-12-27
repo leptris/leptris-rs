@@ -338,6 +338,25 @@ struct leptris_document {
     struct leptris_mut_elem_block* mut_elem_blocks;
     struct leptris_element* mut_elem_cursor;
     struct leptris_element* mut_elem_end;
+    /* #2461 create-freshness certificate: the element this document's
+     * leptris_element_create returned LAST (NULL until the first
+     * create; zeroed by construction, and leptris_document_copy
+     * callocs a fresh struct so a copy never inherits the source's
+     * stamp). Stamped at every create return point — INCLUDING the
+     * pool-fallback ones — and by nothing else.
+     *
+     * It is a SAME-DOCUMENT proof only: a pointer equality against
+     * this per-document slot can hold only for an element THIS
+     * document created, so the #1528 foreign-node adoption check is
+     * answered in one load instead of the mut-block extent compare
+     * (two loads of fields the create call had just stored, plus the
+     * range arithmetic — the create-then-append row paid ~2 ns for
+     * it). It says nothing about the element's current edges: the
+     * childless and parentless probes in leptris_element_append_child
+     * stay load-bearing, because a certified element may since have
+     * gained a child (the #1636 cycle guard) or a parent (the #2132
+     * move contract, SameDocAppendOfAttachedChildMoves Case B). */
+    struct leptris_element* mut_last_created;
     /* Per-doc chain of this document's root-doc-map entries (#1038
      * sweep successor): register pushes, document_free walks THIS
      * list instead of sweeping all 256 TLS buckets — the sweep was
@@ -632,6 +651,14 @@ typedef struct leptris_namespace_node {
 /* Text node structure - for XPath text() function results (virtual text nodes) */
 typedef struct xpath_text_node {
     uint8_t node_type;      /* Always LEPTRIS_NODE_TEXT */
+    /* #2460: share count for xpath_synth_text nodes. A refcounted
+     * member can be handed to another nodeset (xpath_nodeset_deep_copy
+     * shares it instead of cloning) and only parks when the last
+     * holder disposes it. 0 = unshared legacy node (dispose parks as
+     * before) — every creator that does not set it keeps the old
+     * behaviour, so the refcount is purely additive. Sits in the
+     * padding after node_type: struct size stays 24 bytes. */
+    uint32_t refs;
     char* content;                 /* Text content */
     struct leptris_element* owner;           /* Parent element */
 } XPathTextNode;
@@ -786,6 +813,48 @@ typedef struct xpath_parser {
  * result) avoids the second heap allocation entirely. Larger
  * nodesets spill to a separately-allocated array. */
 #define XPATH_NODESET_INLINE_CAPACITY 16
+
+/* #2475: refcounted item-array block for copy-on-write nodesets.
+ *
+ * A sequence binding is immutable in the XSLT 3.0 model, so a copy
+ * (xpath_nodeset_deep_copy, the variable lookup, the scratch-varset
+ * publish) SHARES the source's heap item array instead of copying it
+ * — O(1) instead of O(count) per copy. The block carries the refcount
+ * and owns the array; each owning set also keeps its count/capacity
+ * fields (readers never touch the block). The first mutating
+ * xpath_nodeset_add (or in-place filter/sort) calls
+ * xpath_nodeset_unshare: with other holders alive it copies the array
+ * into a private one (and adds one ownership reference per owned
+ * synthetic-text member), else it just drops the block wrapper.
+ *
+ * Tail claim (`used`): an append-only sequence (an xsl:iterate's
+ * carried param) concatenates its next item onto a shared block
+ * WITHOUT copying the prefix. `used` is the highest index ever
+ * written; a holder whose count == used may write slot `used` (and
+ * advance `used`) while every other holder keeps its smaller count
+ * and never observes the slot — so `($labels, $label)` appends in
+ * place, and a capacity doubling copies the prefix once per doubling
+ * (amortized O(1) per append). A conflicting append (count != used)
+ * falls back to unshare.
+ *
+ * Ownership invariant: a shared block is ONE holder of the owned
+ * synthetic-text members in slots [0, used) — refs counts the sets,
+ * and member refs are NOT bumped per sharing set. The last block
+ * holder disposes [0, used). A set that leaves the block (unshare)
+ * bumps each owned synthetic member in its own [0, count) because it
+ * becomes an independent holder; a block grow bumps the prefix for
+ * the new block. Sets that own attributes or namespaces are never
+ * array-shared (those kinds are cloned by deep_copy — they have no
+ * member refcount). All holders of a block carry the block's
+ * owns_synthetic_text flag (flag mutations detach first). */
+typedef struct xpath_nodeset_share {
+    uint32_t refs;               /* owning XPathNodeSets sharing items */
+    uint32_t used;               /* highest valid index + 1 */
+    size_t capacity;             /* allocated slots in items[] */
+    int owns_synthetic_text;     /* block-level ownership kind */
+    void** items;                /* the shared heap array */
+} XPathNodeSetShare;
+
 typedef struct xpath_nodeset {
     void** nodes;                /* Typed node pointers; points to
                                   * inline_data for small nodesets,
@@ -801,6 +870,10 @@ typedef struct xpath_nodeset {
      * one-item synthetic text nodes, and string-value consumers join
      * them with spaces instead of taking the first member. */
     int is_sequence;
+    /* #2475: non-NULL when `nodes` is a refcounted shared array (the
+     * block points back at it). NULL for a set-owned array (inline or
+     * heap). See XPathNodeSetShare above. */
+    XPathNodeSetShare* share;
     void* inline_data[XPATH_NODESET_INLINE_CAPACITY];
 } XPathNodeSet;
 

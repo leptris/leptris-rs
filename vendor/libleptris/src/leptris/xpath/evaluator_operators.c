@@ -178,10 +178,32 @@ XPathTextNode* xpath_synth_text(const char* content, size_t len) {
     memcpy(copy, content, len);
     copy[len] = 0;
     tn->node_type = LEPTRIS_NODE_TEXT;
+    tn->refs = 1;   /* the nodeset it is added to holds the first ref */
     tn->content = copy;
     return tn;
 }
 #define synth_text xpath_synth_text
+
+/* #2475: append one owned synthetic-text member to the sequence
+ * under construction. When `out` is a copy-on-write tail (a shared
+ * block that already owns synthetic text — the xsl:iterate carried
+ * param), the member rides the tail claim (O(1) amortized: written
+ * in place until the block's capacity doubles). A shared block that
+ * does not own synthetic text is materialized into a private array
+ * first so the flag invariant holds; a private set just takes the
+ * flag and appends as before. */
+static void seq_out_add_text(XPathNodeSet* out, XPathTextNode* tn) {
+    if (!out || !tn) return;
+    if (out->share) {
+        if (out->owns_synthetic_text) {
+            xpath_nodeset_append_tail(out, tn);
+            return;
+        }
+        if (!xpath_nodeset_unshare(out)) return;
+    }
+    xpath_nodeset_add(out, tn);
+    out->owns_synthetic_text = 1;
+}
 
 /* functions_ext31.c — shared value-level map builder (08). */
 void* xpath_map_builder_new(void);
@@ -274,7 +296,11 @@ XPathNodeSet* xpath_map_items_over(XPathContext* ctx, XPathNodeSet* ns,
                 xpath_nodeset_add(out, is->nodes[m]);
             /* Members the item result OWNS transfer to `out`:
              * freeing the item disposes owned members, which
-             * would leave `out` referencing freed nodes. */
+             * would leave `out` referencing freed nodes. #2475: an
+             * item copied from a variable binding can share its
+             * copy-on-write item array — detach before the flags
+             * (and their member refs) move to `out`. */
+            if (is->share) xpath_nodeset_unshare(is);
             if (is->owns_synthetic_text) out->owns_synthetic_text = 1;
             if (is->owns_attributes) out->owns_attributes = 1;
             if (is->owns_namespaces) out->owns_namespaces = 1;
@@ -301,6 +327,47 @@ XPathNodeSet* xpath_map_items_over(XPathContext* ctx, XPathNodeSet* ns,
 
 XPathNodeSet* xpath_nodeset_deep_copy(const XPathNodeSet* src) {
     if (!src) return NULL;
+    /* #2475: copy-on-write item array. A heap-backed set that owns
+     * only (refcounted) synthetic text or document members hands the
+     * array to the copy in O(1): the block refcount goes up and the
+     * first mutating add/filter/sort unshares (xpath_nodeset_unshare)
+     * before writing. One block is the SINGLE owner of the members'
+     * references regardless of how many sets share it — owned
+     * synthetic text refs are not bumped here (the #2460 per-member
+     * bump cost O(count) per copy). Sets that own attributes or
+     * namespaces keep the per-member cloning path below (those kinds
+     * have no member refcount), and an inline array lives inside the
+     * source struct so it is copied member-wise. */
+    if (!src->owns_attributes && !src->owns_namespaces &&
+        src->nodes && src->nodes != src->inline_data) {
+        XPathNodeSet* dst = xpath_nodeset_new();
+        if (!dst) return NULL;
+        XPathNodeSetShare* sh = src->share;
+        if (!sh) {
+            sh = (XPathNodeSetShare*)LEPTRIS_ALLOC(XPathNodeSetShare);
+            if (!sh) {
+                xpath_nodeset_free(dst);
+                return NULL;
+            }
+            sh->refs = 1;
+            sh->used = (uint32_t)src->count;
+            sh->capacity = src->capacity;
+            sh->owns_synthetic_text = src->owns_synthetic_text;
+            sh->items = src->nodes;
+            /* Attaching the block is a caching detail that does not
+             * change the source's observable value. */
+            ((XPathNodeSet*)src)->share = sh;
+        }
+        sh->refs++;
+        dst->nodes = src->nodes;
+        dst->count = src->count;
+        dst->capacity = src->capacity;
+        dst->share = sh;
+        dst->owns_attributes = src->owns_attributes;
+        dst->owns_namespaces = src->owns_namespaces;
+        dst->owns_synthetic_text = src->owns_synthetic_text;
+        return dst;
+    }
     XPathNodeSet* dst = xpath_nodeset_new_with_capacity(src->count);
     if (!dst) return NULL;
     if (src->owns_attributes || src->owns_namespaces) {
@@ -363,10 +430,25 @@ XPathNodeSet* xpath_nodeset_deep_copy(const XPathNodeSet* src) {
     for (size_t i = 0; i < src->count; i++) {
         void* n = src->nodes[i];
         if (n && XPATH_NODE_TYPE(n) == LEPTRIS_NODE_TEXT) {
+            XPathTextNode* st = (XPathTextNode*)n;
+            if (st->refs > 0) {
+                /* #2460: a refcounted member is SHARED, not cloned.
+                 * The clone this replaces cost one 24-byte node plus
+                 * one string copy per member, on every copy of every
+                 * sequence — an xsl:iterate that threads a growing
+                 * xs:string* param paid O(n^2) of them (10000 records
+                 * = ~150M allocations, 8.8 s for a transform whose
+                 * for-each twin runs in 23 ms). The node parks only
+                 * when its last holder disposes it, so the copy
+                 * outlives the source exactly as the clone did. */
+                st->refs++;
+                xpath_nodeset_add(dst, n);
+                continue;
+            }
             /* RAW content copy — the \x03N numeric marker is part
              * of the internal value (get_node_text strips it for
              * public string consumers; deep copies must not). */
-            const char* c = ((XPathTextNode*)n)->content;
+            const char* c = st->content;
             XPathTextNode* tn =
                 xpath_synth_text(c ? c : "", c ? strlen(c) : 0);
             if (tn) xpath_nodeset_add(dst, tn);
@@ -2265,6 +2347,9 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
                             XPathNodeSet* bv = v->value.nodeset_value;
                             for (size_t xi = 0; xi < bv->count; xi++)
                                 xpath_nodeset_add(one, bv->nodes[xi]);
+                            /* #2475: detach a shared COW array before
+                             * moving bv's ownership flags to `one`. */
+                            if (bv->share) xpath_nodeset_unshare(bv);
                             one->owns_attributes |= bv->owns_attributes;
                             one->owns_namespaces |= bv->owns_namespaces;
                             one->owns_synthetic_text |=
@@ -3777,35 +3862,80 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
      * one member (nodeset children contribute their nodes in
      * order). */
     if (op == XPATH_OP_SEQUENCE) {
-        XPathNodeSet* out = xpath_nodeset_new();
-        if (!out) return NULL;
-        out->is_sequence = 1;
+        /* #2475: built lazily — the first NODESET contributor is
+         * adopted as a copy-on-write view of its item array, so an
+         * xsl:iterate's `($labels, $label)` appends onto the carried
+         * shared array instead of rebuilding it each pass. */
+        XPathNodeSet* out = NULL;
         for (size_t i = 0; i < ast->child_count; i++) {
             struct leptris_xpath_result* item =
                 evaluate_expr(ctx, ast->children[i]);
-            if (!item) { xpath_nodeset_free(out); return NULL; }
+            if (!item) { if (out) xpath_nodeset_free(out); return NULL; }
             if (item->type == XPATH_RESULT_NODESET &&
                 item->value.nodeset_value) {
                 XPathNodeSet* is = item->value.nodeset_value;
-                /* The sequence flag asserts a fact about every
-                 * member: raw document members ride in with NO flag
-                 * (an eager flag here let apply_predicates dispose
-                 * document-owned text nodes — SOTA C1, nightly
-                 * 44085294402); owned members transfer below. */
-                for (size_t j = 0; j < is->count; j++)
-                    xpath_nodeset_add(out, is->nodes[j]);
-                /* #720: an item nodeset may OWN synthetic nodes
-                 * (attribute/namespace materialized by an axis eval)
-                 * — the borrowed pointers dangle once the item is
-                 * freed. Transfer ownership to the sequence (same
-                 * discipline as XPATH_OP_UNION, issue #514). */
-                out->owns_attributes |= is->owns_attributes;
-                out->owns_namespaces |= is->owns_namespaces;
-                out->owns_synthetic_text |= is->owns_synthetic_text;
-                is->owns_attributes = 0;
-                is->owns_namespaces = 0;
-                is->owns_synthetic_text = 0;
+                if (!out && !is->owns_attributes && !is->owns_namespaces) {
+                    /* #2475: copy-on-write adoption of the first
+                     * nodeset contributor — shares the heap array (or
+                     * copies an inline one); flags and member claims
+                     * ride along, `is` keeps its own claim and frees
+                     * normally below. The sequence flag asserts a
+                     * fact about every member: raw document members
+                     * ride in with NO ownership flag (an eager flag
+                     * let apply_predicates dispose document-owned
+                     * text nodes — SOTA C1, nightly 44085294402). */
+                    out = xpath_nodeset_deep_copy(is);
+                    if (!out) { xpath_result_free(item); return NULL; }
+                    out->is_sequence = 1;
+                } else {
+                    if (!out) {
+                        out = xpath_nodeset_new();
+                        if (!out) { xpath_result_free(item); return NULL; }
+                        out->is_sequence = 1;
+                    }
+                    /* #2475: the bulk append writes out's item array
+                     * — materialize a private array if out shares a
+                     * copy-on-write block (the ownership transfer
+                     * below extends out's claim to the new members). */
+                    if (out->share && !xpath_nodeset_unshare(out)) {
+                        xpath_result_free(item);
+                        xpath_nodeset_free(out);
+                        return NULL;
+                    }
+                    if (is->count) {
+                        size_t base = out->count;
+                        if (!xpath_nodeset_reserve(out,
+                                                   base + is->count)) {
+                            xpath_result_free(item);
+                            xpath_nodeset_free(out);
+                            return NULL;
+                        }
+                        memcpy(out->nodes + base, is->nodes,
+                               is->count * sizeof(void*));
+                        out->count = base + is->count;
+                    }
+                    /* #720: an item nodeset may OWN synthetic nodes
+                     * (attribute/namespace materialized by an axis
+                     * eval) — the borrowed pointers dangle once the
+                     * item is freed. Transfer ownership to the
+                     * sequence (same discipline as XPATH_OP_UNION,
+                     * issue #514). #2475: an item copied from a
+                     * variable binding can share a copy-on-write item
+                     * array — detach before its flags move. */
+                    if (is->share) xpath_nodeset_unshare(is);
+                    out->owns_attributes |= is->owns_attributes;
+                    out->owns_namespaces |= is->owns_namespaces;
+                    out->owns_synthetic_text |= is->owns_synthetic_text;
+                    is->owns_attributes = 0;
+                    is->owns_namespaces = 0;
+                    is->owns_synthetic_text = 0;
+                }
             } else {
+                if (!out) {
+                    out = xpath_nodeset_new();
+                    if (!out) { xpath_result_free(item); return NULL; }
+                    out->is_sequence = 1;
+                }
                 char* piece =
                     item->decimal_lex
                         ? leptris_strdup(item->decimal_lex)
@@ -3848,10 +3978,7 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
                         marked[2 + pl] = 0;
                         XPathTextNode* tn = synth_text(marked, pl + 2);
                         free(marked);
-                        if (tn) {
-                            xpath_nodeset_add(out, tn);
-                            out->owns_synthetic_text = 1;
-                        }
+                        if (tn) seq_out_add_text(out, tn);
                     }
                 } else if (item->type == XPATH_RESULT_BOOLEAN) {
                     /* "\x03B" marks boolean members so EBV
@@ -3867,10 +3994,7 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
                         XPathTextNode* tn =
                             synth_text(marked, strlen(bp) + 2);
                         free(marked);
-                        if (tn) {
-                            xpath_nodeset_add(out, tn);
-                            out->owns_synthetic_text = 1;
-                        }
+                        if (tn) seq_out_add_text(out, tn);
                     }
                 } else {
                     char fam = (item->type == XPATH_RESULT_STRING &&
@@ -3889,24 +4013,23 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
                             XPathTextNode* tn =
                                 synth_text(marked, pl + 2);
                             free(marked);
-                            if (tn) {
-                                xpath_nodeset_add(out, tn);
-                                out->owns_synthetic_text = 1;
-                            }
+                            if (tn) seq_out_add_text(out, tn);
                         }
                     } else {
                         XPathTextNode* tn =
                             synth_text(piece ? piece : "",
                                        piece ? strlen(piece) : 0);
-                        if (tn) {
-                            xpath_nodeset_add(out, tn);
-                            out->owns_synthetic_text = 1;
-                        }
+                        if (tn) seq_out_add_text(out, tn);
                     }
                 }
                 free(piece);
             }
             xpath_result_free(item);
+        }
+        if (!out) {
+            out = xpath_nodeset_new();
+            if (!out) return NULL;
+            out->is_sequence = 1;
         }
         struct leptris_xpath_result* result =
             xpath_result_new(XPATH_RESULT_NODESET);
@@ -4228,14 +4351,30 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
                     XPathNodeSet* lns = ns_is_left ? ns : on;
                     XPathNodeSet* rns = ns_is_left ? on : ns;
                     for (size_t i = 0; !matches && lns && i < lns->count; i++) {
-                        char* a = is_equality_op
-                            ? op_node_raw_text(lns->nodes[i])
-                            : get_node_text(lns->nodes[i]);
+                        /* #2463: the relational arms only READ the
+                         * value, so a node that already holds a
+                         * NUL-terminated string-value is used in
+                         * place — no strdup + free per member per
+                         * comparison (the equality arms keep their
+                         * marker-aware raw-text form). */
+                        char* a_owned = NULL;
+                        const char* a;
+                        if (is_equality_op) {
+                            a = a_owned = op_node_raw_text(lns->nodes[i]);
+                        } else {
+                            a = xpath_node_text_borrowed(lns->nodes[i]);
+                            if (!a) a = a_owned = get_node_text(lns->nodes[i]);
+                        }
                         if (!a) continue;
                         for (size_t j = 0; !matches && rns && j < rns->count; j++) {
-                            char* b = is_equality_op
-                                ? op_node_raw_text(rns->nodes[j])
-                                : get_node_text(rns->nodes[j]);
+                            char* b_owned = NULL;
+                            const char* b;
+                            if (is_equality_op) {
+                                b = b_owned = op_node_raw_text(rns->nodes[j]);
+                            } else {
+                                b = xpath_node_text_borrowed(rns->nodes[j]);
+                                if (!b) b = b_owned = get_node_text(rns->nodes[j]);
+                            }
                             if (!b) continue;
                             if (is_equality_op) {
                                 /* marker-aware: typed numeric
@@ -4267,9 +4406,9 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
                                 matches = op_relational_cmp(
                                     op, atof(a), atof(b));
                             }
-                            LEPTRIS_FREE(b);
+                            LEPTRIS_FREE(b_owned);
                         }
-                        LEPTRIS_FREE(a);
+                        LEPTRIS_FREE(a_owned);
                     }
                     result->value.boolean_value = matches;
                 } else if (is_equality_op) {
@@ -4277,11 +4416,15 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
                     char* scalar = xpath_to_string(other);
                     for (size_t i = 0; !matches && ns && scalar &&
                              i < ns->count; i++) {
-                        char* a = get_node_text(ns->nodes[i]);
+                        /* #2463: strcmp only reads — borrow when the
+                         * node already holds its string-value. */
+                        const char* a = xpath_node_text_borrowed(ns->nodes[i]);
+                        char* a_owned = NULL;
+                        if (!a) a = a_owned = get_node_text(ns->nodes[i]);
                         if (!a) continue;
                         matches = negate ? (strcmp(a, scalar) != 0)
                                          : (strcmp(a, scalar) == 0);
-                        LEPTRIS_FREE(a);
+                        LEPTRIS_FREE(a_owned);
                     }
                     if (scalar) LEPTRIS_FREE(scalar);
                     result->value.boolean_value = matches;
@@ -4330,13 +4473,19 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
                      * reverse. */
                     double scalar = xpath_to_number(other);
                     for (size_t i = 0; !matches && ns && i < ns->count; i++) {
-                        char* a = get_node_text(ns->nodes[i]);
+                        /* #2463: atof only reads — the attribute node's
+                         * own NUL-terminated value is parsed in place
+                         * instead of through a strdup + free (the
+                         * hottest allocation on the predicate-fan row). */
+                        const char* a = xpath_node_text_borrowed(ns->nodes[i]);
+                        char* a_owned = NULL;
+                        if (!a) a = a_owned = get_node_text(ns->nodes[i]);
                         if (!a) continue;
                         double nv = atof(a);
                         matches = ns_is_left
                             ? op_relational_cmp(op, nv, scalar)
                             : op_relational_cmp(op, scalar, nv);
-                        LEPTRIS_FREE(a);
+                        LEPTRIS_FREE(a_owned);
                     }
                     result->value.boolean_value = matches;
                 }
@@ -4528,7 +4677,9 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
                 }
                 /* Kept members borrow the left operand's synthetic
                  * nodes — transfer ownership before its free (the
-                 * UNION discipline, issue #514). */
+                 * UNION discipline, issue #514). #2475: detach a
+                 * shared COW array before its flags move. */
+                if (L->share) xpath_nodeset_unshare(L);
                 ns->owns_attributes = L->owns_attributes;
                 ns->owns_namespaces = L->owns_namespaces;
                 ns->owns_synthetic_text = L->owns_synthetic_text;
@@ -4578,7 +4729,10 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
              * operands' synthetic nodes (attributes, namespaces,
              * EXSLT text). The operand frees below would release
              * them and leave this nodeset with dangling pointers —
-             * transfer the ownership flags before they run. */
+             * transfer the ownership flags before they run.
+             * #2475: detach shared COW arrays before the flags move. */
+            if (lns && lns->share) xpath_nodeset_unshare(lns);
+            if (rns && rns->share) xpath_nodeset_unshare(rns);
             ns->owns_attributes =
                 (lns && lns->owns_attributes) ||
                 (rns && rns->owns_attributes);
