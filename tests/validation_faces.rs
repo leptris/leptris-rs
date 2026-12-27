@@ -12,7 +12,8 @@ const XSD: &[u8] = br#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
   </xs:sequence></xs:complexType></xs:element>
 </xs:schema>"#;
 
-const SCHEMATRON: &[u8] = br#"<schema xmlns='http://purl.oclc.org/dsdl/schematron' queryBinding='xslt'>
+const SCHEMATRON: &[u8] =
+    br#"<schema xmlns='http://purl.oclc.org/dsdl/schematron' queryBinding='xslt'>
   <pattern><rule context='item'><assert test='@v &lt;= 3'>v too big</assert></rule></pattern>
 </schema>"#;
 
@@ -113,12 +114,10 @@ fn xsd_compiles_from_a_file_and_from_a_set() {
 
     // A SET compile merges both documents: the head's content model
     // can see the imported document's declarations.
-    let set = Schema::compile_set(&[b.to_str().unwrap(), a.to_str().unwrap()])
-        .expect("set compile");
-    let good = Document::parse(
-        b"<b:eb xmlns:b='urn:b' xmlns:a='urn:a'><a:ea>x</a:ea></b:eb>",
-    )
-    .expect("parses");
+    let set =
+        Schema::compile_set(&[b.to_str().unwrap(), a.to_str().unwrap()]).expect("set compile");
+    let good = Document::parse(b"<b:eb xmlns:b='urn:b' xmlns:a='urn:a'><a:ea>x</a:ea></b:eb>")
+        .expect("parses");
     assert!(set.is_valid(&good).expect("valid"));
 
     // The single-file face resolves the same relative schemaLocation.
@@ -128,10 +127,7 @@ fn xsd_compiles_from_a_file_and_from_a_set() {
     // An unreadable path is an IO/parse error, never a panic.
     assert!(Schema::compile_file(dir.join("absent.xsd").to_str().unwrap()).is_err());
     // An empty set is refused before the engine runs.
-    assert!(matches!(
-        Schema::compile_set(&[]),
-        Err(Error::InvalidArg)
-    ));
+    assert!(matches!(Schema::compile_set(&[]), Err(Error::InvalidArg)));
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -184,8 +180,7 @@ fn schematron_reports_do_not_invalidate() {
     assert!(sch.is_valid(&doc));
     let svrl = sch.validate(&doc).expect("svrl");
     assert_eq!(
-        svrl
-            .xpath("count(//*[local-name()='successful-report'])")
+        svrl.xpath("count(//*[local-name()='successful-report'])")
             .expect("xpath")
             .number(),
         1.0
@@ -207,8 +202,7 @@ fn schematron_phase_selects_the_active_patterns() {
         .validate(&Document::parse(b"<r><a/><b/></r>").expect("parses"))
         .expect("svrl");
     assert_eq!(
-        svrl
-            .xpath("count(//*[local-name()='failed-assert'])")
+        svrl.xpath("count(//*[local-name()='failed-assert'])")
             .expect("xpath")
             .number(),
         1.0,
@@ -234,8 +228,7 @@ fn schematron_phase_selects_the_active_patterns() {
         .validate(&Document::parse(b"<r><a/><b/></r>").expect("parses"))
         .expect("svrl");
     assert_eq!(
-        svrl
-            .xpath("count(//*[local-name()='failed-assert'])")
+        svrl.xpath("count(//*[local-name()='failed-assert'])")
             .expect("xpath")
             .number(),
         2.0
@@ -257,10 +250,7 @@ fn schematron_unsupported_query_binding_fails_the_compile() {
 
 #[test]
 fn schematron_compiles_from_a_file_with_and_without_a_phase() {
-    let path = std::env::temp_dir().join(format!(
-        "leptris-rs-151-sch-{}.xml",
-        std::process::id()
-    ));
+    let path = std::env::temp_dir().join(format!("leptris-rs-151-sch-{}.xml", std::process::id()));
     std::fs::write(&path, SCHEMATRON).expect("write schema");
     let path = path.to_str().unwrap().to_string();
 
@@ -269,7 +259,8 @@ fn schematron_compiles_from_a_file_with_and_without_a_phase() {
 
     // The phase entry reads the same file and rides parse_phase: the
     // 'quick' phase activates p1 only, so p2's assert never runs.
-    let phased_schema = br#"<schema xmlns='http://purl.oclc.org/dsdl/schematron' queryBinding='xslt'>
+    let phased_schema =
+        br#"<schema xmlns='http://purl.oclc.org/dsdl/schematron' queryBinding='xslt'>
           <phase id='quick'><active pattern='p1'/></phase>
           <pattern id='p1'><rule context='a'><assert test='@v'>a needs v</assert></rule></pattern>
           <pattern id='p2'><rule context='b'><assert test='@w'>b needs w</assert></rule></pattern>
@@ -282,8 +273,8 @@ fn schematron_compiles_from_a_file_with_and_without_a_phase() {
     let phased_path = phased_path.to_str().unwrap().to_string();
 
     let doc = Document::parse(b"<r><a/><b/></r>").expect("parses");
-    let phased = Schematron::compile_file(&phased_path, Some("quick"))
-        .expect("file compile with phase");
+    let phased =
+        Schematron::compile_file(&phased_path, Some("quick")).expect("file compile with phase");
     assert_eq!(
         phased
             .validate(&doc)

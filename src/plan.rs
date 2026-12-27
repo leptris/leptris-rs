@@ -204,7 +204,8 @@ impl ChildRow {
 
     /// Bind only when the child's attribute `name` equals `expected`.
     pub fn predicate(mut self, name: &str, expected: &str) -> ChildRow {
-        self.predicates.push((name.to_string(), expected.to_string()));
+        self.predicates
+            .push((name.to_string(), expected.to_string()));
         self
     }
 }
@@ -323,7 +324,8 @@ impl Descriptor {
         // version mismatch means the record shapes disagree.
         if unsafe { ffi::leptris_plan_abi_version() } != ffi::LEPTRIS_PLAN_ABI_VERSION
             || size_of::<ffi::LeptrisPlanSpec>() < unsafe { ffi::leptris_plan_spec_struct_size() }
-            || size_of::<ffi::LeptrisElementPlan>() < unsafe { ffi::leptris_plan_element_row_size() }
+            || size_of::<ffi::LeptrisElementPlan>()
+                < unsafe { ffi::leptris_plan_element_row_size() }
             || size_of::<ffi::LeptrisChildPlan>() < unsafe { ffi::leptris_plan_child_row_size() }
             || size_of::<ffi::LeptrisAttrPlan>() < unsafe { ffi::leptris_plan_attr_row_size() }
             || size_of::<ffi::LeptrisAttrPredicate>()
@@ -714,9 +716,15 @@ impl Packer {
         index
     }
 
-    fn park_predicates(&mut self, preds: Vec<ffi::LeptrisAttrPredicate>) -> *const ffi::LeptrisAttrPredicate {
+    fn park_predicates(
+        &mut self,
+        preds: Vec<ffi::LeptrisAttrPredicate>,
+    ) -> *const ffi::LeptrisAttrPredicate {
         self.predicate_rows.push(preds);
-        self.predicate_rows.last().map(|v| v.as_ptr()).unwrap_or(std::ptr::null())
+        self.predicate_rows
+            .last()
+            .map(|v| v.as_ptr())
+            .unwrap_or(std::ptr::null())
     }
 
     /// The packed spec handed to `leptris_plan_build`. Every row array

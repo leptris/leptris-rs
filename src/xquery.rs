@@ -47,9 +47,7 @@ impl Query {
     /// Evaluate the query against the whole document (the context
     /// node is the document root).
     pub fn eval<'doc>(&self, doc: &'doc Document) -> Result<XPathResult<'doc>> {
-        let raw = unsafe {
-            ffi::leptris_xquery_eval(self.raw, doc.raw, std::ptr::null_mut())
-        };
+        let raw = unsafe { ffi::leptris_xquery_eval(self.raw, doc.raw, std::ptr::null_mut()) };
         wrap(raw)
     }
 

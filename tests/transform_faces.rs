@@ -31,8 +31,11 @@ fn xslt_apply_returns_the_result_tree_as_a_document() {
     assert_eq!(root.attribute("total"), Some("2"));
     assert_eq!(root.child_count(), 2);
     assert_eq!(root.child("k").and_then(|k| k.text()), Some("alpha"));
-    assert_eq!(result.xpath("count(//k)").expect("xpath").len(), 2);
-    assert_eq!(result.serialize().expect("serialize"), "<out total=\"2\"><k>alpha</k><k>beta</k></out>");
+    assert_eq!(result.xpath("count(//k)").expect("xpath").number(), 2.0);
+    assert_eq!(
+        result.serialize().expect("serialize"),
+        "<out total=\"2\"><k>alpha</k><k>beta</k></out>"
+    );
 }
 
 #[test]
@@ -94,12 +97,10 @@ fn xslt_params_bind_expressions_and_keep_defaults() {
         Some("2")
     );
     // The same lane on the string entry.
-    assert!(
-        style
-            .apply_string_with_params(&doc, &[("who", "'x'")])
-            .expect("string transform")
-            .contains("<out>x</out>")
-    );
+    assert!(style
+        .apply_string_with_params(&doc, &[("who", "'x'")])
+        .expect("string transform")
+        .contains("<out>x</out>"));
 }
 
 #[test]
@@ -162,10 +163,10 @@ fn xslt30_conditional_expressions_evaluate() {
             .apply(&Document::parse(xml).expect("parses"))
             .expect("transform")
             .root()
-            .and_then(|r| r.text())
+            .and_then(|r| r.text().map(str::to_owned))
     };
-    assert_eq!(text(b"<r><i>a</i><i>b</i></r>"), Some("many"));
-    assert_eq!(text(b"<r><i>a</i></r>"), Some("few"));
+    assert_eq!(text(b"<r><i>a</i><i>b</i></r>"), Some("many".to_string()));
+    assert_eq!(text(b"<r><i>a</i></r>"), Some("few".to_string()));
 }
 
 #[test]
@@ -218,7 +219,10 @@ fn xslt30_try_catch_catches_a_dynamic_error() {
     .expect("compile");
     let doc = Document::parse(b"<r/>").expect("parses");
     let result = style.apply(&doc).expect("transform");
-    let caught = result.root().and_then(|r| r.child("caught")).expect("caught");
+    let caught = result
+        .root()
+        .and_then(|r| r.child("caught"))
+        .expect("caught");
     assert_eq!(caught.text(), Some("boom"));
 }
 
@@ -244,7 +248,9 @@ fn xquery_eval_runs_a_flwor_and_reads_the_sequence() {
 
     // Plain expressions keep their XPath result type.
     assert_eq!(
-        leptris::xquery::eval(&doc, "count(//item)").expect("eval").number(),
+        leptris::xquery::eval(&doc, "count(//item)")
+            .expect("eval")
+            .number(),
         2.0
     );
     assert_eq!(
@@ -261,8 +267,8 @@ fn xquery_eval_runs_a_flwor_and_reads_the_sequence() {
 
 #[test]
 fn xquery_query_compiles_once_and_evaluates_many() {
-    let query = Query::compile("declare function local:dbl($x) { $x * 2 }; local:dbl(4)")
-        .expect("compile");
+    let query =
+        Query::compile("declare function local:dbl($x) { $x * 2 }; local:dbl(4)").expect("compile");
     let a = Document::parse(b"<r/>").expect("parses");
     let b = Document::parse(b"<s/>").expect("parses");
     assert_eq!(query.eval(&a).expect("eval").number(), 8.0);
@@ -288,8 +294,8 @@ fn xquery_query_compiles_once_and_evaluates_many() {
 #[test]
 fn xquery_external_variables_bind_through_params() {
     let doc = Document::parse(SRC).expect("parses");
-    let query = Query::compile("declare variable $mult external; count(//item) * $mult")
-        .expect("compile");
+    let query =
+        Query::compile("declare variable $mult external; count(//item) * $mult").expect("compile");
 
     // An external with neither a binding nor a default fails.
     assert!(matches!(query.eval(&doc), Err(Error::Xpath)));
@@ -315,7 +321,10 @@ fn xquery_external_variables_bind_through_params() {
 fn xquery_query_that_will_not_compile_is_an_error() {
     assert!(matches!(Query::compile("for $x in "), Err(Error::Xpath)));
     // NUL bytes cannot cross the C boundary
-    assert!(matches!(Query::compile("count(/\0)"), Err(Error::InvalidArg)));
+    assert!(matches!(
+        Query::compile("count(/\0)"),
+        Err(Error::InvalidArg)
+    ));
     // A prolog the engine refuses
     assert!(Query::compile("declare variable $x := ; $x").is_err());
 }

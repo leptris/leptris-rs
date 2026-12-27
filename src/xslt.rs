@@ -44,8 +44,7 @@ impl Stylesheet {
     /// `Err(Error::Xpath)`, the same class the ruby binding raises for
     /// a stylesheet that will not compile.
     pub fn compile(xsl: &[u8]) -> Result<Stylesheet> {
-        let raw =
-            unsafe { ffi::leptris_xslt_parse(xsl.as_ptr() as *const c_char, xsl.len()) };
+        let raw = unsafe { ffi::leptris_xslt_parse(xsl.as_ptr() as *const c_char, xsl.len()) };
         if raw.is_null() {
             return Err(Error::Xpath);
         }
@@ -84,11 +83,7 @@ impl Stylesheet {
     /// document node as context — the libxslt/nokogiri convention
     /// callers know: `"7 * 6"` binds 42, `"'text'"` binds the string.
     /// A value expression that fails to compile fails the transform.
-    pub fn apply_with_params(
-        &self,
-        doc: &Document,
-        params: &[(&str, &str)],
-    ) -> Result<Document> {
+    pub fn apply_with_params(&self, doc: &Document, params: &[(&str, &str)]) -> Result<Document> {
         let flat = Params::new(params)?;
         let raw = unsafe {
             ffi::leptris_xslt_apply_params(self.raw, doc.raw, flat.as_ptr(), params.len())

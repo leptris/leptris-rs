@@ -94,8 +94,7 @@ impl Schema {
             .map_err(|_| Error::InvalidArg)?;
         let ptrs: Vec<*const c_char> = anchored.iter().map(|p| p.as_ptr()).collect();
         let mut status: ffi::LeptrisStatus = ffi::LEPTRIS_OK;
-        let raw =
-            unsafe { ffi::leptris_xsd_compile_set(ptrs.as_ptr(), ptrs.len(), &mut status) };
+        let raw = unsafe { ffi::leptris_xsd_compile_set(ptrs.as_ptr(), ptrs.len(), &mut status) };
         finish(raw, status)
     }
 

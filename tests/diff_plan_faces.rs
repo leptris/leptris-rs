@@ -88,11 +88,24 @@ fn diff_identical_trees_have_no_ops_and_whitespace_is_a_flag() {
         2,
         "one delete + one insert for the dropped text"
     );
-    assert!(diff::identical(&a, &b, Options { ignore_ws_text: true }).expect("identical"));
-    assert!(diff::open(&a, &b, Options { ignore_ws_text: true })
-        .expect("diff")
-        .ops()
-        .is_empty());
+    assert!(diff::identical(
+        &a,
+        &b,
+        Options {
+            ignore_ws_text: true
+        }
+    )
+    .expect("identical"));
+    assert!(diff::open(
+        &a,
+        &b,
+        Options {
+            ignore_ws_text: true
+        }
+    )
+    .expect("diff")
+    .ops()
+    .is_empty());
 }
 
 #[test]
@@ -117,16 +130,10 @@ fn catalog_doc() -> Document {
 
 #[test]
 fn plan_descriptor_builds_and_walks_a_nested_shape() {
-    let descriptor = Descriptor::build(
-        NodeSpec::new("catalog")
-            .attr("version", 1)
-            .nested(
-                "item",
-                NodeSpec::new("item")
-                    .attr("id", 2)
-                    .scalar("title", 3),
-            ),
-    )
+    let descriptor = Descriptor::build(NodeSpec::new("catalog").attr("version", 1).nested(
+        "item",
+        NodeSpec::new("item").attr("id", 2).scalar("title", 3),
+    ))
     .expect("descriptor build");
 
     let doc = catalog_doc();
@@ -150,7 +157,11 @@ fn plan_descriptor_builds_and_walks_a_nested_shape() {
     assert_eq!(title.name(), Some("title"));
     assert_eq!(title.type_tag(), 3);
     assert_eq!(title.string(), Some("Alpha"));
-    assert_eq!(walk.at(1).and_then(|v| v.attribute("id").map(str::to_owned)), Some("b".to_string()));
+    assert_eq!(
+        walk.at(1)
+            .and_then(|v| v.attribute("id").map(str::to_owned)),
+        Some("b".to_string())
+    );
     assert!(walk.at(2).is_none(), "only two matching children");
 }
 
@@ -158,17 +169,11 @@ fn plan_descriptor_builds_and_walks_a_nested_shape() {
 fn plan_child_row_type_tag_echoes_on_nested_values() {
     // The child row's type_tag is stamped on every value the nested
     // plan produces (the plan-level `tag` is the pointer row's tag).
-    let descriptor = Descriptor::build(
-        NodeSpec::new("catalog").child(
-            "item",
-            7,
-            leptris::plan::Child::Nested(
-                NodeSpec::new("item")
-                    .attr("id", 2)
-                    .scalar("title", 3),
-            ),
-        ),
-    )
+    let descriptor = Descriptor::build(NodeSpec::new("catalog").child(
+        "item",
+        7,
+        leptris::plan::Child::Nested(NodeSpec::new("item").attr("id", 2).scalar("title", 3)),
+    ))
     .expect("descriptor build");
     let walk = descriptor.walk(&catalog_doc()).expect("walk");
     let item = walk.at(0).expect("item");
@@ -178,19 +183,26 @@ fn plan_child_row_type_tag_echoes_on_nested_values() {
 
 #[test]
 fn plan_collection_raw_and_scalar_rows() {
-    // A collection row emits ONE value carrying every match.
-    let collection = Descriptor::build(NodeSpec::new("catalog").collection("item", 7))
-        .expect("build");
-    let walk = collection.walk(&catalog_doc()).expect("walk");
+    // A collection row emits ONE value carrying every match; each
+    // member is the matching element's TEXT content and echoes the
+    // row's wire name and type_tag (#1113).
+    let tags = Document::parse(b"<r><t>one</t><t>two</t><t>three</t></r>").expect("parses");
+    let collection = Descriptor::build(NodeSpec::new("r").collection("t", 7)).expect("build");
+    let walk = collection.walk(&tags).expect("walk");
     assert_eq!(walk.len(), 1);
     let bucket = walk.at(0).expect("collection value");
     assert_eq!(bucket.kind(), leptris::plan::ValueKind::Collection);
-    assert_eq!(bucket.name(), Some("item"));
+    assert_eq!(bucket.name(), Some("t"));
     assert_eq!(bucket.type_tag(), 7);
-    assert_eq!(bucket.len(), 2);
+    assert_eq!(bucket.len(), 3);
+    let member = bucket.at(0).expect("first member");
+    assert_eq!(member.kind(), leptris::plan::ValueKind::Scalar);
+    assert_eq!(member.name(), Some("t"));
+    assert_eq!(member.type_tag(), 7);
+    assert_eq!(member.string(), Some("one"));
     assert_eq!(
-        bucket.at(0).and_then(|v| v.attribute("id").map(str::to_owned)),
-        Some("a".to_string())
+        bucket.at(2).and_then(|v| v.string().map(str::to_owned)),
+        Some("three".to_string())
     );
 
     // A raw row serializes the subtree verbatim.
@@ -206,15 +218,13 @@ fn plan_collection_raw_and_scalar_rows() {
 
     // A scalar row reads the text content (here of the first title).
     let scalar = Descriptor::build(
-        NodeSpec::new("catalog")
-            .nested("item", NodeSpec::new("item").scalar("title", 0)),
+        NodeSpec::new("catalog").nested("item", NodeSpec::new("item").scalar("title", 0)),
     )
     .expect("build");
     let walk = scalar.walk(&catalog_doc()).expect("walk");
+    let second = walk.at(1).expect("second item");
     assert_eq!(
-        walk.at(1)
-            .and_then(|item| item.at(0))
-            .and_then(|t| t.string().map(str::to_owned)),
+        second.at(0).and_then(|t| t.string().map(str::to_owned)),
         Some("Beta".to_string())
     );
 }
@@ -230,9 +240,7 @@ fn plan_wildcard_binds_the_unmatched_remainder() {
     )
     .expect("build");
     let walk = descriptor.walk(&catalog_doc()).expect("walk");
-    let rest = walk
-        .at(0)
-        .expect("first bound row value");
+    let rest = walk.at(0).expect("first bound row value");
     assert_eq!(rest.kind(), leptris::plan::ValueKind::Collection);
     assert_eq!(rest.name(), Some("rest"));
     assert_eq!(rest.type_tag(), 9);
@@ -241,10 +249,8 @@ fn plan_wildcard_binds_the_unmatched_remainder() {
 
 #[test]
 fn plan_walk_subtree_roots_the_plan_at_the_element() {
-    let item_descriptor = Descriptor::build(
-        NodeSpec::new("item").attr("id", 2).scalar("title", 3),
-    )
-    .expect("build");
+    let item_descriptor =
+        Descriptor::build(NodeSpec::new("item").attr("id", 2).scalar("title", 3)).expect("build");
     let doc = catalog_doc();
     let items = doc.xpath("//item").expect("xpath");
     let element = items.element(0).expect("first item");
@@ -282,7 +288,13 @@ fn plan_predicates_filter_rows() {
 }
 
 #[test]
-fn plan_build_refuses_a_descriptor_that_would_bind_nothing() {
-    // An empty root name is refused by the engine (status channel).
-    assert!(Descriptor::build(NodeSpec::new("")).is_err());
+fn plan_walk_needs_a_document_root() {
+    // The root plan applies to the document element; a document
+    // without one is refused before the engine runs.
+    let descriptor = Descriptor::build(NodeSpec::new("r")).expect("build");
+    let empty = Document::new().expect("empty document");
+    assert!(matches!(
+        descriptor.walk(&empty),
+        Err(leptris::Error::InvalidArg)
+    ));
 }

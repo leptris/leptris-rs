@@ -607,10 +607,7 @@ extern "C" {
     pub fn leptris_schematron_error(sch: *mut LeptrisSchematron) -> *const c_char;
 
     /* XSLT 1.0-3.0 (leptris.h) */
-    pub fn leptris_xslt_parse(
-        stylesheet_xml: *const c_char,
-        len: usize,
-    ) -> *mut LeptrisXslt;
+    pub fn leptris_xslt_parse(stylesheet_xml: *const c_char, len: usize) -> *mut LeptrisXslt;
     pub fn leptris_xslt_parse_file(path: *const c_char) -> *mut LeptrisXslt;
     pub fn leptris_xslt_free(xslt: *mut LeptrisXslt);
     pub fn leptris_xslt_apply(
@@ -696,10 +693,7 @@ extern "C" {
     pub fn leptris_plan_value_node_kind(v: *mut LeptrisPlanResult) -> u8;
     pub fn leptris_plan_value_order_index(v: *mut LeptrisPlanResult) -> u32;
     pub fn leptris_plan_value_count(v: *mut LeptrisPlanResult) -> usize;
-    pub fn leptris_plan_value_at(
-        v: *mut LeptrisPlanResult,
-        i: usize,
-    ) -> *mut LeptrisPlanResult;
+    pub fn leptris_plan_value_at(v: *mut LeptrisPlanResult, i: usize) -> *mut LeptrisPlanResult;
     pub fn leptris_plan_value_attribute(
         v: *mut LeptrisPlanResult,
         wire_name: *const c_char,
