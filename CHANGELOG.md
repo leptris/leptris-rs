@@ -171,6 +171,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - XSD, Schematron, XSLT/XSLT 3.0, XQuery, diff and plan in the native API ([#154](https://github.com/leptris/leptris-rs/pull/154)) by @[object]
 
+### Fixed
+
+- Vendor libleptris 1.10.20 (scorecard residual wave, XSD unprefixed builtins, i686 port) ([#157](https://github.com/leptris/leptris-rs/pull/157)) by @[object]
+
 ## [1.6.2] - 2026-11-02
 
 ### Added
