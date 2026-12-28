@@ -520,25 +520,49 @@ pub struct Element<'doc> {
 }
 
 impl<'doc> Element<'doc> {
-    /// Pass this element and its owning document to a native descriptor
-    /// walk, in the order expected by `leptris_descriptor::safe::Descriptor`.
-    /// The handles are borrowed for the call only. Do not free, mutate or
-    /// retain them. The returned walk owns its result independently.
+    /// Apply a [`leptris_descriptor::safe::Descriptor`] to this subtree.
+    /// The element borrows its owning document for the call. The returned
+    /// walk owns its data and can outlive both the document and the plan.
     ///
     /// ```
     /// use leptris::Document;
     /// use leptris_descriptor::safe::NodeSpec;
     /// let plan = NodeSpec::new("r").scalar("name", 1).build().unwrap();
     /// let doc = Document::parse(b"<r><name>A</name></r>").unwrap();
-    /// let walk = doc.root().unwrap()
-    ///     .with_descriptor_handles(|doc, root| plan.walk(doc, root)).unwrap();
+    /// let walk = doc.root().unwrap().walk_descriptor(&plan).unwrap();
+    /// drop(doc);
+    /// drop(plan);
     /// assert_eq!(walk.at(0).unwrap().string(), Some("A"));
     /// ```
-    pub fn with_descriptor_handles<T>(
+    ///
+    /// The walk must start while the document is alive.
+    ///
+    /// ```compile_fail,E0505
+    /// use leptris::Document;
+    /// use leptris_descriptor::safe::NodeSpec;
+    /// let plan = NodeSpec::new("r").build().unwrap();
+    /// let doc = Document::parse(b"<r/>").unwrap();
+    /// let root = doc.root().unwrap();
+    /// drop(doc);
+    /// root.walk_descriptor(&plan).unwrap();
+    /// ```
+    ///
+    /// Safe callers cannot extract the native handles for later use.
+    ///
+    /// ```compile_fail,E0599
+    /// use leptris::Document;
+    /// let doc = Document::parse(b"<r/>").unwrap();
+    /// let handles = doc.root().unwrap().with_descriptor_handles(|d, e| (d, e));
+    /// drop(doc);
+    /// let (document, element) = handles;
+    /// ```
+    pub fn walk_descriptor(
         &self,
-        walk: impl FnOnce(*mut std::ffi::c_void, *mut std::ffi::c_void) -> T,
-    ) -> T {
-        walk(self.doc.raw.cast(), self.raw.cast())
+        descriptor: &leptris_descriptor::safe::Descriptor,
+    ) -> std::result::Result<leptris_descriptor::safe::Walk, i32> {
+        // SAFETY: Both handles come from the same borrowed element. Its
+        // document owns the storage through this synchronous engine call.
+        unsafe { descriptor.walk(self.doc.raw.cast(), self.raw.cast()) }
     }
 
     /// The element's name.

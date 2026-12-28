@@ -46,7 +46,7 @@ fn safe_builder_walks_the_spike_shape() {
     let walk = doc
         .root()
         .unwrap()
-        .with_descriptor_handles(|doc, root| descriptor.walk(doc, root))
+        .walk_descriptor(&descriptor)
         .expect("walk");
     // The root value carries no row wire_name or tag (both come
     // from the CHILD row that bound it; the root is plans[0]).
@@ -88,8 +88,7 @@ fn subtree_walk_owns_its_result_after_the_document_is_dropped() {
     let walk = {
         let doc = Document::parse(b"<iso><row><name>nested</name></row></iso>").unwrap();
         let row = doc.xpath("//row").unwrap().element(0).unwrap();
-        row.with_descriptor_handles(|doc, row| descriptor.walk(doc, row))
-            .unwrap()
+        row.walk_descriptor(&descriptor).unwrap()
     };
     assert_eq!(walk.at(0).unwrap().string(), Some("nested"));
 }
@@ -107,11 +106,7 @@ fn walk_value_borrow_and_drop_safety() {
     let doc = Document::parse(b"<r><a><t>x</t></a></r>").unwrap();
     let owned: String;
     {
-        let walk = doc
-            .root()
-            .unwrap()
-            .with_descriptor_handles(|doc, root| descriptor.walk(doc, root))
-            .unwrap();
+        let walk = doc.root().unwrap().walk_descriptor(&descriptor).unwrap();
         let a = walk.at(0).unwrap();
         let t = a.at(0).unwrap();
         assert_eq!(t.string(), Some("x"));
@@ -142,7 +137,7 @@ fn attr_row_and_ns_forms_pass_through() {
     let walk = doc
         .root()
         .unwrap()
-        .with_descriptor_handles(|doc, root| descriptor.walk(doc, root))
+        .walk_descriptor(&descriptor)
         .unwrap_or_else(|st| panic!("walk status {st}"));
     assert_eq!(walk.len(), 1);
     let book = walk.at(0).unwrap();
@@ -175,11 +170,7 @@ fn spike_perf_median_is_printed() {
     for _ in 0..10 {
         let doc = Document::parse(xml.as_bytes()).unwrap();
         let t0 = Instant::now();
-        let walk = doc
-            .root()
-            .unwrap()
-            .with_descriptor_handles(|doc, root| descriptor.walk(doc, root))
-            .unwrap();
+        let walk = doc.root().unwrap().walk_descriptor(&descriptor).unwrap();
         let mut n = 0usize;
         for i in 0..walk.len() {
             n += walk.at(i).unwrap().attribute("id").unwrap().len();

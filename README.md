@@ -252,11 +252,11 @@ packs are gated the same way as the descriptor crate's mirror (below).
 
 ## The descriptor layout gate
 
-For a plan built with `leptris_descriptor::safe::NodeSpec`, use
-`element.with_descriptor_handles(|doc, elem| descriptor.walk(doc, elem))`.
-This supplies the owning document and the selected element together for
-the call. Use `doc.root()` for a whole-document walk. The pointers must
-stay inside the callback. The returned walk owns its data.
+For a plan built with `leptris_descriptor::safe::NodeSpec`, call
+`element.walk_descriptor(&descriptor)` on a subtree or on `doc.root()`
+for a whole-document walk. The element borrows its document, and the
+binding keeps both native handles private. The returned walk owns its
+data and can outlive the document.
 
 `leptris-descriptor` mirrors the `#[repr(C)]` layout of the engine's
 descriptor structs. The test suite gates that mirror against the engine
