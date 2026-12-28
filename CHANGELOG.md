@@ -175,6 +175,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Vendor libleptris 1.10.20 (scorecard residual wave, XSD unprefixed builtins, i686 port) ([#157](https://github.com/leptris/leptris-rs/pull/157)) by @[object]
 
+### Fixed
+
+- Vendor libleptris 1.10.21 (C14N long-name fix, SAX normalization, internal DTD subsets, empty-default xmlns) ([#159](https://github.com/leptris/leptris-rs/pull/159)) by @[object]
+
 ## [1.6.2] - 2026-11-02
 
 ### Added
