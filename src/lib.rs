@@ -90,6 +90,7 @@ pub extern "C" fn leptris_rust_realloc(
     }
 }
 
+use std::cell::Cell;
 use std::ffi::{CStr, CString};
 use std::fmt;
 use std::os::raw::c_char;
@@ -172,16 +173,25 @@ pub struct Document {
 }
 
 impl Document {
+    fn from_parse_result(raw: *mut ffi::LeptrisDocument, status: i32) -> Result<Document> {
+        // Recovery can return a document alongside a parse error. In either
+        // failure case the engine now owns the latest diagnostic.
+        if raw.is_null() || status != ffi::LEPTRIS_OK {
+            INPUT_LIMIT_ERROR.set(None);
+        }
+        if raw.is_null() {
+            return Err(Error::from_status(status));
+        }
+        Ok(Document { raw })
+    }
+
     /// Parse XML from bytes. The bytes must be valid UTF-8 (XML 1.0).
     pub fn parse(xml: &[u8]) -> Result<Document> {
         let mut status: i32 = ffi::LEPTRIS_OK;
         let raw = unsafe {
             ffi::leptris_parse_string(xml.as_ptr() as *const c_char, xml.len(), &mut status)
         };
-        if raw.is_null() {
-            return Err(Error::from_status(status));
-        }
-        Ok(Document { raw })
+        Self::from_parse_result(raw, status)
     }
 
     /// Parse HTML through the WHATWG-conformant engine (rs#91; the
@@ -206,10 +216,7 @@ impl Document {
         let raw = unsafe {
             ffi::leptris_parse_html_string(html.as_ptr() as *const c_char, html.len(), &mut status)
         };
-        if raw.is_null() {
-            return Err(Error::from_status(status));
-        }
-        Ok(Document { raw })
+        Self::from_parse_result(raw, status)
     }
 
     /// Parse HTML through the libxml2/Nokogiri compatibility engine:
@@ -227,10 +234,7 @@ impl Document {
         let raw = unsafe {
             ffi::leptris_parse_html4_string(html.as_ptr() as *const c_char, html.len(), &mut status)
         };
-        if raw.is_null() {
-            return Err(Error::from_status(status));
-        }
-        Ok(Document { raw })
+        Self::from_parse_result(raw, status)
     }
 
     /// The document element.
@@ -1080,8 +1084,7 @@ impl Default for ParseOptions {
     }
 }
 
-/// The engine's record of the most recent failed parse on this
-/// thread.
+/// Details of the most recent failed document parse on this thread.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParseError {
     pub message: String,
@@ -1091,9 +1094,24 @@ pub struct ParseError {
     pub column: i32,
 }
 
-/// The engine's record of the most recent failed parse on this
-/// thread, or `None` when none was recorded.
+thread_local! {
+    // Input size is checked before calling the engine, whose public error
+    // channel is read-only. Keep the byte counts until the next failure.
+    static INPUT_LIMIT_ERROR: Cell<Option<(usize, usize)>> = const { Cell::new(None) };
+}
+
+/// The most recent failed document parse on this thread, or `None` when
+/// none was recorded. Input-size rejections have no source position.
 pub fn last_parse_error() -> Option<ParseError> {
+    if let Some((size, limit)) = INPUT_LIMIT_ERROR.get() {
+        return Some(ParseError {
+            message: format!(
+                "input size of {size} bytes exceeds max_input_bytes limit of {limit} bytes"
+            ),
+            line: 0,
+            column: 0,
+        });
+    }
     unsafe {
         let p = ffi::leptris_last_error();
         if p.is_null() {
@@ -1140,6 +1158,7 @@ impl Document {
         limits: &ParseLimits,
     ) -> Result<Document> {
         if limits.max_input_bytes != 0 && xml.len() > limits.max_input_bytes {
+            INPUT_LIMIT_ERROR.set(Some((xml.len(), limits.max_input_bytes)));
             return Err(Error::Parse);
         }
         if limits.max_entity_expansion != 0
@@ -1177,10 +1196,7 @@ impl Document {
                 &mut status,
             )
         };
-        if raw.is_null() {
-            return Err(Error::from_status(status));
-        }
-        let doc = Document { raw };
+        let doc = Self::from_parse_result(raw, status)?;
         if (dtd_policy || max_depth != 0) && status != ffi::LEPTRIS_OK {
             return Err(Error::from_status(status));
         }

@@ -49,6 +49,65 @@ fn byte_limit_is_inclusive_and_counts_utf8_bytes() {
 }
 
 #[test]
+fn input_limit_replaces_the_previous_parse_error_on_this_thread() {
+    assert!(matches!(Document::parse(b"<r>"), Err(Error::Parse)));
+    let malformed = leptris::last_parse_error().unwrap();
+    let limits = ParseLimits {
+        max_input_bytes: 3,
+        ..Default::default()
+    };
+    assert!(matches!(
+        Document::parse_with_limits(b"<r/>", &ParseOptions::default(), &limits),
+        Err(Error::Parse)
+    ));
+    let rejected = leptris::last_parse_error().unwrap();
+    assert_eq!(
+        rejected.message,
+        "input size of 4 bytes exceeds max_input_bytes limit of 3 bytes"
+    );
+    assert_eq!((rejected.line, rejected.column), (0, 0));
+
+    std::thread::spawn(|| {
+        assert!(leptris::last_parse_error().is_none());
+        assert!(matches!(Document::parse(b"<r>"), Err(Error::Parse)));
+    })
+    .join()
+    .unwrap();
+    Document::parse(b"<r/>").unwrap();
+    assert_eq!(leptris::last_parse_error(), Some(rejected));
+    assert!(matches!(Document::parse(b"<r>"), Err(Error::Parse)));
+    assert_eq!(leptris::last_parse_error(), Some(malformed));
+}
+
+#[test]
+fn input_limit_and_expansion_errors_replace_each_other() {
+    let options = ParseOptions {
+        recover: true,
+        ..Default::default()
+    };
+    let expansion = ParseLimits {
+        max_entity_expansion: 30,
+        ..Default::default()
+    };
+    let input = ParseLimits {
+        max_input_bytes: 3,
+        ..Default::default()
+    };
+    for (limits, name) in [
+        (expansion, "max_entity_expansion"),
+        (input, "max_input_bytes"),
+        (expansion, "max_entity_expansion"),
+    ] {
+        assert!(matches!(
+            Document::parse_with_limits(ENTITY_XML, &options, &limits),
+            Err(Error::Parse)
+        ));
+        let error = leptris::last_parse_error().unwrap();
+        assert!(error.message.contains(name), "{error:?}");
+    }
+}
+
+#[test]
 fn expansion_budget_is_shared_by_references_and_scoped_to_one_parse() {
     // Each reference costs 20 plus eight expanded bytes.
     let limits = ParseLimits {
