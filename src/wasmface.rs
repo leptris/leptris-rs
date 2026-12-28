@@ -271,8 +271,7 @@ impl WasmDocument {
 
     /// Parse with per-call options. The engine offers: a nesting cap
     /// (`max_depth`), strict/lenient mode, recover mode, and the
-    /// `LeptrisParseFlags` bitset. It has NO entity-expansion cap
-    /// (see [`WasmParseOptions`]).
+    /// `LeptrisParseFlags` bitset.
     pub fn parse_with_options(
         xml: &str,
         options: &WasmParseOptions,
@@ -284,6 +283,7 @@ impl WasmDocument {
             max_depth: crate::guards::checked_max_depth(options.max_depth)
                 .map_err(|m| JsError::new(&m))?,
             recover: options.recover as c_int,
+            max_entity_expansion: 0,
         };
         let mut st: ffi::LeptrisStatus = ffi::LEPTRIS_OK;
         let raw = unsafe { ffi::leptris_parse_string_ex(cxml.as_ptr(), xml.len(), &opts, &mut st) };
@@ -350,12 +350,7 @@ impl WasmDocument {
 
 /// Per-call parse options (the engine's `LeptrisParseOptions`).
 ///
-/// The engine has NO entity-expansion limit: DTD entities expand
-/// fully (a 10^6x nested-entity document yields a 3 MB text node;
-/// only nesting depth is capped, at 10 levels). There is therefore
-/// no `max_entity_expansion` field; adding one needs an engine
-/// change (a cap on total expanded bytes/count in the entity
-/// resolver, surfaced as a `LeptrisParseOptions` field).
+/// The wasm binding uses the engine's default entity-expansion budget.
 #[wasm_bindgen]
 #[derive(Clone, Copy)]
 pub struct WasmParseOptions {

@@ -101,6 +101,53 @@ freestanding libc shim in `wasm/shim/`. It uses `LEPTRIS_SRC_PATH` when
 set, else the bundled `vendor/libleptris` tree — no source checkout is
 required for a downstream wasm build.
 
+## Native XML parsing and construction
+
+`Document::parse_with_limits` accepts the usual `ParseOptions` and two
+byte limits. A zero input limit allows any input length. A zero expansion
+limit keeps the engine's default budget. The engine charges each general
+entity reference against the budget along with its expanded bytes.
+
+```rust
+use leptris::{parse_flags, Document, ParseLimits, ParseOptions};
+
+let options = ParseOptions {
+    max_depth: 64,
+    flags: parse_flags::REJECT_DOCTYPE,
+    ..Default::default()
+};
+let limits = ParseLimits { max_input_bytes: 1_000_000, ..Default::default() };
+let doc = Document::parse_with_limits(b"<r>ok</r>", &options, &limits).unwrap();
+assert_eq!(doc.root().unwrap().text(), Some("ok"));
+```
+
+`REJECT_DOCTYPE` stops parsing before the internal subset is processed.
+To allow DTDs with bounded expansion, omit that flag and set
+`ParseLimits::max_entity_expansion`. Combining a custom budget with
+`ALLOW_HUGE_EXPANSION` returns `Error::InvalidArg`. Both DOCTYPE rejection
+and custom budgets require libleptris 1.10.6 or newer. To preserve named
+references in content, use `KEEP_ENTITY_REFS` and read their names with
+`Node::entity_ref_name`.
+
+Build an XML document with `Document::new`. Append mixed children in wire
+order. A default namespace applies to unprefixed elements, and
+`set_namespace` selects a declared prefix by URI.
+
+```rust
+use leptris::Document;
+
+let doc = Document::new().unwrap();
+doc.set_root(doc.create_element("r").unwrap()).unwrap();
+doc.add_comment_before_root("source").unwrap();
+let root = doc.root().unwrap();
+root.add_namespace_definition(None, "urn:example").unwrap();
+root.add_child(doc.create_text("a & b").unwrap()).unwrap();
+root.add_child(doc.create_cdata("<x>").unwrap()).unwrap();
+root.add_child(doc.create_pi("show", "yes").unwrap()).unwrap();
+assert_eq!(doc.serialize().unwrap(),
+    r#"<!--source--><r xmlns="urn:example">a &amp; b<![CDATA[<x>]]><?show yes?></r>"#);
+```
+
 ## Serialization options
 
 `Document::serialize` uses the engine defaults. `serialize_with_options`
@@ -204,6 +251,12 @@ packs are gated the same way as the descriptor crate's mirror (below).
 `tests/diff_plan_faces.rs` pin each face against the engine.
 
 ## The descriptor layout gate
+
+For a plan built with `leptris_descriptor::safe::NodeSpec`, use
+`element.with_descriptor_handles(|doc, elem| descriptor.walk(doc, elem))`.
+This supplies the owning document and the selected element together for
+the call. Use `doc.root()` for a whole-document walk. The pointers must
+stay inside the callback. The returned walk owns its data.
 
 `leptris-descriptor` mirrors the `#[repr(C)]` layout of the engine's
 descriptor structs. The test suite gates that mirror against the engine

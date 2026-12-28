@@ -1,7 +1,102 @@
 //! The native faces added in leptris-rs#98: parse options, the
 //! node-kind walk, namespaces and the mutation surface.
 
-use leptris::{parse_flags, Document, Error, NodeKind, ParseOptions};
+use leptris::{parse_flags, Document, Error, NodeKind, ParseLimits, ParseOptions};
+
+const ENTITY_XML: &[u8] = br#"<!DOCTYPE r [<!ENTITY e "expanded">]><r>&e;&e;</r>"#;
+
+#[test]
+fn reject_doctype_is_per_parse_and_cannot_be_recovered() {
+    for recover in [false, true] {
+        let options = ParseOptions {
+            flags: parse_flags::REJECT_DOCTYPE,
+            recover,
+            ..Default::default()
+        };
+        for xml in [ENTITY_XML, b"<!DOCTYPE r><r/>"] {
+            assert!(matches!(
+                Document::parse_with_options(xml, &options),
+                Err(Error::Parse)
+            ));
+            assert!(leptris::last_parse_error()
+                .unwrap()
+                .message
+                .contains("DOCTYPE"));
+        }
+        Document::parse_with_options(
+            b"<!-- <!DOCTYPE r> --><r><![CDATA[<!DOCTYPE r>]]></r>",
+            &options,
+        )
+        .unwrap();
+    }
+    assert!(Document::parse(ENTITY_XML).unwrap().has_doctype());
+}
+
+#[test]
+fn byte_limit_is_inclusive_and_counts_utf8_bytes() {
+    let xml = "<r>é</r>".as_bytes();
+    let options = ParseOptions::default();
+    let mut limits = ParseLimits {
+        max_input_bytes: xml.len(),
+        ..Default::default()
+    };
+    Document::parse_with_limits(xml, &options, &limits).unwrap();
+    limits.max_input_bytes -= 1;
+    assert!(matches!(
+        Document::parse_with_limits(xml, &options, &limits),
+        Err(Error::Parse)
+    ));
+}
+
+#[test]
+fn expansion_budget_is_shared_by_references_and_scoped_to_one_parse() {
+    // Each reference costs 20 plus eight expanded bytes.
+    let limits = ParseLimits {
+        max_entity_expansion: 40,
+        ..Default::default()
+    };
+    let mut options = ParseOptions::default();
+    let single = br#"<!DOCTYPE r [<!ENTITY e "expanded">]><r>&e;</r>"#;
+    Document::parse_with_limits(single, &options, &limits).unwrap();
+    for recover in [false, true] {
+        options.recover = recover;
+        assert!(matches!(
+            Document::parse_with_limits(ENTITY_XML, &options, &limits),
+            Err(Error::Parse)
+        ));
+        assert!(leptris::last_parse_error()
+            .unwrap()
+            .message
+            .contains("max_entity_expansion"));
+    }
+    let doc = Document::parse_with_options(ENTITY_XML, &ParseOptions::default()).unwrap();
+    assert_eq!(doc.root().unwrap().text(), Some("expandedexpanded"));
+    options.flags = parse_flags::ALLOW_HUGE_EXPANSION;
+    assert!(matches!(
+        Document::parse_with_limits(ENTITY_XML, &options, &limits),
+        Err(Error::InvalidArg)
+    ));
+}
+
+#[test]
+fn keep_entity_refs_exposes_names_and_preserves_order() {
+    let options = ParseOptions {
+        flags: parse_flags::KEEP_ENTITY_REFS,
+        ..Default::default()
+    };
+    let doc = Document::parse_with_options(
+        br#"<!DOCTYPE r [<!ENTITY e "expanded">]><r>a&e;b</r>"#,
+        &options,
+    )
+    .unwrap();
+    let nodes: Vec<_> = doc.root().unwrap().child_nodes().collect();
+    assert_eq!(nodes.len(), 3);
+    assert_eq!(nodes[0].text(), Some("a"));
+    assert_eq!(nodes[0].entity_ref_name(), None);
+    assert_eq!(nodes[1].entity_ref_name(), Some("e"));
+    assert_eq!(nodes[2].text(), Some("b"));
+    assert!(doc.serialize().unwrap().contains("<r>a&e;b</r>"));
+}
 
 #[test]
 fn parse_with_options_max_depth_bounds_the_parse() {
@@ -23,6 +118,16 @@ fn parse_with_options_max_depth_bounds_the_parse() {
         },
     );
     assert!(deep.is_err());
+
+    let options = ParseOptions {
+        max_depth: 1,
+        recover: true,
+        ..Default::default()
+    };
+    assert!(matches!(
+        Document::parse_with_options(xml, &options),
+        Err(Error::Parse)
+    ));
 }
 
 #[test]
@@ -247,9 +352,6 @@ fn attribute_removal_unlink_clear_and_insert() {
 
 #[test]
 fn empty_document_build_and_doc_level_writers() {
-    // The prolog PI is added before set_root so the document-children
-    // chain exists (set_root maintains an existing chain; see the
-    // engine issue on built documents without one).
     let doc = Document::new().unwrap();
     let pre = doc.add_pi("pre", "x").unwrap();
     assert_eq!(pre.pi_target(), Some("pre"));
@@ -277,6 +379,72 @@ fn empty_document_build_and_doc_level_writers() {
     doc.remove_child(tail).unwrap();
     let kinds: Vec<_> = doc.children().map(|n| n.kind()).collect();
     assert_eq!(kinds, vec![NodeKind::Pi, NodeKind::Element, NodeKind::Pi]);
+}
+
+#[test]
+fn build_namespaced_mixed_document_and_round_trip_in_order() {
+    let doc = Document::new().unwrap();
+    assert_eq!(
+        doc.set_root(doc.create_text("bad").unwrap()),
+        Err(Error::InvalidArg)
+    );
+    doc.set_root(doc.create_element("r").unwrap()).unwrap();
+    let root = doc.root().unwrap();
+    root.add_namespace_definition(None, "urn:root").unwrap();
+    assert_eq!(root.namespace_uri(), Some("urn:root"));
+    root.add_namespace_definition(Some("p"), "urn:part")
+        .unwrap();
+    root.set_attribute("p:id", "a&b").unwrap();
+    root.add_child(doc.create_text("before <").unwrap())
+        .unwrap();
+    root.add_child(doc.create_cdata("<raw>").unwrap()).unwrap();
+    let part = root
+        .add_child(doc.create_element("p:part").unwrap())
+        .unwrap()
+        .element()
+        .unwrap();
+    part.set_namespace(Some("urn:part")).unwrap();
+    root.add_child(doc.create_comment("inside").unwrap())
+        .unwrap();
+    root.add_child(doc.create_pi("show", "yes").unwrap())
+        .unwrap();
+    root.add_child(doc.create_text("after").unwrap()).unwrap();
+
+    doc.add_comment_before_root("pre").unwrap();
+    doc.add_pi("start", "x").unwrap();
+    doc.append_pi("end", "y").unwrap();
+    doc.add_comment("post").unwrap();
+    let xml = doc.serialize().unwrap();
+    assert_eq!(
+        xml,
+        concat!(
+            r#"<!--pre--><?start x?><r xmlns="urn:root" xmlns:p="urn:part" p:id="a&amp;b">"#,
+            "before &lt;<![CDATA[<raw>]]><p:part/><!--inside--><?show yes?>after",
+            "</r><?end y?><!--post-->"
+        )
+    );
+    let parsed = Document::parse(xml.as_bytes()).unwrap();
+    let root = parsed.root().unwrap();
+    assert_eq!(root.namespace_uri(), Some("urn:root"));
+    assert_eq!(
+        root.attribute_rows().unwrap()[0].namespace.as_deref(),
+        Some("urn:part")
+    );
+    assert_eq!(
+        root.first_child().unwrap().namespace_uri(),
+        Some("urn:part")
+    );
+    assert_eq!(
+        root.child_nodes().map(|n| n.kind()).collect::<Vec<_>>(),
+        [
+            NodeKind::Text,
+            NodeKind::CData,
+            NodeKind::Element,
+            NodeKind::Comment,
+            NodeKind::Pi,
+            NodeKind::Text
+        ]
+    );
 }
 
 #[test]

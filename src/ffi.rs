@@ -117,6 +117,7 @@ pub const LEPTRIS_XPATH_STRING: c_int = 3;
 
 extern "C" {
     /* Document / parse */
+    pub fn leptris_version_components(major: *mut c_int, minor: *mut c_int, patch: *mut c_int);
     pub fn leptris_parse_string(
         xml: *const c_char,
         length: usize,
@@ -429,6 +430,10 @@ extern "C" {
         doc: *mut LeptrisDocument,
         content: *const c_char,
     ) -> LeptrisNodeRef;
+    pub fn leptris_document_add_comment_before_root(
+        doc: *mut LeptrisDocument,
+        content: *const c_char,
+    ) -> LeptrisNodeRef;
     pub fn leptris_document_remove_child(
         doc: *mut LeptrisDocument,
         node: LeptrisNodeRef,
@@ -453,6 +458,7 @@ extern "C" {
         target: *const c_char,
         data: *const c_char,
     ) -> LeptrisNodeRef;
+    pub fn leptris_entity_ref_node_name(node: LeptrisNodeRef) -> *const c_char;
     pub fn leptris_element_remove_attribute(
         elem: *mut LeptrisElement,
         name: *const c_char,
@@ -479,6 +485,8 @@ pub struct LeptrisParseOptions {
     pub max_depth: c_int,
     /// Non-zero: a failed parse yields an empty document.
     pub recover: c_int,
+    /// Total expansion budget (size_t). Zero selects the engine default.
+    pub max_entity_expansion: usize,
 }
 
 /* ---- native safe-API faces (leptris-rs#98) — the wasmface's

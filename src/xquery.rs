@@ -48,7 +48,7 @@ impl Query {
     /// node is the document root).
     pub fn eval<'doc>(&self, doc: &'doc Document) -> Result<XPathResult<'doc>> {
         let raw = unsafe { ffi::leptris_xquery_eval(self.raw, doc.raw, std::ptr::null_mut()) };
-        wrap(raw)
+        wrap(raw, doc)
     }
 
     /// [`Query::eval`] with external-variable bindings: each entry
@@ -73,7 +73,7 @@ impl Query {
                 params.len(),
             )
         };
-        wrap(raw)
+        wrap(raw, doc)
     }
 }
 
@@ -119,14 +119,11 @@ impl Params {
     }
 }
 
-fn wrap<'doc>(raw: *mut ffi::LeptrisXPathResult) -> Result<XPathResult<'doc>> {
+fn wrap(raw: *mut ffi::LeptrisXPathResult, doc: &Document) -> Result<XPathResult<'_>> {
     if raw.is_null() {
         return Err(Error::Xpath);
     }
-    Ok(XPathResult {
-        raw,
-        doc: std::marker::PhantomData,
-    })
+    Ok(XPathResult { raw, doc })
 }
 
 impl Drop for Query {

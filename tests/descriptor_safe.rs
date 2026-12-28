@@ -3,57 +3,9 @@
 //! that borrow the walk — no manual pointer plumbing at the call
 //! site (tests/descriptor_abi.rs stays as the raw-ABI gate).
 
+use leptris::Document;
 use leptris_descriptor::safe::{AttrRow, NodeSpec};
-use std::ffi::c_char;
 use std::time::Instant;
-
-// The linking crate: cargo only applies the leptris build script's
-// -lleptris directives when this crate is actually used by the
-// binary (same anchor as tests/descriptor_abi.rs).
-#[allow(dead_code)]
-fn link_anchor() {
-    let _ = leptris::Document::parse;
-}
-
-#[repr(C)]
-struct DocH {
-    _p: [u8; 0],
-}
-#[repr(C)]
-struct ElemH {
-    _p: [u8; 0],
-}
-
-extern "C" {
-    fn leptris_parse_string(src: *const c_char, len: usize, status: *mut i32) -> *mut DocH;
-    fn leptris_document_free(doc: *mut DocH);
-    fn leptris_document_root(doc: *mut DocH) -> *mut ElemH;
-}
-
-struct Doc {
-    raw: *mut DocH,
-}
-
-impl Doc {
-    fn parse(xml: &[u8]) -> Doc {
-        unsafe {
-            let mut st: i32 = 0;
-            let p = leptris_parse_string(xml.as_ptr() as *const c_char, xml.len(), &mut st);
-            assert_eq!(st, 0, "parse status");
-            assert!(!p.is_null());
-            Doc { raw: p }
-        }
-    }
-    fn root_handle(&self) -> *mut ElemH {
-        unsafe { leptris_document_root(self.raw) }
-    }
-}
-
-impl Drop for Doc {
-    fn drop(&mut self) {
-        unsafe { leptris_document_free(self.raw) }
-    }
-}
 
 const TYPE_ID: u8 = 1;
 const TYPE_TS: u8 = 2;
@@ -89,10 +41,12 @@ fn safe_builder_walks_the_spike_shape() {
         ));
     }
     xml.push_str("</iso>");
-    let doc = Doc::parse(xml.as_bytes());
+    let doc = Document::parse(xml.as_bytes()).unwrap();
 
-    let walk = descriptor
-        .walk(doc.raw as _, doc.root_handle() as _)
+    let walk = doc
+        .root()
+        .unwrap()
+        .with_descriptor_handles(|doc, root| descriptor.walk(doc, root))
         .expect("walk");
     // The root value carries no row wire_name or tag (both come
     // from the CHILD row that bound it; the root is plans[0]).
@@ -126,6 +80,21 @@ fn safe_builder_walks_the_spike_shape() {
 }
 
 #[test]
+fn subtree_walk_owns_its_result_after_the_document_is_dropped() {
+    let descriptor = NodeSpec::new("row")
+        .scalar("name", TYPE_NAME)
+        .build()
+        .unwrap();
+    let walk = {
+        let doc = Document::parse(b"<iso><row><name>nested</name></row></iso>").unwrap();
+        let row = doc.xpath("//row").unwrap().element(0).unwrap();
+        row.with_descriptor_handles(|doc, row| descriptor.walk(doc, row))
+            .unwrap()
+    };
+    assert_eq!(walk.at(0).unwrap().string(), Some("nested"));
+}
+
+#[test]
 fn walk_value_borrow_and_drop_safety() {
     // Engine memory frees with the walk: values are readable while
     // the walk lives (below) and a `&str` can never outlive it (the
@@ -135,11 +104,13 @@ fn walk_value_borrow_and_drop_safety() {
         .nested("a", NodeSpec::new("a").tag(6).scalar("t", 7))
         .build()
         .unwrap();
-    let doc = Doc::parse(b"<r><a><t>x</t></a></r>");
+    let doc = Document::parse(b"<r><a><t>x</t></a></r>").unwrap();
     let owned: String;
     {
-        let walk = descriptor
-            .walk(doc.raw as _, doc.root_handle() as _)
+        let walk = doc
+            .root()
+            .unwrap()
+            .with_descriptor_handles(|doc, root| descriptor.walk(doc, root))
             .unwrap();
         let a = walk.at(0).unwrap();
         let t = a.at(0).unwrap();
@@ -164,11 +135,14 @@ fn attr_row_and_ns_forms_pass_through() {
                 .scalar("title", 3),
         );
     let descriptor = spec.build().unwrap();
-    let doc = Doc::parse(
+    let doc = Document::parse(
         b"<catalog id='b1'><c:book xmlns:c='urn:c'><c:title>T</c:title></c:book></catalog>",
-    );
-    let walk = descriptor
-        .walk(doc.raw as _, doc.root_handle() as _)
+    )
+    .unwrap();
+    let walk = doc
+        .root()
+        .unwrap()
+        .with_descriptor_handles(|doc, root| descriptor.walk(doc, root))
         .unwrap_or_else(|st| panic!("walk status {st}"));
     assert_eq!(walk.len(), 1);
     let book = walk.at(0).unwrap();
@@ -199,10 +173,12 @@ fn spike_perf_median_is_printed() {
 
     let mut samples = Vec::new();
     for _ in 0..10 {
-        let doc = Doc::parse(xml.as_bytes());
+        let doc = Document::parse(xml.as_bytes()).unwrap();
         let t0 = Instant::now();
-        let walk = descriptor
-            .walk(doc.raw as _, doc.root_handle() as _)
+        let walk = doc
+            .root()
+            .unwrap()
+            .with_descriptor_handles(|doc, root| descriptor.walk(doc, root))
             .unwrap();
         let mut n = 0usize;
         for i in 0..walk.len() {
