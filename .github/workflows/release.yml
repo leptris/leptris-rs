@@ -68,6 +68,27 @@ jobs:
       - name: Publish crates (no-verify; sys-lib)
         if: steps.auth.outputs.token != ''
         run: |
+          # The shared descriptor-ABI crate is a path dependency WITH a
+          # version: when a release bumps it (leptris-descriptor 2.0.0,
+          # #163/#165) it must be on crates.io before `leptris` can be
+          # published, or `cargo publish -p leptris` dies resolving
+          # `leptris-descriptor = "^<ver>"` (run 52436322342).
+          DVER=$(cargo metadata --no-deps --format-version 1 | \
+            jq -r '.packages[] | select(.name=="leptris-descriptor") | .version')
+          if curl -fsS "https://index.crates.io/le/pt/leptris-descriptor" 2>/dev/null | \
+              grep -q "\"vers\":\"$DVER\""; then
+            echo "leptris-descriptor $DVER already published"
+          else
+            cargo publish --no-verify -p leptris-descriptor \
+              --token "${{ steps.auth.outputs.token }}"
+            echo "published leptris-descriptor $DVER"
+            # the sparse index needs a moment before the dependant resolves
+            for i in 1 2 3 4 5 6 7 8 9 10 11 12; do
+              curl -fsS "https://index.crates.io/le/pt/leptris-descriptor" 2>/dev/null | \
+                grep -q "\"vers\":\"$DVER\"" && break
+              sleep 5
+            done
+          fi
           VER=$(cargo metadata --no-deps --format-version 1 | \
             jq -r '.packages[] | select(.name=="leptris") | .version')
           # Existence check against the sparse index cargo publish itself
