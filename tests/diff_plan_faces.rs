@@ -248,6 +248,17 @@ fn plan_wildcard_binds_the_unmatched_remainder() {
 }
 
 #[test]
+fn plan_walk_subtree_rejects_a_foreign_element() {
+    let plan = Descriptor::build(NodeSpec::new("row")).unwrap();
+    let doc = Document::parse(b"<row/>").unwrap();
+    let foreign = Document::parse(b"<row/>").unwrap();
+    assert!(matches!(
+        plan.walk_subtree(&doc, &foreign.root().unwrap()),
+        Err(leptris::Error::InvalidArg)
+    ));
+}
+
+#[test]
 fn plan_walk_subtree_roots_the_plan_at_the_element() {
     let item_descriptor =
         Descriptor::build(NodeSpec::new("item").attr("id", 2).scalar("title", 3)).expect("build");

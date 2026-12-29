@@ -90,9 +90,9 @@ pub extern "C" fn leptris_rust_realloc(
     }
 }
 
+use std::cell::Cell;
 use std::ffi::{CStr, CString};
 use std::fmt;
-use std::marker::PhantomData;
 use std::os::raw::c_char;
 
 /// Error surfaced by every fallible binding call. Mirrors the
@@ -173,16 +173,25 @@ pub struct Document {
 }
 
 impl Document {
+    fn from_parse_result(raw: *mut ffi::LeptrisDocument, status: i32) -> Result<Document> {
+        // Recovery can return a document alongside a parse error. In either
+        // failure case the engine now owns the latest diagnostic.
+        if raw.is_null() || status != ffi::LEPTRIS_OK {
+            INPUT_LIMIT_ERROR.set(None);
+        }
+        if raw.is_null() {
+            return Err(Error::from_status(status));
+        }
+        Ok(Document { raw })
+    }
+
     /// Parse XML from bytes. The bytes must be valid UTF-8 (XML 1.0).
     pub fn parse(xml: &[u8]) -> Result<Document> {
         let mut status: i32 = ffi::LEPTRIS_OK;
         let raw = unsafe {
             ffi::leptris_parse_string(xml.as_ptr() as *const c_char, xml.len(), &mut status)
         };
-        if raw.is_null() {
-            return Err(Error::from_status(status));
-        }
-        Ok(Document { raw })
+        Self::from_parse_result(raw, status)
     }
 
     /// Parse HTML through the WHATWG-conformant engine (rs#91; the
@@ -207,10 +216,7 @@ impl Document {
         let raw = unsafe {
             ffi::leptris_parse_html_string(html.as_ptr() as *const c_char, html.len(), &mut status)
         };
-        if raw.is_null() {
-            return Err(Error::from_status(status));
-        }
-        Ok(Document { raw })
+        Self::from_parse_result(raw, status)
     }
 
     /// Parse HTML through the libxml2/Nokogiri compatibility engine:
@@ -228,10 +234,7 @@ impl Document {
         let raw = unsafe {
             ffi::leptris_parse_html4_string(html.as_ptr() as *const c_char, html.len(), &mut status)
         };
-        if raw.is_null() {
-            return Err(Error::from_status(status));
-        }
-        Ok(Document { raw })
+        Self::from_parse_result(raw, status)
     }
 
     /// The document element.
@@ -240,10 +243,7 @@ impl Document {
         if raw.is_null() {
             None
         } else {
-            Some(Element {
-                raw,
-                doc: PhantomData,
-            })
+            Some(Element { raw, doc: self })
         }
     }
 
@@ -255,10 +255,7 @@ impl Document {
         if raw.is_null() {
             return Err(Error::Xpath);
         }
-        Ok(XPathResult {
-            raw,
-            doc: PhantomData,
-        })
+        Ok(XPathResult { raw, doc: self })
     }
 
     /// Serialize the document back to an owned XML string.
@@ -523,10 +520,55 @@ impl Drop for Document {
 #[derive(Clone, Copy)]
 pub struct Element<'doc> {
     raw: *mut ffi::LeptrisElement,
-    doc: PhantomData<&'doc Document>,
+    doc: &'doc Document,
 }
 
 impl<'doc> Element<'doc> {
+    /// Apply a [`leptris_descriptor::safe::Descriptor`] to this subtree.
+    /// The element borrows its owning document for the call. The returned
+    /// walk owns its data and can outlive both the document and the plan.
+    ///
+    /// ```
+    /// use leptris::Document;
+    /// use leptris_descriptor::safe::NodeSpec;
+    /// let plan = NodeSpec::new("r").scalar("name", 1).build().unwrap();
+    /// let doc = Document::parse(b"<r><name>A</name></r>").unwrap();
+    /// let walk = doc.root().unwrap().walk_descriptor(&plan).unwrap();
+    /// drop(doc);
+    /// drop(plan);
+    /// assert_eq!(walk.at(0).unwrap().string(), Some("A"));
+    /// ```
+    ///
+    /// The walk must start while the document is alive.
+    ///
+    /// ```compile_fail,E0505
+    /// use leptris::Document;
+    /// use leptris_descriptor::safe::NodeSpec;
+    /// let plan = NodeSpec::new("r").build().unwrap();
+    /// let doc = Document::parse(b"<r/>").unwrap();
+    /// let root = doc.root().unwrap();
+    /// drop(doc);
+    /// root.walk_descriptor(&plan).unwrap();
+    /// ```
+    ///
+    /// Safe callers cannot extract the native handles for later use.
+    ///
+    /// ```compile_fail,E0599
+    /// use leptris::Document;
+    /// let doc = Document::parse(b"<r/>").unwrap();
+    /// let handles = doc.root().unwrap().with_descriptor_handles(|d, e| (d, e));
+    /// drop(doc);
+    /// let (document, element) = handles;
+    /// ```
+    pub fn walk_descriptor(
+        &self,
+        descriptor: &leptris_descriptor::safe::Descriptor,
+    ) -> std::result::Result<leptris_descriptor::safe::Walk, i32> {
+        // SAFETY: Both handles come from the same borrowed element. Its
+        // document owns the storage through this synchronous engine call.
+        unsafe { descriptor.walk(self.doc.raw.cast(), self.raw.cast()) }
+    }
+
     /// The element's name.
     pub fn name(&self) -> &'doc str {
         unsafe { cstr_opt(ffi::leptris_element_name(self.raw)).unwrap_or("") }
@@ -549,10 +591,7 @@ impl<'doc> Element<'doc> {
         if raw.is_null() {
             None
         } else {
-            Some(Element {
-                raw,
-                doc: PhantomData,
-            })
+            Some(Element { raw, doc: self.doc })
         }
     }
 
@@ -562,10 +601,7 @@ impl<'doc> Element<'doc> {
         if raw.is_null() {
             None
         } else {
-            Some(Element {
-                raw,
-                doc: PhantomData,
-            })
+            Some(Element { raw, doc: self.doc })
         }
     }
 
@@ -575,10 +611,7 @@ impl<'doc> Element<'doc> {
         if raw.is_null() {
             None
         } else {
-            Some(Element {
-                raw,
-                doc: PhantomData,
-            })
+            Some(Element { raw, doc: self.doc })
         }
     }
 
@@ -664,7 +697,7 @@ pub enum XPathNodeKind {
 /// A live XPath result, borrowed from its document; freed on drop.
 pub struct XPathResult<'doc> {
     raw: *mut ffi::LeptrisXPathResult,
-    doc: PhantomData<&'doc Document>,
+    doc: &'doc Document,
 }
 
 impl<'doc> XPathResult<'doc> {
@@ -684,10 +717,7 @@ impl<'doc> XPathResult<'doc> {
         if raw.is_null() {
             None
         } else {
-            Some(Element {
-                raw,
-                doc: PhantomData,
-            })
+            Some(Element { raw, doc: self.doc })
         }
     }
 
@@ -1012,6 +1042,20 @@ pub mod parse_flags {
     pub const COLLECT_HTML_ERRORS: u32 = 64;
     /// Lift the entity-expansion resource limits (trusted documents).
     pub const ALLOW_HUGE_EXPANSION: u32 = 128;
+    /// Reject a DOCTYPE before the engine processes its internal subset.
+    pub const REJECT_DOCTYPE: u32 = 256;
+}
+
+/// Per-call byte limits for [`Document::parse_with_limits`]. Nesting is
+/// controlled separately by [`ParseOptions::max_depth`].
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct ParseLimits {
+    /// Maximum length of the input slice, checked before parsing. Zero is unlimited.
+    pub max_input_bytes: usize,
+    /// Total DTD entity expansion budget, including the engine's per-reference
+    /// charge. Zero keeps the engine default (the greater of 1 MB and 5 times
+    /// the input length). Incompatible with [`parse_flags::ALLOW_HUGE_EXPANSION`].
+    pub max_entity_expansion: usize,
 }
 
 /// Per-call parse options (the engine's `LeptrisParseOptions`).
@@ -1021,7 +1065,9 @@ pub struct ParseOptions {
     pub max_depth: u32,
     /// -1 = keep the thread default, 0 = lenient, 1 = strict W3C.
     pub strict_mode: i32,
-    /// A failed parse yields an empty document instead of an error.
+    /// Recover structural errors. Fatal errors can yield an empty document
+    /// unless an explicit parser policy requires failure (see
+    /// [`Document::parse_with_limits`]).
     pub recover: bool,
     /// A [`parse_flags`] bitset.
     pub flags: u32,
@@ -1038,8 +1084,7 @@ impl Default for ParseOptions {
     }
 }
 
-/// The engine's record of the most recent failed parse on this
-/// thread.
+/// Details of the most recent failed document parse on this thread.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParseError {
     pub message: String,
@@ -1049,9 +1094,24 @@ pub struct ParseError {
     pub column: i32,
 }
 
-/// The engine's record of the most recent failed parse on this
-/// thread, or `None` when none was recorded.
+thread_local! {
+    // Input size is checked before calling the engine, whose public error
+    // channel is read-only. Keep the byte counts until the next failure.
+    static INPUT_LIMIT_ERROR: Cell<Option<(usize, usize)>> = const { Cell::new(None) };
+}
+
+/// The most recent failed document parse on this thread, or `None` when
+/// none was recorded. Input-size rejections have no source position.
 pub fn last_parse_error() -> Option<ParseError> {
+    if let Some((size, limit)) = INPUT_LIMIT_ERROR.get() {
+        return Some(ParseError {
+            message: format!(
+                "input size of {size} bytes exceeds max_input_bytes limit of {limit} bytes"
+            ),
+            line: 0,
+            column: 0,
+        });
+    }
     unsafe {
         let p = ffi::leptris_last_error();
         if p.is_null() {
@@ -1083,14 +1143,49 @@ impl Document {
     /// Parse XML with per-call options (nesting cap, strict/lenient
     /// mode, recover, and the [`parse_flags`] bitset).
     pub fn parse_with_options(xml: &[u8], options: &ParseOptions) -> Result<Document> {
+        Self::parse_with_limits(xml, options, &ParseLimits::default())
+    }
+
+    /// Parse XML with explicit input and entity limits. A policy violation
+    /// returns [`Error::Parse`]. When a depth or expansion cap or DOCTYPE
+    /// rejection is requested, recovery can still repair structural errors
+    /// but cannot turn a fatal error into a successful empty document.
+    /// DOCTYPE rejection and custom expansion limits require libleptris
+    /// 1.10.6 or later. Older engines return [`Error::NotImplemented`].
+    pub fn parse_with_limits(
+        xml: &[u8],
+        options: &ParseOptions,
+        limits: &ParseLimits,
+    ) -> Result<Document> {
+        if limits.max_input_bytes != 0 && xml.len() > limits.max_input_bytes {
+            INPUT_LIMIT_ERROR.set(Some((xml.len(), limits.max_input_bytes)));
+            return Err(Error::Parse);
+        }
+        if limits.max_entity_expansion != 0
+            && options.flags & parse_flags::ALLOW_HUGE_EXPANSION != 0
+        {
+            return Err(Error::InvalidArg);
+        }
         let flags = guards::checked_flags(options.flags).map_err(|_| Error::InvalidArg)?;
         let max_depth =
             guards::checked_max_depth(options.max_depth).map_err(|_| Error::InvalidArg)?;
+        let dtd_policy =
+            limits.max_entity_expansion != 0 || options.flags & parse_flags::REJECT_DOCTYPE != 0;
+        if dtd_policy {
+            // Older shared libraries can silently ignore both the new flag
+            // and the trailing size_t. 1.10.6 is the first verified layout.
+            let (mut major, mut minor, mut patch) = (0, 0, 0);
+            unsafe { ffi::leptris_version_components(&mut major, &mut minor, &mut patch) };
+            if (major, minor, patch) < (1, 10, 6) {
+                return Err(Error::NotImplemented);
+            }
+        }
         let opts = ffi::LeptrisParseOptions {
             flags,
             strict_mode: options.strict_mode as c_int,
             max_depth,
             recover: options.recover as c_int,
+            max_entity_expansion: limits.max_entity_expansion,
         };
         let mut status: i32 = ffi::LEPTRIS_OK;
         let raw = unsafe {
@@ -1101,10 +1196,11 @@ impl Document {
                 &mut status,
             )
         };
-        if raw.is_null() {
+        let doc = Self::from_parse_result(raw, status)?;
+        if (dtd_policy || max_depth != 0) && status != ffi::LEPTRIS_OK {
             return Err(Error::from_status(status));
         }
-        Ok(Document { raw })
+        Ok(doc)
     }
 
     /// Whether the document carries a DOCTYPE declaration.
@@ -1122,7 +1218,7 @@ impl Document {
             } else {
                 Some(Node {
                     raw: first,
-                    doc: PhantomData,
+                    doc: self,
                 })
             },
         }
@@ -1145,7 +1241,7 @@ impl Document {
         }
         Ok(Node {
             raw: raw as ffi::LeptrisNodeRef,
-            doc: PhantomData,
+            doc: self,
         })
     }
 
@@ -1156,10 +1252,7 @@ impl Document {
         if raw.is_null() {
             return Err(Error::Memory);
         }
-        Ok(Node {
-            raw,
-            doc: PhantomData,
-        })
+        Ok(Node { raw, doc: self })
     }
 
     /// Create a detached comment node owned by this document.
@@ -1169,10 +1262,7 @@ impl Document {
         if raw.is_null() {
             return Err(Error::Memory);
         }
-        Ok(Node {
-            raw,
-            doc: PhantomData,
-        })
+        Ok(Node { raw, doc: self })
     }
 
     /// Create a detached CDATA section owned by this document.
@@ -1182,10 +1272,7 @@ impl Document {
         if raw.is_null() {
             return Err(Error::Memory);
         }
-        Ok(Node {
-            raw,
-            doc: PhantomData,
-        })
+        Ok(Node { raw, doc: self })
     }
 
     /// Create a detached processing-instruction node owned by this
@@ -1198,10 +1285,7 @@ impl Document {
         if raw.is_null() {
             return Err(Error::Memory);
         }
-        Ok(Node {
-            raw,
-            doc: PhantomData,
-        })
+        Ok(Node { raw, doc: self })
     }
 
     /// Add a document-level processing instruction at the end of
@@ -1214,10 +1298,7 @@ impl Document {
         if raw.is_null() {
             return Err(Error::InvalidArg);
         }
-        Ok(Node {
-            raw,
-            doc: PhantomData,
-        })
+        Ok(Node { raw, doc: self })
     }
 
     /// Append a document-level processing instruction at the end of
@@ -1230,10 +1311,7 @@ impl Document {
         if raw.is_null() {
             return Err(Error::InvalidArg);
         }
-        Ok(Node {
-            raw,
-            doc: PhantomData,
-        })
+        Ok(Node { raw, doc: self })
     }
 
     /// Append a document-level comment at the end of the
@@ -1244,10 +1322,18 @@ impl Document {
         if raw.is_null() {
             return Err(Error::InvalidArg);
         }
-        Ok(Node {
-            raw,
-            doc: PhantomData,
-        })
+        Ok(Node { raw, doc: self })
+    }
+
+    /// Insert a comment at the end of the prolog, just before the root.
+    pub fn add_comment_before_root(&self, content: &str) -> Result<Node<'_>> {
+        let content = CString::new(content).map_err(|_| Error::InvalidArg)?;
+        let raw =
+            unsafe { ffi::leptris_document_add_comment_before_root(self.raw, content.as_ptr()) };
+        if raw.is_null() {
+            return Err(Error::InvalidArg);
+        }
+        Ok(Node { raw, doc: self })
     }
 
     /// Remove a document-level comment or PI node from the
@@ -1262,9 +1348,8 @@ impl Document {
 
     /// Set (attach) the document's root element.
     pub fn set_root(&self, root: Node<'_>) -> Result<()> {
-        let st = unsafe {
-            ffi::leptris_document_set_root(self.raw, root.raw as *mut ffi::LeptrisElement)
-        };
+        let root = root.element().ok_or(Error::InvalidArg)?;
+        let st = unsafe { ffi::leptris_document_set_root(self.raw, root.raw) };
         if st != ffi::LEPTRIS_OK {
             return Err(Error::from_status(st));
         }
@@ -1289,7 +1374,7 @@ pub enum NodeKind {
 #[derive(Clone, Copy)]
 pub struct Node<'doc> {
     raw: ffi::LeptrisNodeRef,
-    doc: PhantomData<&'doc Document>,
+    doc: &'doc Document,
 }
 
 impl<'doc> Node<'doc> {
@@ -1314,7 +1399,7 @@ impl<'doc> Node<'doc> {
         }
         Some(Element {
             raw: self.raw as *mut ffi::LeptrisElement,
-            doc: PhantomData,
+            doc: self.doc,
         })
     }
 
@@ -1335,6 +1420,12 @@ impl<'doc> Node<'doc> {
             };
             cstr_opt(p)
         }
+    }
+
+    /// Name of a reference preserved by [`parse_flags::KEEP_ENTITY_REFS`],
+    /// without `&` or `;`. Returns `None` for other nodes.
+    pub fn entity_ref_name(&self) -> Option<&'doc str> {
+        unsafe { cstr_opt(ffi::leptris_entity_ref_node_name(self.raw)) }
     }
 
     /// Replace a text, comment, or CDATA node's content.
@@ -1373,7 +1464,7 @@ impl<'doc> Node<'doc> {
         } else {
             Some(Node {
                 raw: raw as ffi::LeptrisNodeRef,
-                doc: PhantomData,
+                doc: self.doc,
             })
         }
     }
@@ -1384,10 +1475,7 @@ impl<'doc> Node<'doc> {
         if raw.is_null() {
             None
         } else {
-            Some(Node {
-                raw,
-                doc: PhantomData,
-            })
+            Some(Node { raw, doc: self.doc })
         }
     }
 
@@ -1400,7 +1488,7 @@ impl<'doc> Node<'doc> {
             } else {
                 Some(Node {
                     raw: first,
-                    doc: PhantomData,
+                    doc: self.doc,
                 })
             },
         }
@@ -1457,7 +1545,7 @@ impl<'doc> Element<'doc> {
     pub fn as_node(&self) -> Node<'doc> {
         Node {
             raw: self.raw as ffi::LeptrisNodeRef,
-            doc: PhantomData,
+            doc: self.doc,
         }
     }
 
@@ -1662,7 +1750,9 @@ impl<'doc> Element<'doc> {
         Ok(())
     }
 
-    /// Set (or, with `None`, detach) the element's namespace.
+    /// Adopt the prefix of an in-scope declaration for this URI, or detach
+    /// the namespace with `None`. For a default namespace, use
+    /// [`Element::add_namespace_definition`] with a `None` prefix.
     pub fn set_namespace(&self, uri: Option<&str>) -> Result<()> {
         let curi = match uri {
             Some(u) => Some(CString::new(u).map_err(|_| Error::InvalidArg)?),
@@ -1701,7 +1791,7 @@ impl<'doc> Element<'doc> {
         }
         Ok(Node {
             raw: installed as ffi::LeptrisNodeRef,
-            doc: PhantomData,
+            doc: self.doc,
         })
     }
 

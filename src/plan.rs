@@ -358,8 +358,12 @@ impl Descriptor {
 
     /// Walk the subtree rooted at `element` — the root plan applies to
     /// `element` itself (attribute rows read its attributes, child rows
-    /// bind its children).
+    /// bind its children). Returns [`Error::InvalidArg`] if the element
+    /// belongs to a different document.
     pub fn walk_subtree(&self, doc: &Document, element: &Element<'_>) -> Result<Walk> {
+        if !std::ptr::eq(doc, element.doc) {
+            return Err(Error::InvalidArg);
+        }
         self.walk_at(doc, element.raw)
     }
 
