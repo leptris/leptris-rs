@@ -10,7 +10,7 @@
 // wrappers currently use — unused decls are intentional.
 #![allow(dead_code)]
 
-use std::os::raw::{c_char, c_int, c_uint};
+use std::os::raw::{c_char, c_int, c_uint, c_void};
 
 pub type LeptrisStatus = c_int;
 
@@ -114,6 +114,32 @@ pub const LEPTRIS_XPATH_NODESET: c_int = 0;
 pub const LEPTRIS_XPATH_BOOLEAN: c_int = 1;
 pub const LEPTRIS_XPATH_NUMBER: c_int = 2;
 pub const LEPTRIS_XPATH_STRING: c_int = 3;
+
+/* C14N types (include/leptris/types.h). */
+pub type LeptrisC14NMode = c_int;
+pub const LEPTRIS_C14N_MODE_CANONICAL: c_int = 0;
+pub const LEPTRIS_C14N_MODE_EXCLUSIVE: c_int = 1;
+
+/// Node kinds reported to a `leptris_c14n_canonicalize_nodeset`
+/// visibility callback (issue #2499).
+pub type LeptrisC14nNodeKind = c_int;
+pub const LEPTRIS_C14N_NODE_ELEMENT: c_int = 0;
+pub const LEPTRIS_C14N_NODE_ATTRIBUTE: c_int = 1;
+pub const LEPTRIS_C14N_NODE_TEXT: c_int = 2;
+pub const LEPTRIS_C14N_NODE_COMMENT: c_int = 3;
+pub const LEPTRIS_C14N_NODE_PI: c_int = 4;
+pub const LEPTRIS_C14N_NODE_NAMESPACE: c_int = 5;
+
+/// Visibility callback for `leptris_c14n_canonicalize_nodeset`:
+/// return non-zero to include the node, 0 to omit it.
+pub type LeptrisC14nNodeFilterFn = Option<
+    unsafe extern "C" fn(
+        kind: LeptrisC14nNodeKind,
+        node: *const c_void,
+        namespace_prefix: *const c_char,
+        user_data: *mut c_void,
+    ) -> c_int,
+>;
 
 extern "C" {
     /* Document / parse */
@@ -219,9 +245,18 @@ extern "C" {
     pub fn leptris_c14n_canonicalize_ex(
         doc: *mut LeptrisDocument,
         version: c_int,
-        mode: c_int,
+        mode: LeptrisC14NMode,
         inclusive_ns_prefixes: *const *const c_char,
         with_comments: c_int,
+    ) -> *mut c_char;
+    pub fn leptris_c14n_canonicalize_nodeset(
+        doc: *mut LeptrisDocument,
+        version: c_int,
+        mode: LeptrisC14NMode,
+        inclusive_ns_prefixes: *const *const c_char,
+        with_comments: c_int,
+        visible: LeptrisC14nNodeFilterFn,
+        user_data: *mut c_void,
     ) -> *mut c_char;
 
     /* ---- HTML faces (leptris/html.h — rs#91). Both engines share
@@ -362,6 +397,7 @@ extern "C" {
     pub fn leptris_node_get_type(node: LeptrisNodeRef) -> c_int;
     pub fn leptris_node_unlink(node: LeptrisNodeRef) -> LeptrisStatus;
     pub fn leptris_node_parent(node: LeptrisNodeRef) -> *mut LeptrisElement;
+    pub fn leptris_node_as_element(node: LeptrisNodeRef) -> *mut LeptrisElement;
     pub fn leptris_element_insert_before(
         sibling: *mut LeptrisElement,
         new_node: *mut LeptrisElement,

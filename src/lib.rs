@@ -93,7 +93,7 @@ pub extern "C" fn leptris_rust_realloc(
 use std::cell::Cell;
 use std::ffi::{CStr, CString};
 use std::fmt;
-use std::os::raw::c_char;
+use std::os::raw::{c_char, c_void};
 
 /// Error surfaced by every fallible binding call. Mirrors the
 /// `LeptrisStatus` codes from the C API.
@@ -452,21 +452,60 @@ pub enum C14NVersion {
     V11,
 }
 
-/// Canonicalize the document (C14N 1.0/1.1, comments stripped): the
-/// engine's canonical form — sorted attributes, long-form empties,
-/// expanded references — the shape the moxml conformance dataset's
-/// c14n family pins.
-pub fn c14n_canonicalize(doc: &Document, version: C14NVersion) -> Result<String> {
-    let raw = unsafe {
-        ffi::leptris_c14n_canonicalize(
-            doc.raw,
-            match version {
-                C14NVersion::V10 => 0,
-                C14NVersion::V11 => 1,
-            },
-            0,
-        )
-    };
+impl C14NVersion {
+    fn as_c(self) -> c_int {
+        match self {
+            C14NVersion::V10 => 0,
+            C14NVersion::V11 => 1,
+        }
+    }
+}
+
+/// Canonicalization mode for [`c14n_canonicalize_ex`] and
+/// [`c14n_canonicalize_nodeset`] (the engine's `LeptrisC14NMode`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum C14NMode {
+    /// Canonical XML 1.0/1.1: every in-scope namespace declaration
+    /// renders.
+    Canonical,
+    /// Exclusive Canonical XML (REC xml-exc-c14n): a namespace
+    /// declaration renders only when visibly utilized by the
+    /// canonicalized element/attributes or named in the
+    /// InclusiveNamespaces PrefixList.
+    Exclusive,
+}
+
+impl C14NMode {
+    fn as_c(self) -> ffi::LeptrisC14NMode {
+        match self {
+            C14NMode::Canonical => ffi::LEPTRIS_C14N_MODE_CANONICAL,
+            C14NMode::Exclusive => ffi::LEPTRIS_C14N_MODE_EXCLUSIVE,
+        }
+    }
+}
+
+/// The engine's `inclusive_ns_prefixes` argument: `None` (a NULL
+/// pointer) for an empty list, else a NULL-terminated array of
+/// NUL-terminated prefix strings. The `CString`s and the pointer array
+/// live in the returned tuple; the pointers stay valid while they do.
+fn c14n_prefix_list(
+    inclusive_ns_prefixes: &[&str],
+) -> Result<Option<(Vec<CString>, Vec<*const c_char>)>> {
+    if inclusive_ns_prefixes.is_empty() {
+        return Ok(None);
+    }
+    let strings = inclusive_ns_prefixes
+        .iter()
+        .map(|prefix| CString::new(*prefix).map_err(|_| Error::InvalidArg))
+        .collect::<Result<Vec<CString>>>()?;
+    let mut ptrs: Vec<*const c_char> = strings.iter().map(|s| s.as_ptr()).collect();
+    ptrs.push(std::ptr::null());
+    Ok(Some((strings, ptrs)))
+}
+
+/// Turn a C14N result pointer into an owned `String`, freeing the
+/// engine string. A NULL result is an engine error.
+fn c14n_result(raw: *mut c_char) -> Result<String> {
     if raw.is_null() {
         return Err(Error::Unknown(0));
     }
@@ -478,6 +517,15 @@ pub fn c14n_canonicalize(doc: &Document, version: C14NVersion) -> Result<String>
     Ok(s)
 }
 
+/// Canonicalize the document (C14N 1.0/1.1, comments stripped): the
+/// engine's canonical form — sorted attributes, long-form empties,
+/// expanded references — the shape the moxml conformance dataset's
+/// c14n family pins.
+pub fn c14n_canonicalize(doc: &Document, version: C14NVersion) -> Result<String> {
+    let raw = unsafe { ffi::leptris_c14n_canonicalize(doc.raw, version.as_c(), 0) };
+    c14n_result(raw)
+}
+
 /// Canonicalize the document (C14N 1.0/1.1) with an explicit comment
 /// policy (`leptris_c14n_canonicalize_ex`): `with_comments = true`
 /// preserves comment nodes, `false` strips them (the
@@ -487,27 +535,286 @@ pub fn c14n_canonicalize_with_comments(
     version: C14NVersion,
     with_comments: bool,
 ) -> Result<String> {
+    c14n_canonicalize_ex(doc, version, C14NMode::Canonical, &[], with_comments)
+}
+
+/// Canonicalize the document (C14N 1.0/1.1) with an explicit
+/// [`C14NMode`], InclusiveNamespaces PrefixList, and comment policy
+/// (`leptris_c14n_canonicalize_ex`, leptris#183/#2499).
+///
+/// `mode = C14NMode::Canonical` is standard Canonical XML (every
+/// in-scope namespace declaration renders); `C14NMode::Exclusive` is
+/// Exclusive Canonical XML (REC xml-exc-c14n: declarations render
+/// when visibly utilized or named in the PrefixList).
+///
+/// `inclusive_ns_prefixes` is the InclusiveNamespaces PrefixList:
+/// `#default` names the default namespace, bare prefixes name their
+/// prefix, tokens not in scope are no-ops, and each entry may hold a
+/// whitespace-separated NMTOKENS list (REC §4). An empty slice passes
+/// NULL (no PrefixList).
+///
+/// `with_comments = true` preserves comment nodes, `false` strips
+/// them (the [`c14n_canonicalize`] shape).
+pub fn c14n_canonicalize_ex(
+    doc: &Document,
+    version: C14NVersion,
+    mode: C14NMode,
+    inclusive_ns_prefixes: &[&str],
+    with_comments: bool,
+) -> Result<String> {
+    let prefix_storage = c14n_prefix_list(inclusive_ns_prefixes)?;
+    let prefixes_ptr = prefix_storage
+        .as_ref()
+        .map_or(std::ptr::null(), |(_, ptrs)| ptrs.as_ptr());
     let raw = unsafe {
         ffi::leptris_c14n_canonicalize_ex(
             doc.raw,
-            match version {
-                C14NVersion::V10 => 0,
-                C14NVersion::V11 => 1,
-            },
-            0,
-            std::ptr::null(),
+            version.as_c(),
+            mode.as_c(),
+            prefixes_ptr,
             if with_comments { 1 } else { 0 },
         )
     };
-    if raw.is_null() {
-        return Err(Error::Unknown(0));
+    c14n_result(raw)
+}
+
+/// Node kind reported to a [`c14n_canonicalize_nodeset`] visibility
+/// filter (the engine's `LeptrisC14nNodeKind`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum C14nNodeKind {
+    /// An element node.
+    Element,
+    /// An attribute node.
+    Attribute,
+    /// A text or CDATA node.
+    Text,
+    /// A comment node.
+    Comment,
+    /// A processing instruction node.
+    Pi,
+    /// An in-scope namespace node; [`C14nNode::namespace_prefix`] is
+    /// `None` for the default namespace.
+    Namespace,
+}
+
+impl C14nNodeKind {
+    fn from_c(kind: ffi::LeptrisC14nNodeKind) -> Option<C14nNodeKind> {
+        match kind {
+            ffi::LEPTRIS_C14N_NODE_ELEMENT => Some(C14nNodeKind::Element),
+            ffi::LEPTRIS_C14N_NODE_ATTRIBUTE => Some(C14nNodeKind::Attribute),
+            ffi::LEPTRIS_C14N_NODE_TEXT => Some(C14nNodeKind::Text),
+            ffi::LEPTRIS_C14N_NODE_COMMENT => Some(C14nNodeKind::Comment),
+            ffi::LEPTRIS_C14N_NODE_PI => Some(C14nNodeKind::Pi),
+            ffi::LEPTRIS_C14N_NODE_NAMESPACE => Some(C14nNodeKind::Namespace),
+            _ => None,
+        }
     }
-    let s = unsafe {
-        let s = CStr::from_ptr(raw).to_string_lossy().into_owned();
-        ffi::leptris_free_string(raw);
-        s
+}
+
+/// One node presented to a [`c14n_canonicalize_nodeset`] visibility
+/// filter. The node is valid only for the filter call that received
+/// it: the lifetime is chosen per call, so a filter cannot retain it.
+#[derive(Clone, Copy)]
+pub struct C14nNode<'doc> {
+    kind: C14nNodeKind,
+    raw: *const c_void,
+    prefix: Option<&'doc str>,
+    doc: &'doc Document,
+}
+
+impl<'doc> C14nNode<'doc> {
+    /// The node's kind.
+    pub fn kind(&self) -> C14nNodeKind {
+        self.kind
+    }
+
+    /// The callback's `namespace_prefix` argument: the qualified-name
+    /// prefix for [`C14nNodeKind::Element`] and
+    /// [`C14nNodeKind::Attribute`], the namespace-node prefix for
+    /// [`C14nNodeKind::Namespace`] (`None` for the default namespace),
+    /// and `None` for the other kinds.
+    pub fn namespace_prefix(&self) -> Option<&'doc str> {
+        self.prefix
+    }
+
+    /// The node handle for every kind except
+    /// [`C14nNodeKind::Attribute`] (whose handle is an attribute, not a
+    /// node). For [`C14nNodeKind::Namespace`] this is the owning
+    /// element's node handle.
+    pub fn node(&self) -> Option<Node<'doc>> {
+        match self.kind {
+            C14nNodeKind::Attribute => None,
+            C14nNodeKind::Element
+            | C14nNodeKind::Text
+            | C14nNodeKind::Comment
+            | C14nNodeKind::Pi
+            | C14nNodeKind::Namespace => Some(Node {
+                raw: self.raw as ffi::LeptrisNodeRef,
+                doc: self.doc,
+            }),
+        }
+    }
+
+    /// The element for [`C14nNodeKind::Element`] and the owning element
+    /// for [`C14nNodeKind::Namespace`]; `None` for every other kind.
+    pub fn element(&self) -> Option<Element<'doc>> {
+        match self.kind {
+            C14nNodeKind::Element | C14nNodeKind::Namespace => {
+                let raw = unsafe { ffi::leptris_node_as_element(self.raw as ffi::LeptrisNodeRef) };
+                if raw.is_null() {
+                    None
+                } else {
+                    Some(Element { raw, doc: self.doc })
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// The attribute's qualified name as written (`a:x` / `x`) for
+    /// [`C14nNodeKind::Attribute`]; `None` for every other kind.
+    pub fn attribute_name(&self) -> Option<&'doc str> {
+        if self.kind != C14nNodeKind::Attribute {
+            return None;
+        }
+        unsafe {
+            cstr_opt(ffi::leptris_attribute_get_name(
+                self.raw as *mut ffi::LeptrisAttribute,
+            ))
+        }
+    }
+
+    /// The attribute's prefix for [`C14nNodeKind::Attribute`]; `None`
+    /// for every other kind (or an unprefixed attribute).
+    pub fn attribute_prefix(&self) -> Option<&'doc str> {
+        if self.kind != C14nNodeKind::Attribute {
+            return None;
+        }
+        unsafe {
+            cstr_opt(ffi::leptris_attribute_prefix(
+                self.raw as *mut ffi::LeptrisAttribute,
+            ))
+        }
+    }
+
+    /// The attribute's resolved namespace URI for
+    /// [`C14nNodeKind::Attribute`]; `None` for every other kind (or a
+    /// no-namespace attribute).
+    pub fn attribute_namespace_uri(&self) -> Option<&'doc str> {
+        if self.kind != C14nNodeKind::Attribute {
+            return None;
+        }
+        unsafe {
+            cstr_opt(ffi::leptris_attribute_namespace_uri(
+                self.raw as *mut ffi::LeptrisAttribute,
+            ))
+        }
+    }
+}
+
+/// Callback context for [`c14n_canonicalize_nodeset`]: the caller's
+/// filter plus the document it may inspect. `user_data` in the C
+/// trampoline points at one of these for the duration of the call.
+struct C14nFilterCtx<'f, 'doc> {
+    filter: &'f mut dyn for<'a> FnMut(C14nNode<'a>) -> bool,
+    doc: &'doc Document,
+}
+
+/// The `extern "C"` trampoline handed to the engine: rebuilds the
+/// [`C14nNode`] view and calls the Rust filter. A panic in the filter
+/// is caught here and treated as `false` (the node is excluded) — it
+/// never unwinds across the C boundary.
+unsafe extern "C" fn c14n_filter_trampoline(
+    kind: ffi::LeptrisC14nNodeKind,
+    node: *const c_void,
+    namespace_prefix: *const c_char,
+    user_data: *mut c_void,
+) -> c_int {
+    let ctx = &mut *(user_data as *mut C14nFilterCtx<'_, '_>);
+    let Some(kind) = C14nNodeKind::from_c(kind) else {
+        // A kind this binding does not know (a newer engine): keep the
+        // node rather than silently dropping content.
+        return 1;
     };
-    Ok(s)
+    let prefix = if namespace_prefix.is_null() {
+        None
+    } else {
+        CStr::from_ptr(namespace_prefix).to_str().ok()
+    };
+    let doc: &Document = ctx.doc;
+    let c14n_node = C14nNode {
+        kind,
+        raw: node,
+        prefix,
+        doc,
+    };
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (ctx.filter)(c14n_node))) {
+        Ok(true) => 1,
+        Ok(false) | Err(_) => 0,
+    }
+}
+
+/// Canonicalize a document subset selected by a visibility filter
+/// (`leptris_c14n_canonicalize_nodeset`, leptris#2499).
+///
+/// `filter` is called for every node the canonicalizer considers —
+/// elements, attributes, text/CDATA, comments, processing
+/// instructions, and in-scope namespace nodes — and returns `true` to
+/// include the node in the document subset. `None` selects the whole
+/// document (the engine's NULL callback, equivalent to
+/// [`c14n_canonicalize_ex`]).
+///
+/// Elements outside the subset emit no markup, but their visible
+/// descendants still render as orphan/apex nodes: the nearest output
+/// ancestor carries the exclusive namespace state, so a caller-side
+/// predicate over the callback reproduces the W3C selection idiom
+/// `(//. | //@* | //namespace::*)[predicate]`. Returning `false` for a
+/// namespace node omits that declaration; descendants keep the
+/// previous output binding.
+///
+/// A filter that panics is caught and treated as returning `false`
+/// (the node is excluded); the panic never crosses the C boundary.
+///
+/// Exclusive mode only (REC xml-exc-c14n): `C14NMode::Canonical`
+/// returns [`Error::InvalidArg`]. The InclusiveNamespaces PrefixList
+/// semantics match [`c14n_canonicalize_ex`]. Node-set subsets that
+/// select namespace nodes without their owner elements are not
+/// supported (REC xml-exc-c14n §3.1 constrained implementation).
+pub fn c14n_canonicalize_nodeset(
+    doc: &Document,
+    version: C14NVersion,
+    mode: C14NMode,
+    inclusive_ns_prefixes: &[&str],
+    with_comments: bool,
+    filter: Option<&mut dyn FnMut(C14nNode<'_>) -> bool>,
+) -> Result<String> {
+    if mode != C14NMode::Exclusive {
+        return Err(Error::InvalidArg);
+    }
+    let prefix_storage = c14n_prefix_list(inclusive_ns_prefixes)?;
+    let prefixes_ptr = prefix_storage
+        .as_ref()
+        .map_or(std::ptr::null(), |(_, ptrs)| ptrs.as_ptr());
+    let mut ctx = filter.map(|filter| C14nFilterCtx { filter, doc });
+    let (visible, user_data): (ffi::LeptrisC14nNodeFilterFn, *mut c_void) = match ctx.as_mut() {
+        Some(ctx) => (
+            Some(c14n_filter_trampoline),
+            ctx as *mut C14nFilterCtx<'_, '_> as *mut c_void,
+        ),
+        None => (None, std::ptr::null_mut()),
+    };
+    let raw = unsafe {
+        ffi::leptris_c14n_canonicalize_nodeset(
+            doc.raw,
+            version.as_c(),
+            mode.as_c(),
+            prefixes_ptr,
+            if with_comments { 1 } else { 0 },
+            visible,
+            user_data,
+        )
+    };
+    c14n_result(raw)
 }
 
 impl Drop for Document {
@@ -522,6 +829,16 @@ pub struct Element<'doc> {
     raw: *mut ffi::LeptrisElement,
     doc: &'doc Document,
 }
+
+impl<'a, 'b> PartialEq<Element<'b>> for Element<'a> {
+    /// Handle identity: two `Element`s are equal when they wrap the
+    /// same engine element.
+    fn eq(&self, other: &Element<'b>) -> bool {
+        std::ptr::eq(self.raw, other.raw)
+    }
+}
+
+impl Eq for Element<'_> {}
 
 impl<'doc> Element<'doc> {
     /// Apply a [`leptris_descriptor::safe::Descriptor`] to this subtree.
@@ -1374,6 +1691,16 @@ pub struct Node<'doc> {
     raw: ffi::LeptrisNodeRef,
     doc: &'doc Document,
 }
+
+impl<'a, 'b> PartialEq<Node<'b>> for Node<'a> {
+    /// Handle identity: two `Node`s are equal when they wrap the same
+    /// engine node.
+    fn eq(&self, other: &Node<'b>) -> bool {
+        std::ptr::eq(self.raw, other.raw)
+    }
+}
+
+impl Eq for Node<'_> {}
 
 impl<'doc> Node<'doc> {
     /// The node's kind.
