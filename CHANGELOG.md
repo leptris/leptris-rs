@@ -183,6 +183,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Restore the x86_64 Darwin sysctl CPU detection lost in the 1.10.18 re-vendor ([#161](https://github.com/leptris/leptris-rs/pull/161)) by @[object]
 
+### Fixed
+
+- Vendor libleptris 1.10.22 (C14N inclusive revert, unabsorb fix, xpath order, noblanks, ns href, XSD subst-group); keeps the Darwin sysctl cpu.c ([#161](https://github.com/leptris/leptris-rs/pull/161)) ([#166](https://github.com/leptris/leptris-rs/pull/166)) by @[object]
+
+### Other
+
+- Fix for #890: leptris 1.10.0 lacks three public native Rust APIs required by lutaml-rs: access to document and element handles for Descriptor::walk, configurabl ([#163](https://github.com/leptris/leptris-rs/pull/163)) by @[object]
+
 ## [1.6.2] - 2026-11-02
 
 ### Added
