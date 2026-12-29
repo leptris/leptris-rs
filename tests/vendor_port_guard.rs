@@ -19,32 +19,34 @@ fn vendored_port_h_shims_strndup_for_mingw() {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("vendor/libleptris/src/leptris/common/port.h");
     let text = std::fs::read_to_string(&path).expect("read vendored port.h");
+    let lines: Vec<&str> = text.lines().collect();
 
-    // The shim block: the guard must name both `_MSC_VER` and
-    // `__MINGW32__`, and introduce the `leptris_strndup` helper plus
-    // the `strndup` mapping before its closing `#endif`.
-    let guard = text
-        .lines()
-        .find(|l| {
-            let l = l.trim();
-            l.starts_with("#if") && l.contains("_MSC_VER") && l.contains("__MINGW32__")
-        })
+    // The portable helper must exist.
+    assert!(
+        lines.iter().any(|l| l.contains("leptris_strndup(")),
+        "vendor port.h must define the leptris_strndup helper (#164)"
+    );
+
+    // The `strndup` mapping must sit under a preprocessor guard that
+    // includes mingw (`__MINGW32__`, or the wider `_WIN32` form the
+    // upstream engine fix uses). An `_MSC_VER`-only guard leaves the
+    // mingw cross build with an undefined strndup (#164).
+    let map_idx = lines
+        .iter()
+        .position(|l| l.trim_start().starts_with('#') && l.contains("define strndup"))
         .unwrap_or_else(|| {
             panic!(
-                "vendor port.h has no `_MSC_VER || __MINGW32__` guard (#164): {}",
+                "vendor port.h has no strndup mapping (#164): {}",
                 path.display()
             )
         });
-    let start = text.find(guard).expect("guard line is in text");
-    let after = &text[start..];
-    let end = after.find("\n#endif").unwrap_or(after.len());
-    let block = &after[..end];
+    let guard = lines[..map_idx]
+        .iter()
+        .rev()
+        .find(|l| l.trim_start().starts_with("#if"))
+        .unwrap_or_else(|| panic!("no #if guard before the strndup mapping (#164)"));
     assert!(
-        block.contains("leptris_strndup"),
-        "the mingw guard block must define the leptris_strndup shim (#164)"
-    );
-    assert!(
-        block.contains("define strndup"),
-        "the mingw guard block must map strndup onto the shim (#164)"
+        guard.contains("__MINGW32__") || guard.contains("_WIN32"),
+        "the strndup mapping guard must cover mingw, not just MSVC (#164): {guard}"
     );
 }
