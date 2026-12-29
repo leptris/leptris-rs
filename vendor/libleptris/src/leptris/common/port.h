@@ -1,5 +1,4 @@
-/* common/port.h — Portability shims for CRTs that lack the POSIX surface
- * (MSVC, mingw).
+/* common/port.h — Portability shims for non-GCC/Clang compilers (MSVC).
  *
  * Centralizes the small set of compiler intrinsics and GCC-isms the
  * codebase uses so the rest of the source stays portable:
@@ -8,9 +7,8 @@
  *     MSVC: _BitScanForward).
  *   - LEPTRIS_CTZ64(mask) — the 64-bit form (GCC: __builtin_ctzll,
  *     MSVC: two _BitScanForward halves).
- *   - strdup/strndup shims for CRTs that lack them: MSVC's CRT (which
- *     only ships _strdup) and the older mingw-w64 runtimes reached
- *     through a Linux->mingw cross toolchain (both lack strndup).
+ *   - strdup/strndup shims for MSVC's CRT (which only ships _strdup
+ *     and lacks strndup entirely).
  *
  * Add to this file rather than scattering #ifdef _MSC_VER across the
  * codebase. */
@@ -281,29 +279,11 @@ typedef pthread_mutex_t leptris_mutex_t;
 /* ---- POSIX string functions ------------------------------------------- */
 
 #if defined(_MSC_VER)
-/* MSVC's CRT ships _strdup (no strdup). Map strdup to _strdup. */
+/* MSVC's CRT ships _strdup (no strdup). Map strdup to _strdup.
+ * strndup is missing entirely — provide a tiny shim. */
 #  define strdup(s) _strdup(s)
 
-/* MSVC lacks POSIX strcasecmp/strncasecmp. Map to _stricmp/_strnicmp. */
-#  define strcasecmp(s1, s2) _stricmp((s1), (s2))
-#  define strncasecmp(s1, s2, n) _strnicmp((s1), (s2), (n))
-
-/* MSVC's strtok_s has the same three-arg signature as POSIX strtok_r. */
-#  define strtok_r(s, delim, ctx) strtok_s((s), (delim), (ctx))
-#else
-/* POSIX: strcasecmp/strncasecmp live in <strings.h>. */
-#  include <strings.h>
-#endif
-
-/* strndup: MSVC's CRT lacks it entirely, and the older mingw-w64
- * runtimes reached through a Linux->mingw cross toolchain (the xpack
- * gcc 12.4.0 compiler in rake-compiler-dock) do not export it either.
- * A cross build defines _WIN32/__MINGW32__ but not _MSC_VER, so a shim
- * gated on _MSC_VER alone left compile.c's call bound to a libc symbol
- * the target runtime lacks (leptris-rs#164). Map strndup onto the
- * portable helper on MSVC and mingw toolchains; POSIX libc supplies
- * its own. */
-#if defined(_MSC_VER) || defined(__MINGW32__)
+#include <stddef.h>  /* size_t */
 static __inline char* leptris_strndup(const char* s, size_t n) {
     size_t len = 0;
     while (len < n && s[len] != '\0') len++;
@@ -314,6 +294,16 @@ static __inline char* leptris_strndup(const char* s, size_t n) {
     return p;
 }
 #  define strndup(s, n) leptris_strndup((s), (n))
+
+/* MSVC lacks POSIX strcasecmp/strncasecmp. Map to _stricmp/_strnicmp. */
+#  define strcasecmp(s1, s2) _stricmp((s1), (s2))
+#  define strncasecmp(s1, s2, n) _strnicmp((s1), (s2), (n))
+
+/* MSVC's strtok_s has the same three-arg signature as POSIX strtok_r. */
+#  define strtok_r(s, delim, ctx) strtok_s((s), (delim), (ctx))
+#else
+/* POSIX: strcasecmp/strncasecmp live in <strings.h>. */
+#  include <strings.h>
 #endif
 
 #ifdef __cplusplus
