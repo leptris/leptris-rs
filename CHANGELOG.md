@@ -211,6 +211,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Vendor libleptris 1.10.25 (C14N 1.1 inclusive empty-default, Windows non-MSVC spinlock) ([#175](https://github.com/leptris/leptris-rs/pull/175)) by @[object]
 
+### Added
+
+- Expose exclusive C14N and node-set selection in the safe API ([#177](https://github.com/leptris/leptris-rs/pull/177)) by @[object]
+
 ## [1.6.2] - 2026-11-02
 
 ### Added
