@@ -191,6 +191,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Fix for #890: leptris 1.10.0 lacks three public native Rust APIs required by lutaml-rs: access to document and element handles for Descriptor::walk, configurabl ([#163](https://github.com/leptris/leptris-rs/pull/163)) by @[object]
 
+### Fixed
+
+- Vendor libleptris 1.10.23 ([#171](https://github.com/leptris/leptris-rs/pull/171)) by @[object]
+- Keep leptris-descriptor at the published 1.9.381 so leptris 1.10.25 can publish ([#169](https://github.com/leptris/leptris-rs/pull/169)) by @[object]
+- Publish leptris-descriptor before leptris when its version bumps (crates.io resolution) ([#168](https://github.com/leptris/leptris-rs/pull/168)) by @[object]
+- Shim strndup for mingw in the vendored port.h (leptris-rs#164) by @[object]
+
+### Other
+
+- Vendor port guard accepts the upstream Windows-wide strndup mapping by @[object]
+
 ## [1.6.2] - 2026-11-02
 
 ### Added
