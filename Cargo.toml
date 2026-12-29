@@ -3,7 +3,7 @@ members = ["descriptor"]
 
 [package]
 name = "leptris"
-version = "1.10.24"
+version = "1.10.25"
 edition = "2021"
 description = "Rust bindings for libleptris — fast XML 1.0 parsing, XPath 1.0, SAX"
 license = "MIT"
@@ -17,7 +17,7 @@ build = "build.rs"
 crate-type = ["rlib", "cdylib"]
 
 [dependencies]
-leptris-descriptor = { version = "1.9.381", path = "descriptor", features = ["std"] }
+leptris-descriptor = { version = "2.0.0", path = "descriptor", features = ["std"] }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 wasm-bindgen = "0.2"
