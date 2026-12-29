@@ -564,9 +564,7 @@ impl<'doc> Element<'doc> {
         &self,
         descriptor: &leptris_descriptor::safe::Descriptor,
     ) -> std::result::Result<leptris_descriptor::safe::Walk, i32> {
-        // SAFETY: Both handles come from the same borrowed element. Its
-        // document owns the storage through this synchronous engine call.
-        unsafe { descriptor.walk(self.doc.raw.cast(), self.raw.cast()) }
+        descriptor.walk(self.doc.raw.cast(), self.raw.cast())
     }
 
     /// The element's name.

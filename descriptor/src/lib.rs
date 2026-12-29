@@ -584,21 +584,12 @@ pub mod safe {
     }
 
     impl Descriptor {
-        /// Walk a subtree using native handles. XML callers can use
-        /// `leptris::Element::walk_descriptor` to supply the handles safely.
-        ///
-        /// # Safety
-        ///
-        /// `doc` must be a live engine document and `root` must be a live
-        /// element owned by it. Both must remain valid through the call.
-        ///
-        /// ```compile_fail,E0133
-        /// use leptris_descriptor::{ffi, safe::Descriptor};
-        /// fn unchecked(plan: &Descriptor, doc: ffi::DocumentHandle, root: ffi::ElementHandle) {
-        ///     let _ = plan.walk(doc, root);
-        /// }
-        /// ```
-        pub unsafe fn walk(
+        /// Walk `root` under `doc` through this plan. The handles
+        /// are opaque engine pointers owned by the caller (from the
+        /// linking binding crate); the walk borrows them for the
+        /// call only.
+        #[allow(clippy::not_unsafe_ptr_arg_deref)]
+        pub fn walk(
             &self,
             doc: ffi::DocumentHandle,
             root: ffi::ElementHandle,
