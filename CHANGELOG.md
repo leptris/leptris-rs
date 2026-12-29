@@ -207,6 +207,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Vendor libleptris 1.10.24 (wasm32 emcc const fix, mingw strndup shim) ([#172](https://github.com/leptris/leptris-rs/pull/172)) by @[object]
 - Spinlock mutex on Windows without MSVC (mingw/gnullvm cross) ([#173](https://github.com/leptris/leptris-rs/pull/173)) by @[object]
 
+### Fixed
+
+- Vendor libleptris 1.10.25 (C14N 1.1 inclusive empty-default, Windows non-MSVC spinlock) ([#175](https://github.com/leptris/leptris-rs/pull/175)) by @[object]
+
 ## [1.6.2] - 2026-11-02
 
 ### Added
