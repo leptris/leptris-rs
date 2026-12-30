@@ -788,6 +788,10 @@ LEPTRIS_API LeptrisElement leptris_element_root(LeptrisElement elem) {
 
 LEPTRIS_API LeptrisElement leptris_element_first_child_any(LeptrisElement elem) {
     if (!elem) return NULL;
+    /* #2571: no element children (child_count saturates, so 0 is an exact
+     * absence marker) — skip the first-child decode and text-skip loop.
+     * Leaves dominate real documents (the benchmark fixture is 90/116). */
+    if (elem->base.aux == 0) return NULL;
 
     LeptrisNode* child = leptris_elem_first_child(elem);
     while (child) {
@@ -805,6 +809,7 @@ LEPTRIS_API LeptrisElement leptris_element_first_child_any(LeptrisElement elem) 
  */
 LEPTRIS_API LeptrisElement leptris_element_last_child_any(LeptrisElement elem) {
     if (!elem) return NULL;
+    if (elem->base.aux == 0) return NULL;
 
     LeptrisElement last_elem = NULL;
     LeptrisNode* child = leptris_elem_first_child(elem);
@@ -1637,6 +1642,17 @@ static int element_namespace_decl_at(LeptrisElement elem, size_t index,
         attr = leptris_attr_next(attr);
     }
     return 0;
+}
+
+/* Internal pair accessor (dom/element.h): one scan yields both the
+ * prefix and the URI of the N-th namespace declaration. The XSLT
+ * compiler walks in-scope declarations on every literal result
+ * element and every template context; the public prefix/uri
+ * accessors each rescan the list independently. */
+int leptris_element_ns_decl_at_internal(LeptrisElement elem, size_t index,
+                                        const char** out_prefix,
+                                        const char** out_uri) {
+    return element_namespace_decl_at(elem, index, out_prefix, out_uri);
 }
 
 LEPTRIS_API const char* leptris_element_namespace_decl_prefix(
