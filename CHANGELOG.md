@@ -231,6 +231,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Vendor libleptris 1.10.30 ([#186](https://github.com/leptris/leptris-rs/pull/186)) by @[object]
 
+### Fixed
+
+- Vendor libleptris 1.10.31 ([#188](https://github.com/leptris/leptris-rs/pull/188)) by @[object]
+
 ## [1.6.2] - 2026-11-02
 
 ### Added
