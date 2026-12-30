@@ -244,7 +244,18 @@ typedef enum {
      * ANCESTOR closes the intermediates implicitly, a stray close
      * is dropped, unclosed elements close at EOF. Each recovery
      * records a parse diagnostic (mismatched-tag / unclosed-element
-     * kind). Without the bit the parse fails as before. */
+     * kind). Without the bit the parse fails as before.
+     * leptris#2548: a still-unrecoverable failure after a root
+     * element was parsed salvages that partial tree (the options
+     * entry returns it with status OK); the #547 rootless empty
+     * document remains only when no tree could be started or for
+     * fatal classes (entity-expansion limit, REJECT_DOCTYPE).
+     * RECOVER also matches libxml2's malformed '/' start-tag
+     * delimiter, malformed close-tag delimiter, missing-whitespace
+     * attribute stop, non-whitespace PI separator, invalid '<!'
+     * markup text, and recover-mode entity/char-ref decoding in
+     * text, attributes and xmlns declarations. See README.adoc
+     * "Recovery mode (LEPTRIS_PARSE_RECOVER)". */
     LEPTRIS_PARSE_RECOVER = 32u,
     /* leptris-ruby#1771: record the WHATWG §13.2.5 parse-error
      * token stream as diagnostics (code + line + column) on the
@@ -364,7 +375,10 @@ typedef struct {
      * document (with the failure recorded via leptris_last_error /
      * leptris_last_error_position) instead of returning NULL. Mirrors
      * the recovery semantics moxml + the libxml2 adapter emulate;
-     * partial-tree recovery lands with a future parser rework. */
+     * #2548: a failure after a root element was parsed salvages the
+     * partial tree instead (status OK). Policy caps stay fatal (empty
+     * document + PARSE): max_depth, max_entity_expansion,
+     * REJECT_DOCTYPE, allocation failure. */
     int recover;
     /* Issue #2386: total expanded-bytes budget for entity expansion.
      * 0 = engine default (max(1,000,000 bytes, 5 x the input size));
