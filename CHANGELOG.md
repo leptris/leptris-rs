@@ -215,6 +215,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Expose exclusive C14N and node-set selection in the safe API ([#177](https://github.com/leptris/leptris-rs/pull/177)) by @[object]
 
+### Fixed
+
+- Vendor libleptris 1.10.26 (RNG name classes, XInclude base/catalog, serialize/mutation/memory perf, DTD/XSD fixes) ([#179](https://github.com/leptris/leptris-rs/pull/179)) by @[object]
+
 ## [1.6.2] - 2026-11-02
 
 ### Added
