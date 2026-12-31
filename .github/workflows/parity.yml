@@ -1,0 +1,25 @@
+# Engine-surface parity gate (leptris/.github#10).
+# Contract: leptris/.github docs/binding-surface-parity.md.
+# Compares the libleptris export-macro headers with this binding's
+# low-level declarations (src/ffi.rs). report_only: true — the coverage
+# report landing; flip to false once a baseline is recorded.
+name: binding-surface-parity
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  parity:
+    permissions:
+      contents: read
+    uses: leptris/.github/.github/workflows/binding-surface-parity.yml@main
+    with:
+      binding: leptris-rs
+      engine_ref: v1.10.32
+      report_only: true
