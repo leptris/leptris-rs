@@ -9,7 +9,7 @@
 
 engine_repo = "leptris/leptris"   # the C engine repo (owner/name)
 engine_version = "1.10.32"        # the engine tag the build pins (v1.10.32)
-package_version = "1.10.35"       # the published crate version (Cargo.toml)
+package_version = "1.10.36"
 runtime = "rust"                  # python | rust | ts
 
 [rust]
