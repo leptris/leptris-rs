@@ -1,4 +1,13 @@
-name: CI
+# The leptris-rs CI (leptris/.github issue #2): the shared org
+# rust-crate-ci workflow owns the plan (leptris-runtime.toml SSOT), the
+# system-engine test lane (engine at the SSOT tag via
+# scripts/build_engine.sh, cargo build/test on the workspace, fmt,
+# clippy -D warnings), the vendored-snapshot lane and the MSRV lane.
+# Contract: docs/runtime-native-release.md in leptris/.github.
+#
+# The wasm32 lanes live in wasm.yml (the shared rust CI carries none);
+# the release train is release.yml / release-dryrun.yml.
+name: ci
 
 on:
   push:
@@ -14,121 +23,8 @@ permissions:
   contents: read
 
 jobs:
-  test:
-    name: cargo test (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest]
-    steps:
-      - uses: actions/checkout@v4
-      - name: Checkout engine repository
-        uses: actions/checkout@v4
-        with:
-          repository: leptris/leptris
-          ref: main
-          path: engine
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt
-      - name: Install utf8proc
-        shell: bash
-        run: |
-          if [ "$RUNNER_OS" = "macOS" ]; then
-            brew install utf8proc
-          else
-            sudo apt-get update
-            sudo apt-get install -y libutf8proc-dev
-          fi
-      - name: Build libleptris shared library
-        shell: bash
-        run: |
-          cmake -B engine/build-shared -S engine \
-            -DCMAKE_BUILD_TYPE=Release \
-            -DLEPTRIS_BUILD_SHARED=ON -DLEPTRIS_BUILD_STATIC=OFF \
-            -DBUILD_TESTING=OFF -DLEPTRIS_BUILD_CLI=OFF \
-            -DLEPTRIS_BUILD_BENCHMARKS=OFF \
-            -DLEPTRIS_ENABLE_UTF8PROC=ON
-          cmake --build engine/build-shared --config Release
-          LIB=$(find engine/build-shared -type f -o -type l 2>/dev/null | grep -iE '(lib)?leptris\.(dylib|so)$' | head -1)
-          if [ -z "$LIB" ]; then
-            echo "ERROR: libleptris shared library not found"
-            exit 1
-          fi
-          LIBDIR=$(cd "$(dirname "$LIB")" && pwd)
-          echo "LEPTRIS_LIB_PATH=$LIBDIR" >> "$GITHUB_ENV"
-          echo "Built: $LIB"
-      - name: cargo build
-        run: cargo build --workspace --verbose
-      - name: cargo test
-        run: cargo test --workspace --verbose
-      - name: cargo fmt
-        if: matrix.os == 'ubuntu-latest'
-        run: cargo fmt --all --check
-
-  vendored:
-    name: cargo test (vendored build, ${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest]
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      # No engine checkout and no LEPTRIS_LIB_PATH: the vendored feature
-      # compiles the bundled vendor/libleptris sources (issue #113).
-      - name: cargo test --features vendored (no system libleptris)
-        run: cargo test -p leptris --features vendored
-
-  wasm-node:
-    name: wasm-pack test (node — bundled engine tree)
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: wasm32-unknown-unknown
-      # jetli/wasm-pack-action downloads a releases/download asset —
-      # that CDN edge path 504-poisoned every attempt on 2026-11-08
-      # (four consecutive runs died parsing the 504 HTML as JSON)
-      # while the rest of GitHub stayed healthy. Install from
-      # crates.io instead: same tool, free of the releases-download path.
-      - name: Install wasm-pack from crates.io
-        run: cargo install wasm-pack --locked
-      - name: wasm-pack test (node; bundled engine compiled via cc)
-        shell: bash
-        run: |
-          # #1900 + #113: the wasm feature compiles the engine INTO the
-          # crate (wasm/shim/ is the freestanding libc); with no
-          # LEPTRIS_SRC_PATH it uses the bundled vendor/libleptris tree.
-          # The browser leg keeps the LEPTRIS_SRC_PATH (engine main) path.
-          wasm-pack test --node -- --features wasm
-
-  wasm-browser:
-    name: wasm-pack test (headless chrome)
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - name: Checkout engine repository
-        uses: actions/checkout@v4
-        with:
-          repository: leptris/leptris
-          ref: main
-          path: engine
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: wasm32-unknown-unknown
-      # jetli/wasm-pack-action downloads a releases/download asset —
-      # that CDN edge path 504-poisoned every attempt on 2026-11-08
-      # (four consecutive runs died parsing the 504 HTML as JSON)
-      # while the rest of GitHub stayed healthy. Install from
-      # crates.io instead: same tool, free of the releases-download path.
-      - name: Install wasm-pack from crates.io
-        run: cargo install wasm-pack --locked
-      - uses: nanasess/setup-chromedriver@v2
-      - name: wasm-pack test (headless chrome — the #1900 browser leg)
-        shell: bash
-        run: |
-          LEPTRIS_SRC_PATH="$PWD/engine" wasm-pack test --headless --chrome -- --features wasm
+  ci:
+    uses: leptris/.github/.github/workflows/rust-crate-ci.yml@main
+    with:
+      ref: ${{ github.event.pull_request.head.sha || github.sha }}
+    secrets: inherit

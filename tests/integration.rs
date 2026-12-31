@@ -124,15 +124,17 @@ fn sax_events() {
         let mut attrs: Vec<(String, String)> = Vec::new();
         let mut ends: Vec<String> = Vec::new();
 
-        let mut h = sax::Handler::default();
-        h.start_element = Some(Box::new(|name, pairs| {
-            for (k, v) in pairs {
-                attrs.push((k.clone(), v.clone()));
-            }
-            starts.push(name.to_string());
-        }));
-        h.end_element = Some(Box::new(|name| ends.push(name.to_string())));
-        h.characters = Some(Box::new(|t| texts.push_str(t)));
+        let mut h = sax::Handler {
+            start_element: Some(Box::new(|name, pairs| {
+                for (k, v) in pairs {
+                    attrs.push((k.clone(), v.clone()));
+                }
+                starts.push(name.to_string());
+            })),
+            end_element: Some(Box::new(|name| ends.push(name.to_string()))),
+            characters: Some(Box::new(|t| texts.push_str(t))),
+            ..Default::default()
+        };
 
         sax::parse(b"<r lang='en'><a>xy</a><b/></r>", &mut h).unwrap();
         drop(h); // release the closures' borrows before moving the vecs
@@ -148,8 +150,10 @@ fn sax_events() {
 #[test]
 fn sax_parse_error() {
     let failed = {
-        let mut h = sax::Handler::default();
-        h.error = Some(Box::new(|_msg, _line, _col| {}));
+        let mut h = sax::Handler {
+            error: Some(Box::new(|_msg, _line, _col| {})),
+            ..Default::default()
+        };
         sax::parse(b"<broken>", &mut h).is_err()
     };
     assert!(failed);
