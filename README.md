@@ -129,6 +129,14 @@ and custom budgets require libleptris 1.10.6 or newer. To preserve named
 references in content, use `KEEP_ENTITY_REFS` and read their names with
 `Node::entity_ref_name`.
 
+`STRICT_WF` turns on the engine's strict XML 1.0/1.1 + Namespaces
+well-formedness validation (leptris#2607): unbound element/attribute
+prefixes, reserved `xml`/`xmlns` declarations, duplicate expanded-name
+attributes, invalid QName lexemes and illegal XML 1.0/1.1 characters
+fail with `Error::Parse` (message + position via `last_parse_error`);
+XML 1.1 prefix undeclaration (`xmlns:p=""`) is accepted. It requires
+libleptris 1.10.33 or newer — older engines ignore the flag bit.
+
 Build an XML document with `Document::new`. Append mixed children in wire
 order. A default namespace applies to unprefixed elements, and
 `set_namespace` selects a declared prefix by URI.
