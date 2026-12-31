@@ -1,121 +1,44 @@
-# Release pipeline for leptris-rs (modeled on parsanol-rs).
+# The leptris-rs release train (leptris/.github issue #2): the shared
+# org rust-crate-release workflow owns the plan (leptris-runtime.toml
+# SSOT + vendored pin + release-plz shape + the PATCH-ONLY guard), the
+# release-plz release PR (with the runtime SSOT package_version sync on
+# the release PR branch), the sparse-index-guarded
+# `cargo publish --no-verify -p leptris`, and the release-plz tag
+# (<crate>-v<version>) + GitHub release. Contract:
+# docs/runtime-native-release.md in leptris/.github; the SSOT is
+# leptris-runtime.toml at the repo root.
 #
-# On every push to main, release-plz:
-#   1. opens/updates a release PR with version bumps + changelog
-#      (conventional commits), and
-#   2. when that release PR merges, publishes to crates.io.
+# The FILE stays named release.yml: crates.io Trusted Publishing is
+# registered for repository leptris/leptris-rs, workflow filename
+# release.yml (the caller).
 #
-# Publishing uses crates.io TRUSTED PUBLISHING: the workflow's OIDC
-# token is exchanged for a registry token by crates-io-auth-action.
-# The crate must exist on crates.io first (manual first publish),
-# and each crate's Trusted Publisher must be registered:
-#   repo: leptris/leptris-rs, workflow: release.yml
-#
-# GITHUB_TOKEN must be a PAT (LEPTRIS_CI_PAT_TOKEN) so the release
-# PR itself triggers CI — the default token does not recurse.
-
-name: Release
-
-permissions:
-  pull-requests: write
-  contents: write
-  # crates.io trusted publishing: rust-lang/crates-io-auth-action@v1
-  # exchanges the job's OIDC token for a registry token — without
-  # id-token: write every release run died at the exchange step
-  # (found 2026-10-29: all runs since the workflow landed failed
-  # there, which is why crates.io sat at 1.4.1).
-  id-token: write
+# TOKEN: the repo's PAT secret is LEPTIS_CI_PAT_TOKEN; it is passed as
+# the shared workflow's RELEASE_TOKEN so the release PR it opens/updates
+# triggers CI (a GITHUB_TOKEN push does not recurse).
+name: release
 
 on:
   push:
-    branches:
-      - main
+    branches: [main]
+  workflow_dispatch:
+
+# One global release group, cancel-in-progress: false — a duplicate
+# queues behind an in-flight release instead of cancelling it.
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+  pull-requests: write
+  id-token: write
+  actions: read
 
 jobs:
-  release-plz:
-    name: Release-plz
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Exchange OIDC token for crates.io token
-        if: github.ref == 'refs/heads/main'
-        id: auth
-        uses: rust-lang/crates-io-auth-action@v1
-
-      # Split the combined action into its two commands so the custom
-      # publish (publish = false in release-plz.toml — the crate links
-      # the SYSTEM libleptris) sits between them: release tags/publishes
-      # the git release, the publish step uploads the crate, and only
-      # then release-pr runs. Running release-pr before the publish saw
-      # "local version > registry version" on a just-merged release
-      # commit and opened a stray changelog-only PR for the version
-      # already released (#105, #110).
-      - name: release-plz release (tag + GitHub release)
-        uses: MarcoIeni/release-plz-action@v0.5
-        with:
-          command: release
-        env:
-          GITHUB_TOKEN: ${{ secrets.LEPTRIS_CI_PAT_TOKEN || github.token }}
-          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
-
-      - name: Publish crates (no-verify; sys-lib)
-        if: steps.auth.outputs.token != ''
-        run: |
-          # The shared descriptor-ABI crate is a path dependency WITH a
-          # version: when a release bumps it (leptris-descriptor 2.0.0,
-          # #163/#165) it must be on crates.io before `leptris` can be
-          # published, or `cargo publish -p leptris` dies resolving
-          # `leptris-descriptor = "^<ver>"` (run 52436322342).
-          DVER=$(cargo metadata --no-deps --format-version 1 | \
-            jq -r '.packages[] | select(.name=="leptris-descriptor") | .version')
-          if curl -fsS "https://index.crates.io/le/pt/leptris-descriptor" 2>/dev/null | \
-              grep -q "\"vers\":\"$DVER\""; then
-            echo "leptris-descriptor $DVER already published"
-          else
-            cargo publish --no-verify -p leptris-descriptor \
-              --token "${{ steps.auth.outputs.token }}"
-            echo "published leptris-descriptor $DVER"
-            # the sparse index needs a moment before the dependant resolves
-            for i in 1 2 3 4 5 6 7 8 9 10 11 12; do
-              curl -fsS "https://index.crates.io/le/pt/leptris-descriptor" 2>/dev/null | \
-                grep -q "\"vers\":\"$DVER\"" && break
-              sleep 5
-            done
-          fi
-          VER=$(cargo metadata --no-deps --format-version 1 | \
-            jq -r '.packages[] | select(.name=="leptris") | .version')
-          # Existence check against the sparse index cargo publish itself
-          # consults. `cargo search` hits the crates.io search API, which
-          # can be unavailable/rate-limited on runners — a silent miss
-          # fell through to `cargo publish` and made every push to main
-          # after a release red with "already exists on crates.io index".
-          if curl -fsS "https://index.crates.io/le/pt/leptris" 2>/dev/null | \
-              grep -q "\"vers\":\"$VER\""; then
-            echo "leptris $VER already published"
-          else
-            cargo publish --no-verify -p leptris \
-              --token "${{ steps.auth.outputs.token }}"
-            echo "published leptris $VER"
-          fi
-
-      # The release step above created this run's tag on the remote; the
-      # checkout predates it. Fetch tags so release-pr sees the fresh tag
-      # and does not re-propose the version that was just released
-      # (#115: after the 1.10.1 release it proposed 1.10.2 as a fresh
-      # bump).
-      - name: Fetch tags for release-pr
-        run: git fetch --tags --force
-
-      - name: release-plz release-pr
-        uses: MarcoIeni/release-plz-action@v0.5
-        with:
-          command: release-pr
-        env:
-          GITHUB_TOKEN: ${{ secrets.LEPTRIS_CI_PAT_TOKEN || github.token }}
+  release:
+    uses: leptris/.github/.github/workflows/rust-crate-release.yml@main
+    with:
+      ref: ''
+      publish: true
+    secrets:
+      RELEASE_TOKEN: ${{ secrets.LEPTRIS_CI_PAT_TOKEN }}
