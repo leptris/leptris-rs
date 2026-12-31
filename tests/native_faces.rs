@@ -546,3 +546,61 @@ fn node_set_text_content_replaces_text_comment_and_cdata() {
     let err = root.as_node().set_text_content("nope").unwrap_err();
     assert!(matches!(err, Error::InvalidArg));
 }
+
+#[test]
+fn strict_wf_flag_enforces_namespaces_and_xml11_undeclaration() {
+    let strict = ParseOptions {
+        flags: parse_flags::STRICT_WF,
+        ..Default::default()
+    };
+    /* The default lane stays lenient about an unbound prefix. */
+    Document::parse(b"<p:a/>").unwrap();
+    /* Engines before libleptris 1.10.33 ignore the unknown flag bit and
+     * accept every shape; only assert the strict verdict when the engine
+     * actually ships the pass. */
+    if Document::parse_with_options(b"<p:a/>", &strict).is_ok() {
+        return;
+    }
+
+    for xml in [
+        &b"<p:a/>"[..],
+        b"<r xmlns:p=\"urn:x\" xmlns:q=\"urn:x\" p:a=\"1\" q:a=\"2\"/>",
+        b"<r xmlns:p=\"\"/>",
+        b"<r a:b:c=\"1\"/>",
+        b"<r>\x01</r>",
+    ] {
+        assert!(matches!(
+            Document::parse_with_options(xml, &strict),
+            Err(Error::Parse)
+        ));
+    }
+    assert!(matches!(
+        Document::parse_with_options(b"<p:a/>", &strict),
+        Err(Error::Parse)
+    ));
+    assert!(leptris::last_parse_error()
+        .unwrap()
+        .message
+        .contains("unbound namespace prefix 'p' on element"));
+
+    /* Well-formed namespaced documents pass. */
+    Document::parse_with_options(
+        b"<r xmlns=\"urn:d\" xmlns:p=\"urn:p\"><p:c p:a=\"1\">t</p:c></r>",
+        &strict,
+    )
+    .unwrap();
+
+    /* XML 1.1 §3: xmlns:p="" undeclares p (accepted until p is used). */
+    Document::parse_with_options(
+        b"<?xml version=\"1.1\"?><r xmlns:p=\"urn:x\"><c xmlns:p=\"\"/></r>",
+        &strict,
+    )
+    .unwrap();
+    assert!(matches!(
+        Document::parse_with_options(
+            b"<?xml version=\"1.1\"?><r xmlns:p=\"urn:x\"><c xmlns:p=\"\"><p:d/></c></r>",
+            &strict
+        ),
+        Err(Error::Parse)
+    ));
+}

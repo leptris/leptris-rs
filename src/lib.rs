@@ -1378,6 +1378,15 @@ pub mod parse_flags {
     pub const ALLOW_HUGE_EXPANSION: u32 = 128;
     /// Reject a DOCTYPE before the engine processes its internal subset.
     pub const REJECT_DOCTYPE: u32 = 256;
+    /// Strict XML 1.0/1.1 + Namespaces well-formedness validation
+    /// (`LEPTRIS_PARSE_STRICT_WF`, libleptris #2607): rejects unbound
+    /// element/attribute prefixes, reserved `xml`/`xmlns` declarations,
+    /// duplicate expanded-name attributes, invalid QName lexemes and
+    /// illegal XML 1.0/1.1 characters with the normal parse error
+    /// (message + line/column). XML 1.1 prefix undeclaration
+    /// (`xmlns:p=""`) is accepted; XML 1.0 also rejects it. Engines
+    /// without the flag (before libleptris 1.10.33) ignore the bit.
+    pub const STRICT_WF: u32 = 512;
 }
 
 /// Per-call byte limits for [`Document::parse_with_limits`]. Nesting is
