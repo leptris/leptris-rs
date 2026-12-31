@@ -42,3 +42,13 @@ jobs:
       publish: true
     secrets:
       RELEASE_TOKEN: ${{ secrets.LEPTRIS_CI_PAT_TOKEN }}
+
+  # Release SBOM (#2613): attach the CycloneDX 1.5 SBOM to the GitHub
+  # release (tag = the shared workflow's `tag` output,
+  # leptris-v<version>) once the crate version is published.
+  sbom:
+    needs: release
+    if: needs.release.outputs.published == 'true'
+    uses: ./.github/workflows/sbom.yml
+    with:
+      tag: ${{ needs.release.outputs.tag }}
