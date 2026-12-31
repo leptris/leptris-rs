@@ -239,6 +239,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Vendor libleptris 1.10.32 (leptris-ruby#840) ([#190](https://github.com/leptris/leptris-rs/pull/190)) by @[object]
 
+### Other
+
+- Add runtime SSOT, shared engine build script and release dry-run lane (leptris/.github#2) ([#193](https://github.com/leptris/leptris-rs/pull/193)) by @[object]
+- Add binding-surface parity caller (leptris/.github#10) ([#192](https://github.com/leptris/leptris-rs/pull/192)) by @[object]
+
 ## [1.6.2] - 2026-11-02
 
 ### Added
