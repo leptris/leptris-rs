@@ -1,0 +1,36 @@
+# leptris-runtime.toml — the runtime SSOT (leptris/.github issue #2;
+# docs/runtime-native-release.md in leptris/.github).
+#
+# The shared org workflows (rust-crate-release.yml / rust-crate-ci.yml)
+# read engine_repo, engine_version, package_version and the [rust]
+# table through their plan job; no workflow, script or Cargo.toml
+# carries a second engine pin or toolchain. The parity caller
+# (leptris/.github#10) pins engine_ref to engine_version below.
+
+engine_repo = "leptris/leptris"   # the C engine repo (owner/name)
+engine_version = "1.10.32"        # the engine tag the build pins (v1.10.32)
+package_version = "1.10.35"       # the published crate version (Cargo.toml)
+runtime = "rust"                  # python | rust | ts
+
+[rust]
+# Every shared lane installs this exact toolchain with rustup (`uses:`
+# cannot carry an expression, so no floating dtolnay/rust-toolchain@stable).
+toolchain = "1.98.0"
+# MSRV lane toolchain: `cargo test -p leptris --features vendored --locked`
+# on ubuntu-latest. Cargo.toml carries no rust-version key yet; this is
+# the floor the shared msrv lane proves (edition 2021, lockfile v4).
+msrv = "1.86"
+# Run the vendored-snapshot lane (vendor/libleptris, cc-compiled) on
+# every OS in `os`.
+vendored_default = true
+# ubuntu + macos: the set leptris-rs CI has always tested (system-engine
+# test lane on the non-Windows subset, vendored lane on all of `os`).
+# Windows is not yet in the crate's test matrix (the wasm lanes are
+# separate); add it here once a Windows cargo test run is verified.
+os = ["ubuntu-latest", "macos-latest"]
+# Env var the shared CI exports the built engine shared library path in
+# (build.rs links it); default from the crate name is the same value.
+lib_path_env = "LEPTRIS_LIB_PATH"
+# Action pins the shared workflows carry (drift-asserted by plan).
+release_plz_action = "v0.5"
+crates_io_auth_action = "v1"
