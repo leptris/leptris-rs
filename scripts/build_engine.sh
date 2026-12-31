@@ -6,7 +6,7 @@
 # The shared rust-crate-ci workflow checks the engine out at the SSOT
 # engine tag (leptris-runtime.toml engine_version) into ENGINE_SRC and
 # runs this script; the path it prints on its LAST stdout line is
-# exported as LEPTIS_LIB_PATH for cargo build/test/clippy, which
+# exported as LEPTRIS_LIB_PATH for cargo build/test/clippy, which
 # build.rs links against.
 #
 # UTF8PROC/ICONV are OFF: the crate's tests then run against the same
