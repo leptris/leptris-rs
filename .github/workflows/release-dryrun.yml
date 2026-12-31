@@ -1,0 +1,34 @@
+# The release rehearsal lane (leptris/.github issue #2): `publish: false`
+# runs the shared rust-crate-release plan — SSOT schema check, vendored
+# snapshot pin == engine pin, release-plz shape, and the shared
+# PATCH-ONLY guard against the crates.io sparse index (formerly
+# version-guard.yml) — with no release PR, no publish, no tag, no
+# release. Fires on every PR that touches the release machinery; can
+# also be dispatched by hand on a branch.
+name: release-dryrun
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/release*.yml'
+      - 'leptris-runtime.toml'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'release-plz.toml'
+      - 'vendor/**'
+  workflow_dispatch:
+
+concurrency:
+  group: release-dryrun-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  release:
+    uses: leptris/.github/.github/workflows/rust-crate-release.yml@main
+    with:
+      ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      publish: false
