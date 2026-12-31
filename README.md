@@ -276,11 +276,17 @@ here against real engine builds from `main`.
 
 ## CI
 
-`.github/workflows/ci.yml` checks out the engine repository at `main`
-into a sibling path, builds the shared library (utf8proc enabled,
-`CMAKE_BUILD_TYPE=Release`), then runs `cargo build`, `cargo test` and
-`cargo fmt --check` with `LEPTRIS_LIB_PATH` pointing at that build, on
-an Ubuntu and macOS matrix.
+`.github/workflows/ci.yml` is a thin caller of the shared org
+`rust-crate-ci.yml` workflow, driven by `leptris-runtime.toml` (the
+runtime SSOT). Its system-engine lane checks out the engine at the SSOT
+tag (`engine_version`), builds the shared library through
+`scripts/build_engine.sh` (UTF8PROC/ICONV off, matching the vendored
+snapshot), then runs `cargo build --workspace`, `cargo test --workspace`,
+`cargo fmt --all --check` and `cargo clippy --workspace --all-targets --
+-D warnings` with `LEPTRIS_LIB_PATH` pointing at that build, on the
+Ubuntu and macOS matrix. The vendored-snapshot lane runs on both OSes
+and the MSRV lane on the SSOT `msrv`. The two wasm32 lanes live in
+`.github/workflows/wasm.yml`.
 
 ## License
 
@@ -288,8 +294,8 @@ Same license as the engine — see the LICENSE file.
 
 ## Engine rides
 
-The crate links libleptris at build time; CI checks out the engine
-repository (main). The 1.6.3 ride carries libleptris 1.9.403:
+The crate links libleptris at build time; CI checks out the engine at
+the SSOT tag (`leptris-runtime.toml` `engine_version`). The 1.6.3 ride carries libleptris 1.9.403:
 the leptris#1936 regex-family close (104 engine-wrong W3C XSD
 suite rows resolved to zero) and the leptris-rs#25-29 wave —
 empty content satisfies a fixed value (the v1.9.402 regression),

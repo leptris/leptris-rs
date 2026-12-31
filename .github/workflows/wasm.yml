@@ -1,0 +1,75 @@
+# The wasm32 test lanes for leptris-rs (leptris/.github issue #2): the
+# shared org rust-crate-ci workflow has no wasm32 lane, so the two
+# wasm-pack jobs live here, carried unchanged from the former ci.yml.
+#
+#   wasm-node    — the wasm feature compiles the engine INTO the crate
+#                  from the bundled vendor/libleptris tree (no
+#                  LEPTRIS_SRC_PATH), run under node.
+#   wasm-browser — the headless-chrome leg; still builds the engine from
+#                  leptris/leptris main through LEPTRIS_SRC_PATH.
+name: wasm
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: wasm-${{ github.head_ref || github.ref_name }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  wasm-node:
+    name: wasm-pack test (node — bundled engine tree)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      # jetli/wasm-pack-action downloads a releases/download asset —
+      # that CDN edge path 504-poisoned every attempt on 2026-11-08
+      # (four consecutive runs died parsing the 504 HTML as JSON)
+      # while the rest of GitHub stayed healthy. Install from
+      # crates.io instead: same tool, free of the releases-download path.
+      - name: Install wasm-pack from crates.io
+        run: cargo install wasm-pack --locked
+      - name: wasm-pack test (node; bundled engine compiled via cc)
+        shell: bash
+        run: |
+          # #1900 + #113: the wasm feature compiles the engine INTO the
+          # crate (wasm/shim/ is the freestanding libc); with no
+          # LEPTRIS_SRC_PATH it uses the bundled vendor/libleptris tree.
+          # The browser leg keeps the LEPTRIS_SRC_PATH (engine main) path.
+          wasm-pack test --node -- --features wasm
+
+  wasm-browser:
+    name: wasm-pack test (headless chrome)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Checkout engine repository
+        uses: actions/checkout@v4
+        with:
+          repository: leptris/leptris
+          ref: main
+          path: engine
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      # jetli/wasm-pack-action downloads a releases/download asset —
+      # that CDN edge path 504-poisoned every attempt on 2026-11-08
+      # (four consecutive runs died parsing the 504 HTML as JSON)
+      # while the rest of GitHub stayed healthy. Install from
+      # crates.io instead: same tool, free of the releases-download path.
+      - name: Install wasm-pack from crates.io
+        run: cargo install wasm-pack --locked
+      - uses: nanasess/setup-chromedriver@v2
+      - name: wasm-pack test (headless chrome — the #1900 browser leg)
+        shell: bash
+        run: |
+          LEPTRIS_SRC_PATH="$PWD/engine" wasm-pack test --headless --chrome -- --features wasm

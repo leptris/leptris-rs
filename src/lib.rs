@@ -1061,17 +1061,22 @@ impl<'doc> XPathResult<'doc> {
     pub fn number(&self) -> f64 {
         unsafe { ffi::leptris_xpath_result_number(self.raw) }
     }
+}
 
-    /// String result value (owned copy).
-    pub fn to_string(&self) -> String {
+/// String result value (owned copy): the engine's string form of the
+/// result. `ToString::to_string` comes from this `Display` impl, so
+/// `result.to_string()` keeps its old meaning.
+impl fmt::Display for XPathResult<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         unsafe {
             let raw = ffi::leptris_xpath_result_string(self.raw);
             if raw.is_null() {
-                return String::new();
+                return Ok(());
             }
-            let s = CStr::from_ptr(raw).to_string_lossy().into_owned();
+            let s = CStr::from_ptr(raw).to_string_lossy();
+            let written = f.write_str(&s);
             ffi::leptris_free_string(raw);
-            s
+            written
         }
     }
 }
@@ -1090,22 +1095,36 @@ pub mod sax {
     use std::ffi::CStr;
     use std::os::raw::{c_char, c_int};
 
+    /// A SAX start/end-document callback.
+    pub type DocumentCallback<'a> = Box<dyn FnMut() + 'a>;
+    /// A SAX start-element callback: local name and the element's
+    /// attributes as `(name, value)` pairs.
+    pub type StartElementCallback<'a> = Box<dyn FnMut(&str, &[(String, String)]) + 'a>;
+    /// A SAX callback receiving one string: end element, characters,
+    /// comment, CDATA and end prefix mapping.
+    pub type StrCallback<'a> = Box<dyn FnMut(&str) + 'a>;
+    /// A SAX callback receiving two strings: processing instruction
+    /// (target, data) and start prefix mapping (prefix, uri).
+    pub type StrPairCallback<'a> = Box<dyn FnMut(&str, &str) + 'a>;
+    /// The SAX error callback: message, line and column.
+    pub type ErrorCallback<'a> = Box<dyn FnMut(&str, i32, i32) + 'a>;
+
     /// Callbacks for SAX events; every field is optional. The
     /// lifetime lets closures borrow local state for the duration of
     /// the parse.
     #[derive(Default)]
     pub struct Handler<'a> {
-        pub start_document: Option<Box<dyn FnMut() + 'a>>,
-        pub end_document: Option<Box<dyn FnMut() + 'a>>,
-        pub start_element: Option<Box<dyn FnMut(&str, &[(String, String)]) + 'a>>,
-        pub end_element: Option<Box<dyn FnMut(&str) + 'a>>,
-        pub characters: Option<Box<dyn FnMut(&str) + 'a>>,
-        pub comment: Option<Box<dyn FnMut(&str) + 'a>>,
-        pub cdata: Option<Box<dyn FnMut(&str) + 'a>>,
-        pub processing_instruction: Option<Box<dyn FnMut(&str, &str) + 'a>>,
-        pub start_prefix_mapping: Option<Box<dyn FnMut(&str, &str) + 'a>>,
-        pub end_prefix_mapping: Option<Box<dyn FnMut(&str) + 'a>>,
-        pub error: Option<Box<dyn FnMut(&str, i32, i32) + 'a>>,
+        pub start_document: Option<DocumentCallback<'a>>,
+        pub end_document: Option<DocumentCallback<'a>>,
+        pub start_element: Option<StartElementCallback<'a>>,
+        pub end_element: Option<StrCallback<'a>>,
+        pub characters: Option<StrCallback<'a>>,
+        pub comment: Option<StrCallback<'a>>,
+        pub cdata: Option<StrCallback<'a>>,
+        pub processing_instruction: Option<StrPairCallback<'a>>,
+        pub start_prefix_mapping: Option<StrPairCallback<'a>>,
+        pub end_prefix_mapping: Option<StrCallback<'a>>,
+        pub error: Option<ErrorCallback<'a>>,
     }
 
     /* Trampolines: user_data is a *mut Handler. */
