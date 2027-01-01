@@ -632,6 +632,8 @@ void leptris_set_error_position(int line, int column);
  * leptris_thread_cleanup from each worker thread before it exits. */
 void leptris_xpath_drain_thread_caches(void);
 void leptris_root_doc_drain_thread_caches(void);
+/* #2604: release the XPath expression-cache TLS memo's entry pin. */
+void xpath_ast_cache_tls_drain(void);
 
 /* ============================================================================
  * XPath Node Type System
@@ -1128,6 +1130,12 @@ typedef struct xpath_context {
      * untyped/host parses see zero change. */
     const void* doc_types;
 
+    /* XQuery `declare decimal-format` definitions (#2612): the
+     * resolved format list (LeptrisXpDecimalFormat*) owned by the
+     * XQuery evaluation; NULL when the query declares none. Borrowed
+     * by fn:format-number. */
+    const void* xquery_decimal_formats;
+
     /* XQuery `declare base-uri` — the query's static base URI
      * (#2183): fn:doc resolves a relative URI against it (the XSD
      * assertion lane anchors the schema document's directory).
@@ -1294,6 +1302,12 @@ typedef enum {
      * not evaluated when A is non-empty. Precedence: tighter than
      * every comparison, looser than `||`. */
     XPATH_OP_OTHERWISE,
+    /* XPath 4.0 `A but with B` (record put, §4.15.4): A must be a
+     * record (fn:dateTime-record); B a map whose keys are declared
+     * fields. The result is a new record with B's coerced entries
+     * replacing A's. Precedence: tighter than `otherwise`/`=>`,
+     * looser than `treat as`/`instance of`. */
+    XPATH_OP_BUT_WITH,
     /* String template `lit {expr} lit`: children are the fixed-part
      * literal nodes (XPATH_AST_STRING, already unescaped) and the
      * variable-part expression nodes. A variable part expands as
@@ -1318,7 +1332,12 @@ typedef enum {
      * the method name (an NCName). Each map item of the receiver is
      * looked up under `name`; the value must be a function item of
      * arity 1+nargs, invoked as f($map, args...). */
-    XPATH_OP_METHOD_CALL
+    XPATH_OP_METHOD_CALL,
+    /* 4.0 ternary conditional `A ?? B !! C` (XPath 4.0 / XQuery 4.0):
+     * children[0] = condition (evaluated for its effective boolean
+     * value), children[1] = true-branch, children[2] = false-branch.
+     * Lazy: only the selected branch is evaluated. */
+    XPATH_OP_TERNARY
 } XPathOperatorType;
 
 /* XPathAxisType defined above (near XPathASTType) so it's in scope

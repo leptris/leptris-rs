@@ -310,6 +310,11 @@ typedef struct xslt_key_bucket {
 
 typedef struct xslt_key_index {
     char* name;
+    /* §12.2: the document this index was built over — key() indexes
+     * the document containing the CONTEXT NODE, so the same key name
+     * has one index per document (source, document() results, RTF
+     * temp trees via exsl:node-set). */
+    struct leptris_document* doc;
     XsltKeyBucket** buckets;
     size_t cap;
     struct xslt_key_index* next;
@@ -322,16 +327,19 @@ static size_t str_hash(const char* s) {
     return h;
 }
 
-static XsltKeyIndex* key_index_for(const XsltExec* ex, const char* name) {
+static XsltKeyIndex* key_index_for(const XsltExec* ex, const char* name,
+                                   struct leptris_document* doc) {
     for (XsltKeyIndex* k = (XsltKeyIndex*)ex->keys; k; k = k->next)
-        if (strcmp(k->name, name) == 0) return k;
+        if (k->doc == doc && strcmp(k->name, name) == 0) return k;
     return NULL;
 }
 
-static XsltKeyIndex* key_index_new(const char* name) {
+static XsltKeyIndex* key_index_new(const char* name,
+                                   struct leptris_document* doc) {
     XsltKeyIndex* k = (XsltKeyIndex*)calloc(1, sizeof(*k));
     if (!k) return NULL;
     k->name = leptris_strdup(name ? name : "");
+    k->doc = doc;
     k->cap = 64;
     k->buckets = (XsltKeyBucket**)calloc(k->cap, sizeof(XsltKeyBucket*));
     if (!k->buckets || !k->name) {
@@ -386,14 +394,41 @@ static LeptrisNodeRef xslt_any_next_doc_order(LeptrisNodeRef n) {
     return NULL;
 }
 
-static int xslt_keys_build(XsltExec* ex, const char* name) {
-    if (!ex || !ex->sheet || !ex->source) return -1;
+/* §12.2: the document whose key index a key() call uses — the
+ * document containing the context node (a temp tree from
+ * exsl:node-set, a document() result, or the principal source).
+ * Attributes resolve through their owner; non-element nodes climb
+ * the any-kind parent links to the tree top. */
+static struct leptris_document* key_context_document(XsltExec* ex,
+                                                     LeptrisNodeRef cn) {
+    struct leptris_document* doc = NULL;
+    if (cn) {
+        if (cn->type == LEPTRIS_NODE_TYPE_DOCUMENT) {
+            doc = ((LeptrisDocumentNode*)cn)->doc;
+        } else {
+            if (cn->type == LEPTRIS_NODE_TYPE_ATTRIBUTE)
+                cn = (LeptrisNodeRef)((LeptrisAttributeNode*)cn)->owner;
+            while (cn) {
+                LeptrisNodeRef p = (LeptrisNodeRef)leptris_node_parent(cn);
+                if (!p) break;
+                cn = p;
+            }
+            if (cn && cn->type == LEPTRIS_NODE_TYPE_ELEMENT)
+                doc = leptris_element_get_document((LeptrisElement)cn);
+        }
+    }
+    return doc ? doc : ex->source;
+}
+
+static int xslt_keys_build(XsltExec* ex, const char* name,
+                           struct leptris_document* doc) {
+    if (!ex || !ex->sheet || !doc) return -1;
     int any = 0;
     for (XsltKeyDef* kd = ex->sheet->keys; kd; kd = kd->next)
         if (kd->name && kd->pat.expr && kd->use &&
             strcmp(kd->name, name) == 0) any = 1;
     if (!any) return 0;
-    XsltKeyIndex* idx = key_index_new(name);
+    XsltKeyIndex* idx = key_index_new(name, doc);
     if (!idx) return -1;
     /* Insert first so a concurrent lookup sees it. */
     XsltKeyIndex** tail = (XsltKeyIndex**)&ex->keys;
@@ -405,16 +440,16 @@ static int xslt_keys_build(XsltExec* ex, const char* name) {
      * elements-only walker dropped them, bug-133). The keydef's
      * pattern carries the compiled step ladder (armed at parse),
      * so per-node matching is O(depth). */
-    struct leptris_document* sdoc = (struct leptris_document*)ex->source;
+    struct leptris_document* sdoc = (struct leptris_document*)doc;
     LeptrisNodeRef start =
         (LeptrisNodeRef)sdoc->doc_children_head;
     if (!start)
-        start = (LeptrisNodeRef)leptris_document_root(ex->source);
+        start = (LeptrisNodeRef)leptris_document_root(doc);
     for (LeptrisNodeRef e = start; e; e = xslt_any_next_doc_order(e)) {
         for (XsltKeyDef* kd = ex->sheet->keys; kd; kd = kd->next) {
             if (!kd->name || strcmp(kd->name, name) != 0) continue;
-            int m = xslt_pattern_matches(&kd->pat, (LeptrisElement)e,
-                                         ex->source, NULL);
+            int m = xslt_pattern_matches_exec(ex, &kd->pat,
+                                              (LeptrisElement)e, doc, kd->ns);
             if (!m) continue;
             /* xslt_eval routes through the exec's CACHED eval
              * environment (registry + varset mirror) — the raw
@@ -500,9 +535,11 @@ static struct leptris_xpath_result* xslt_fn_key(
     struct leptris_xpath_result* r = res_empty_ns();
     if (!r) { free(name); return NULL; }
     if (!name || !*name) { free(name); return r; }
-    XsltKeyIndex* k = key_index_for(ex, name);
-    if (!k && xslt_keys_build(ex, name) == 0)
-        k = key_index_for(ex, name);
+    struct leptris_document* cdoc =
+        key_context_document(ex, (LeptrisNodeRef)ctx->context_node);
+    XsltKeyIndex* k = key_index_for(ex, name, cdoc);
+    if (!k && xslt_keys_build(ex, name, cdoc) == 0)
+        k = key_index_for(ex, name, cdoc);
     free(name);
     if (!k) return r;
 
@@ -1068,6 +1105,7 @@ char* xslt_format_number(const XsltStylesheet* sheet, double value,
     const XsltDecimalFormat* df = find_decformat(sheet, df_name, ns);
     if (!df) df = find_decformat(sheet, NULL, NULL);
     LeptrisNumFormatSpec spec;
+    memset(&spec, 0, sizeof(spec));   /* classic XSLT 1.0 grammar */
     spec.decimal_sep = df ? df->decimal_sep : ".";
     spec.grouping_sep = df ? df->grouping_sep : ",";
     spec.nan = (df && df->nan) ? df->nan : "NaN";
@@ -1422,7 +1460,8 @@ static struct leptris_xpath_result* xslt_fn_function_available(
                 "accumulator-before", "accumulator-after",
                 "format-number", "document", "unparsed-entity-uri",
                 "element-available", "function-available",
-                "exslt:node-set", "node-set", "regexp:test",
+                "exslt:node-set", "node-set", "xalan:nodeset",
+                "regexp:test",
                 "regexp:match", "regexp:replace", "date:date-time",
                 NULL };
             for (size_t i = 0; kXslt[i]; i++) {
@@ -1596,6 +1635,10 @@ void xslt_register_bridge_static(XPathFunctionRegistry* r, void* exec) {
     xslt_register_handler(r, "document", xslt_fn_document, 1, 2, exec);
     xslt_register_handler(r, "exslt:node-set", xslt_fn_node_set, 1, 1, exec);
     xslt_register_handler(r, "node-set", xslt_fn_node_set, 1, 1, exec);
+    /* Xalan compatibility alias (#2693): xalan:nodeset($rtf) under any
+     * prefix bound to http://xml.apache.org/xalan resolves here through
+     * the canonical-prefix lookup. */
+    xslt_register_handler(r, "xalan:nodeset", xslt_fn_node_set, 1, 1, exec);
     xslt_register_handler(r, "regexp:test", xslt_fn_regexp_test, 2, 2, exec);
     xslt_register_handler(r, "regexp:match", xslt_fn_regexp_match_v1, 2, 2, exec);
     xslt_register_handler(r, "regexp:replace", xslt_fn_regexp_replace_v1, 3, 3, exec);

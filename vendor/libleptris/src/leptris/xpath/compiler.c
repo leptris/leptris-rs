@@ -1555,6 +1555,9 @@ static void compile_node(CompilerState* st, XPathASTNode* node) {
                  * 4.0 GNode comparisons answer the empty sequence on an
                  * empty operand — AST interpreter. */
                 op == XPATH_OP_OTHERWISE ||
+                /* 4.0 `but with`: record coercion/merge — AST
+                 * interpreter. */
+                op == XPATH_OP_BUT_WITH ||
                 op == XPATH_OP_STRING_TEMPLATE ||
                 op == XPATH_OP_IS_NOT ||
                 op == XPATH_OP_PRECEDES_OR_IS ||
@@ -1564,7 +1567,10 @@ static void compile_node(CompilerState* st, XPathASTNode* node) {
                 op == XPATH_OP_PIPELINE ||
                 /* 4.0 method call `=?>`: dynamic per-map dispatch —
                  * AST interpreter. */
-                op == XPATH_OP_METHOD_CALL) {
+                op == XPATH_OP_METHOD_CALL ||
+                /* 4.0 ternary conditional `?? !!`: lazy branches —
+                 * AST interpreter. */
+                op == XPATH_OP_TERNARY) {
                 emit_op_u16(st, XPATH_BC_FALLBACK_EVAL,
                             add_const_ast(st, node));
                 break;

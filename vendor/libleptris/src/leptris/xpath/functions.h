@@ -62,6 +62,25 @@ struct leptris_xpath_result* xpath_map_decode_seq_value(const char* raw);
 /* FLWOR for member / key / value helpers (#2612 slice 17). */
 int xpath_agg_entries_raw(const char* carrier, char*** keys_out,
                           char*** vals_out, size_t* n_out);
+/* F&O 4.0 fn:dateTime-record field helpers (#2612 slice 25): shared
+ * by fn:build-dateTime and the `but with` operator. */
+int xp40_dt_field_is_name(const char* name);
+int xp40_dt_field_coerce(const char* field, const char* raw,
+                         char** out_encoded);
+/* Decode a stored map-entry value's 2-byte atomic mark ("\x03D4.2")
+ * into the clean lexical + atomic type name; plain values return a
+ * copy and NULL type. */
+char* xpath_map_value_decode_atom(const char* raw,
+                                  const char** atype_out);
+/* Same-key comparison for map entry keys (#2612 slice 27): raw bytes
+ * equal, or equal after stripping one 2-byte atomic mark (map:build
+ * stores typed keys marked; constructors and lookups use plain
+ * lexicals). */
+int xpath_map_key_equal(const char* a, size_t al, const char* b, size_t bl);
+/* Typed map lookup: the entry value with any atomic mark decoded
+ * into *atype_out (NULL for plain / carrier values). */
+char* xpath_map_lookup_typed(struct leptris_xpath_result* r,
+                             const char* key, const char** atype_out);
 struct leptris_xpath_result* xpath_text_item_result(const char* raw);
 struct leptris_xpath_result* xpath_agg_value_result(const char* raw);
 /* Sequence-type check used by XQuery FLWOR `as` declarations. */
@@ -228,5 +247,39 @@ XPathFunctionRegistry* xpath_function_registry_get_standard(void);
  * @param registry Registry to initialize
  */
 void xpath_function_registry_init_standard(XPathFunctionRegistry* registry);
+
+/* XQuery `declare decimal-format` definitions (#2612): the resolved
+ * properties of one format, owned by the XQuery evaluation that
+ * declared it. `name == NULL` is the default decimal format; named
+ * formats carry their expanded QName (uri + local). */
+typedef struct LeptrisXpDecimalFormat {
+    char* name;      /* lexical QName, NULL for the default format */
+    char* uri;
+    char* local;
+    char* decimal_sep;
+    char* grouping_sep;
+    char* nan;
+    char* infinity;
+    char* percent;
+    char* per_mille;
+    char* exponent_sep;
+    char* decimal_marker;
+    char* grouping_marker;
+    char* percent_marker;
+    char* per_mille_marker;
+    char* exponent_marker;
+    char zero_digit;
+    char minus_sign;
+    char digit;
+    char pattern_sep;
+    struct LeptrisXpDecimalFormat* next;
+} LeptrisXpDecimalFormat;
+
+void leptris_xp_decimal_format_free(LeptrisXpDecimalFormat* list);
+
+/* Pre-bound XQuery namespace prefixes (xml, local, fn, xs, math, map,
+ * array, err) — the fallback resolver shared by decimal-format
+ * declarations and fn:format-number's format-name lookup (#2612). */
+const char* leptris_xquery_prebound_ns(const char* prefix, size_t len);
 
 #endif /* XPATH_FUNCTIONS_H */

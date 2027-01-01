@@ -105,8 +105,11 @@ typedef enum {
                                      element/attribute operands against
                                      the imported schema set and emit
                                      annotated copies */
-    XSLT_INSTR_UNKNOWN_XSL        /* forwards-compat container: executes
+    XSLT_INSTR_UNKNOWN_XSL,       /* forwards-compat container: executes
                                       its xsl:fallback children (§15) */
+    XSLT_INSTR_EXTENSION          /* extension instruction (#2693):
+                                      name + ns_uri + attrs + body child,
+                                      fallback = §15 fallback children */
 } XsltInstrKind;
 
 struct xslt_styles;  /* fwd */
@@ -135,6 +138,7 @@ typedef struct xslt_instr {
     XsltInstrKind kind;
     struct xslt_instr* next;        /* sibling */
     struct xslt_instr* child;       /* first child (body / content) */
+    struct xslt_instr* fallback;    /* EXTENSION: xsl:fallback body (§15) */
 
     /* Expressions (compiled once). */
     LeptrisXPathCompiled test;     /* IF / WHEN */
@@ -356,6 +360,10 @@ typedef struct xslt_pat_step {
     LeptrisXPathCompiled* preds;  /* optional [pred]... predicates
                                      on this step, in order */
     int n_preds;
+    int preds_have_vars;          /* a predicate references a
+                                     variable: the plain (variable-
+                                     less) eval cannot bind it — the
+                                     exec hook route must run */
 } XsltPatStep;
 
 typedef struct xslt_template {
@@ -489,6 +497,10 @@ typedef struct xslt_keydef {
                                    matches every document node with
                                    it. */
     LeptrisXPathCompiled use;
+    /* §5.3/§12.2: in-scope namespace bindings of the xsl:key
+     * declaration — the @match pattern's prefixed QName node tests
+     * resolve through these (NULL when no prefixes are declared). */
+    LeptrisXPathNsSet ns;
     struct xslt_keydef* next;
 } XsltKeyDef;
 
@@ -694,6 +706,11 @@ struct xslt_styles {
      * wrapper, freed by leptris_xslt_free). NULL for stylesheets
      * parsed outside leptris_xslt_parse (internal callers). */
     void* host_fns;
+
+    /* Extension-instruction and output-sink registries (#2693), also
+     * BORROWED from the LeptrisXslt wrapper (NULL when unused). */
+    void* host_ext_instrs;
+    void* host_output_sinks;
 };
 
 typedef struct xslt_styles XsltStylesheet;
@@ -724,6 +741,38 @@ typedef struct xslt_host_fns {
 } XsltHostFns;
 
 void xslt_host_fns_free(XsltHostFns* reg);
+
+/* ---- Extension-instruction and output-sink registries (#2693) ---- */
+typedef struct xslt_host_ext_instr {
+    char* ns_uri;
+    char* name;
+    LeptrisXsltExtInstrCallback callback;
+    void* user_data;
+    LeptrisXsltFnFreeUserData free_user_data;
+    struct xslt_host_ext_instr* next;
+} XsltHostExtInstr;
+
+typedef struct xslt_host_ext_instrs {
+    XsltHostExtInstr* head;
+    size_t count;
+} XsltHostExtInstrReg;
+
+typedef struct xslt_host_output_sink {
+    char* scheme;
+    LeptrisXsltOutputSinkWrite write;
+    LeptrisXsltOutputSinkClose close_destination;
+    void* user_data;
+    LeptrisXsltFnFreeUserData free_user_data;
+    struct xslt_host_output_sink* next;
+} XsltHostOutputSink;
+
+typedef struct xslt_host_output_sinks {
+    XsltHostOutputSink* head;
+    size_t count;
+} XsltHostOutputSinkReg;
+
+void xslt_host_ext_instrs_free(XsltHostExtInstrReg* reg);
+void xslt_host_output_sinks_free(XsltHostOutputSinkReg* reg);
 
 /* xslt_exec.c — §16.1 character-map substitution on a serialized
  * result string (NULL when no active map matches). Used by the
@@ -1121,6 +1170,15 @@ typedef struct leptris_xpath_result* (*XsltPatternEvalFn)(
 int xslt_pattern_matches_ex(const XsltPattern* p, LeptrisElement node,
                             LeptrisDocument doc, LeptrisXPathNsSet ns,
                             XsltPatternEvalFn hook, void* ud);
+
+/* Pattern match routed through the exec's variable frame and
+ * namespace context: template dispatch, for-each-group and xsl:key
+ * match patterns may reference variables in their predicates
+ * (arrolio t1p: IALA/WMO `item/formattedref[...][$iala_*]`). `doc`
+ * is the tree the node lives in (ex->source for dispatch). */
+int xslt_pattern_matches_exec(XsltExec* ex, const XsltPattern* p,
+                              LeptrisElement node, LeptrisDocument doc,
+                              LeptrisXPathNsSet ns);
 
 /* xslt_exec.c — pattern + execution helpers shared with
  * xslt_functions.c (the document-order walker reused for key-index

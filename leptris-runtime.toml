@@ -8,8 +8,8 @@
 # (leptris/.github#10) pins engine_ref to engine_version below.
 
 engine_repo = "leptris/leptris"   # the C engine repo (owner/name)
-engine_version = "1.10.38"        # the engine tag the build pins (v1.10.38)
-package_version = "1.10.41"
+engine_version = "1.10.39"        # the engine tag the build pins (v1.10.39)
+package_version = "1.10.42"
 runtime = "rust"                  # python | rust | ts
 
 [rust]
