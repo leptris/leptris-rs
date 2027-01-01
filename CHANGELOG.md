@@ -360,6 +360,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Release v1.10.2 by @[object]
 - Restore the 1.10.x line — version 1.10.1 + patch-only guard by @[object]
 
+### Added
+
+- Rust bindings for schema-aware compile options and extension functions ([#212](https://github.com/leptris/leptris-rs/pull/212)) by @[object]
+
 ## [1.6.2] - 2026-11-02
 
 ### Added
