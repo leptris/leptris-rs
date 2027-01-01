@@ -149,8 +149,11 @@ fn include_engine_dirs(build: &mut cc::Build, src_root: &Path) {
 ///
 /// The source set mirrors the engine's default CMake build (87 TUs):
 /// encoding conversion (iconv), utf8proc, the DUCET collation table and
-/// the arch-specific SIMD TUs are NOT built — scalar dispatch serves,
-/// and the codepoint / html-ascii-case-insensitive collations apply.
+/// the arch-specific SIMD TUs are NOT built — scalar dispatch serves.
+/// `xpath/collation.c` IS compiled: the XPath evaluator references its
+/// URI parser / compare entry points unconditionally, and without
+/// utf8proc it falls back to the codepoint /
+/// html-ascii-case-insensitive collations (leptris#2705).
 fn build_vendored() {
     let src_root = engine_source_root();
     let header = src_root.join("src/include/leptris.h");
@@ -208,7 +211,6 @@ fn build_vendored() {
         !(p.contains("encoding/encoding.c")
             || p.contains("encoding/encoders.c")
             || p.contains("unicode/unicode.c")
-            || p.contains("xpath/collation.c")
             || p.contains("simd_text_avx2.c")
             || p.contains("simd_text_neon.c"))
     });
