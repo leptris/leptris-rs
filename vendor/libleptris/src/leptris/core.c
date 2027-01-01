@@ -21,7 +21,7 @@
  * reaches here via target_compile_definitions in src/CMakeLists.txt.
  * Fallback keeps hand-built compilers honest. */
 #ifndef LEPTRIS_VERSION
-#define LEPTRIS_VERSION "1.10.34"
+#define LEPTRIS_VERSION "1.10.35"
 #endif
 #ifndef LEPTRIS_VERSION_MAJOR
 #define LEPTRIS_VERSION_MAJOR 1
@@ -30,7 +30,7 @@
 #define LEPTRIS_VERSION_MINOR 10
 #endif
 #ifndef LEPTRIS_VERSION_PATCH
-#define LEPTRIS_VERSION_PATCH 34
+#define LEPTRIS_VERSION_PATCH 35
 #endif
 
 /* Thread-local allocator hooks (TODO 27/74).
@@ -114,7 +114,8 @@ LEPTRIS_API LeptrisCapabilities leptris_capabilities(void) {
              LEPTRIS_CAP_XSLT | LEPTRIS_CAP_DESCRIPTOR |
              LEPTRIS_CAP_NS_SNAPSHOT_BULK | LEPTRIS_CAP_CHILDREN_BATCH |
              LEPTRIS_CAP_NAME_COMPARE | LEPTRIS_CAP_VERSION |
-             LEPTRIS_CAP_ENTITY_REF_NODES | LEPTRIS_CAP_BATCH_BUILD;
+             LEPTRIS_CAP_ENTITY_REF_NODES | LEPTRIS_CAP_BATCH_BUILD |
+             LEPTRIS_CAP_XSLT_SCHEMA_AWARE;
 #if defined(LEPTRIS_HAS_DUCET)
     c.caps |= LEPTRIS_CAP_COLLATION_DUCET;
 #endif

@@ -81,7 +81,19 @@ typedef struct {
     int import_rank;
     int errors;             /* any compile failure fails the sheet */
     XsltImportChain chain;  /* paths seen so far for cycle detection */
+    /* #2685: compile options (xsl:import-schema base URI/resolver). */
+    const LeptrisXsltCompileOptions* opts;
+    /* First static error message (XTSE code + detail) — surfaced via
+     * leptris_last_error() when the compile returns NULL. */
+    char err[512];
 } SheetParser;
+
+/* Record a static compile error (§3.11 etc.); the first message wins. */
+static void sp_error(SheetParser* sp, const char* msg) {
+    sp->errors = 1;
+    if (msg && msg[0] && !sp->err[0])
+        snprintf(sp->err, sizeof(sp->err), "%s", msg);
+}
 
 static int chain_has(XsltImportChain* c, const char* p) {
     for (size_t i = 0; i < c->len; i++)
@@ -134,6 +146,215 @@ static int node_is_exslt_func(LeptrisElement e, const char* local) {
     const char* colon = strchr(n, ':');
     const char* local_n = colon ? colon + 1 : n;
     return strcmp(local_n, local) == 0;
+}
+
+/* ---- xsl:import-schema (3.0 §3.11, #2685) ------------------------- */
+
+#define XSD_NS "http://www.w3.org/2001/XMLSchema"
+
+/* Element in the XML Schema namespace (any prefix or default ns). */
+static int node_is_xsd(LeptrisElement e, const char* local) {
+    if (!e) return 0;
+    const char* uri = leptris_element_get_namespace_uri(e);
+    if (!uri || strcmp(uri, XSD_NS) != 0) return 0;
+    const char* n = leptris_element_get_name(e);
+    if (!n) return 0;
+    const char* colon = strchr(n, ':');
+    const char* local_n = colon ? colon + 1 : n;
+    return strcmp(local_n, local) == 0;
+}
+
+/* Resolve one xsl:import-schema schema-location to XSD text. Returns a
+ * malloc'd buffer (free()d by the caller) and its length, or NULL. */
+static char* import_schema_read(SheetParser* sp, const char* location,
+                                size_t* out_len) {
+    *out_len = 0;
+    const LeptrisXsltCompileOptions* opts = sp ? sp->opts : NULL;
+    if (opts && opts->resolve_schema) {
+        char* buf = NULL;
+        size_t n = 0;
+        if (opts->resolve_schema(opts->schema_user_data, location,
+                                 opts->base_uri, &buf, &n) &&
+            buf) {
+            *out_len = n;
+            return buf;
+        }
+        free(buf);
+        return NULL;
+    }
+    /* No resolver: filesystem. A URI scheme other than file: cannot be
+     * read without a resolver — fail cleanly (XTSE0215). */
+    if (strstr(location, "://") && strncmp(location, "file://", 7) != 0)
+        return NULL;
+    if (strncmp(location, "file://", 7) == 0) location += 7;
+    char path[1024];
+    if (location[0] == '/' || !opts || !opts->base_uri ||
+        !opts->base_uri[0]) {
+        snprintf(path, sizeof(path), "%s", location);
+    } else {
+        /* Relative to the stylesheet base URI: the directory part of
+         * base_uri joined with location (the base URI may itself be a
+         * filesystem path or file:// URI). */
+        const char* base = opts->base_uri;
+        if (strncmp(base, "file://", 7) == 0) base += 7;
+        const char* slash = strrchr(base, '/');
+        if (slash) {
+            size_t dl = (size_t)(slash - base) + 1;
+            snprintf(path, sizeof(path), "%.*s%s", (int)dl, base, location);
+        } else {
+            snprintf(path, sizeof(path), "%s", location);
+        }
+    }
+    size_t n = 0;
+    char* data = leptris_load_file(path, &n);
+    if (!data) return NULL;
+    *out_len = n;
+    return data;
+}
+
+/* Collect the namespace prefixes used by an inline schema subtree
+ * (element/attribute QName prefixes, skipping xmlns declarations). */
+static void schema_collect_prefix(LeptrisElement e, char seen[][32],
+                                  int* nseen) {
+    const char* p = leptris_element_prefix(e);
+    if (p && *p && strcmp(p, "xml") != 0 && strcmp(p, "xmlns") != 0) {
+        int have = 0;
+        for (int i = 0; i < *nseen; i++)
+            if (strcmp(seen[i], p) == 0) { have = 1; break; }
+        if (!have && *nseen < 64 && strlen(p) < 32)
+            snprintf(seen[(*nseen)++], 32, "%s", p);
+    }
+    size_t ac = leptris_element_attribute_count(e);
+    for (size_t i = 0; i < ac; i++) {
+        const char* an = leptris_element_attribute_name_at(e, i);
+        if (!an || strncmp(an, "xmlns", 5) == 0) continue;
+        const char* c = strchr(an, ':');
+        if (!c || c == an) continue;
+        size_t l = (size_t)(c - an);
+        char buf[32];
+        if (l >= sizeof(buf)) continue;
+        memcpy(buf, an, l);
+        buf[l] = '\0';
+        if (strcmp(buf, "xml") == 0) continue;
+        int have = 0;
+        for (int k = 0; k < *nseen; k++)
+            if (strcmp(seen[k], buf) == 0) { have = 1; break; }
+        if (!have && *nseen < 64) snprintf(seen[(*nseen)++], 32, "%s", buf);
+    }
+    for (LeptrisElement ch = leptris_element_first_child_any(e); ch;
+         ch = leptris_element_next_sibling_any(ch))
+        schema_collect_prefix(ch, seen, nseen);
+}
+
+/* The serializer emits only declarations made on the element itself;
+ * bind any prefix the subtree uses that is in scope from ancestor
+ * stylesheet elements (xs: nearly always lives on xsl:stylesheet). */
+static void schema_bind_inherited_prefixes(LeptrisElement schema) {
+    char seen[64][32];
+    int nseen = 0;
+    schema_collect_prefix(schema, seen, &nseen);
+    size_t dc = leptris_element_namespace_count(schema);
+    for (int i = 0; i < nseen; i++) {
+        int declared = 0;
+        for (size_t d = 0; d < dc; d++) {
+            const char* dp =
+                leptris_element_namespace_decl_prefix(schema, d);
+            if (dp && strcmp(dp, seen[i]) == 0) { declared = 1; break; }
+        }
+        if (declared) continue;
+        const char* uri =
+            leptris_element_namespace_for_prefix(schema, seen[i]);
+        if (uri && *uri)
+            leptris_element_add_namespace_definition(schema, seen[i], uri);
+    }
+}
+
+static void parse_import_schema(SheetParser* sp, LeptrisElement e) {
+    const char* ns = leptris_element_attribute(e, "namespace");
+    const char* loc = leptris_element_attribute(e, "schema-location");
+    if (loc && !*loc) loc = NULL;
+    /* Inline xs:schema child? */
+    LeptrisElement inline_schema = NULL;
+    for (LeptrisElement c = leptris_element_first_child_any(e); c;
+         c = leptris_element_next_sibling_any(c)) {
+        if (node_is_xsd(c, "schema")) { inline_schema = c; break; }
+    }
+    if (loc && inline_schema) {
+        sp_error(sp,
+                 "XTSE0215: xsl:import-schema has both a schema-location "
+                 "attribute and an inline xs:schema element");
+        return;
+    }
+    if (!loc && !inline_schema) {
+        sp_error(sp,
+                 "XTSE0215: xsl:import-schema requires a schema-location "
+                 "attribute or an inline xs:schema element");
+        return;
+    }
+    char* text = NULL;
+    size_t text_len = 0;
+    if (inline_schema) {
+        schema_bind_inherited_prefixes(inline_schema);
+        text = leptris_element_serialize(inline_schema, NULL);
+        if (!text) {
+            sp_error(sp, "XTSE0215: xsl:import-schema: cannot serialize "
+                         "the inline xs:schema element");
+            return;
+        }
+        text_len = strlen(text);
+    } else {
+        text = import_schema_read(sp, loc, &text_len);
+        if (!text || text_len == 0) {
+            char msg[512];
+            snprintf(msg, sizeof(msg),
+                     "XTSE0215: xsl:import-schema: cannot retrieve "
+                     "schema-location '%s'", loc ? loc : "");
+            sp_error(sp, msg);
+            free(text);
+            return;
+        }
+    }
+    if (text_len == 0) {
+        sp_error(sp, "XTSE0215: xsl:import-schema: empty schema document");
+        free(text);
+        return;
+    }
+    LeptrisStatus xst = LEPTRIS_OK;
+    LeptrisXsdSchema schema = leptris_xsd_compile(text, text_len, &xst);
+    /* Inline serialization returns a leptris_free_string buffer? Both
+     * element_serialize and load_file allocate with malloc; release
+     * through free(). */
+    free(text);
+    if (!schema) {
+        sp_error(sp, "XTSE0215: xsl:import-schema: schema compilation "
+                     "failed");
+        return;
+    }
+    if (sp->opts && (sp->opts->flags & 1u))
+        leptris_xsd_set_processor_dialect(schema, 1);
+    const char* xerr = leptris_xsd_error(schema);
+    if (xst != LEPTRIS_OK || xerr) {
+        char msg[512];
+        snprintf(msg, sizeof(msg),
+                 "XTSE0215: xsl:import-schema: invalid schema: %s",
+                 xerr ? xerr : "schema compilation failed");
+        sp_error(sp, msg);
+        leptris_xsd_free(schema);
+        return;
+    }
+    XsltImportedSchema* is = (XsltImportedSchema*)calloc(1, sizeof(*is));
+    if (!is) {
+        leptris_xsd_free(schema);
+        sp_error(sp, "XTSE0215: xsl:import-schema: out of memory");
+        return;
+    }
+    is->target_ns = (ns && *ns) ? leptris_strdup(ns) : NULL;
+    is->location = loc ? leptris_strdup(loc) : NULL;
+    is->schema = schema;
+    XsltImportedSchema** tail = &sp->sheet->schemas;
+    while (*tail) tail = &(*tail)->next;
+    *tail = is;
+    sp->sheet->schema_count++;
 }
 
 static LeptrisXPathCompiled compile_attr_sp(SheetParser* sp,
@@ -1310,6 +1531,255 @@ static void add_template(SheetParser* sp, LeptrisElement e) {
     sp->sheet->template_count++;
 }
 
+/* ---- xsl:mode declarations (3.0 §10.1) ---------------------------- */
+
+static void mode_decl_free_fields(XsltModeDecl* d) {
+    if (!d) return;
+    free(d->name);
+    d->name = NULL;
+    free(d->use_acc_raw);
+    d->use_acc_raw = NULL;
+    for (size_t i = 0; i < d->use_acc_count; i++)
+        free(d->use_acc_names[i]);
+    free(d->use_acc_names);
+    d->use_acc_names = NULL;
+    d->use_acc_count = 0;
+    d->use_acc_all = 0;
+}
+
+static int mode_parse_yes_no(const char* v, int* out) {
+    if (!v) return 0;
+    if (strcmp(v, "yes") == 0 || strcmp(v, "true") == 0 ||
+        strcmp(v, "1") == 0) { *out = 1; return 1; }
+    if (strcmp(v, "no") == 0 || strcmp(v, "false") == 0 ||
+        strcmp(v, "0") == 0) { *out = 0; return 1; }
+    return 0;
+}
+
+/* "name" token trim/collapse helper for use-accumulators. */
+static char* mode_norm_acc_list(const char* v) {
+    if (!v) return NULL;
+    size_t len = strlen(v);
+    char* out = (char*)malloc(len + 1);
+    if (!out) return NULL;
+    size_t o = 0;
+    int pending_space = 0;
+    for (const char* p = v; *p; p++) {
+        if (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') {
+            if (o > 0) pending_space = 1;
+            continue;
+        }
+        if (pending_space) { out[o++] = ' '; pending_space = 0; }
+        out[o++] = *p;
+    }
+    out[o] = 0;
+    return out;
+}
+
+static int mode_parse_acc_names(XsltModeDecl* d) {
+    if (!d->use_acc_raw) return 1;
+    if (strcmp(d->use_acc_raw, "#all") == 0) { d->use_acc_all = 1; return 1; }
+    char* dup = leptris_strdup(d->use_acc_raw);
+    if (!dup) return 0;
+    char* save = NULL;
+    for (char* tok = xslt_strtok(dup, " ", &save); tok;
+         tok = xslt_strtok(NULL, " ", &save)) {
+        if (strcmp(tok, "#all") == 0) { free(dup); return 0; }
+        char** g = (char**)realloc(d->use_acc_names,
+                                   (d->use_acc_count + 1) * sizeof(char*));
+        if (!g) { free(dup); return 0; }
+        d->use_acc_names = g;
+        d->use_acc_names[d->use_acc_count++] = leptris_strdup(tok);
+    }
+    free(dup);
+    return 1;
+}
+
+/* Merge one attribute value into the existing declaration per §6.6.1:
+ * a higher-precedence declaration (lower import_rank) overrides; the
+ * same precedence conflicts unless the values are equal (XTSE0545). */
+static void mode_merge_int(int* dst, int newval, int sentinel,
+                           int higher, int same, int* conflict) {
+    if (newval == sentinel) return;
+    if (*dst == sentinel || higher) { *dst = newval; return; }
+    if (same && *dst != newval) *conflict = 1;
+}
+
+static void parse_mode_decl(SheetParser* sp, LeptrisElement e) {
+    XsltModeDecl nd;
+    memset(&nd, 0, sizeof(nd));
+    nd.streamable = -1;
+    nd.warning_on_no_match = -1;
+    nd.warning_on_multiple_match = -1;
+    nd.typed = -1;
+    nd.validation = -1;
+    nd.visibility = -1;
+    int bad = 0;
+
+    const char* name = leptris_element_attribute(e, "name");
+    if (name && !*name) name = NULL;
+    nd.name = name ? leptris_strdup(name) : NULL;
+
+    const char* v;
+    if ((v = leptris_element_attribute(e, "streamable")) != NULL) {
+        if (!mode_parse_yes_no(v, &nd.streamable)) bad = 1;
+    }
+    if ((v = leptris_element_attribute(e, "on-no-match")) != NULL) {
+        if (strcmp(v, "deep-copy") == 0) nd.on_no_match = 2;
+        else if (strcmp(v, "shallow-copy") == 0) nd.on_no_match = 3;
+        else if (strcmp(v, "shallow-skip") == 0) nd.on_no_match = 4;
+        else if (strcmp(v, "deep-skip") == 0) nd.on_no_match = 5;
+        else if (strcmp(v, "text-only-copy") == 0) nd.on_no_match = 6;
+        else if (strcmp(v, "fail") == 0) nd.on_no_match = 7;
+        else bad = 1;
+    }
+    if ((v = leptris_element_attribute(e, "on-multiple-match")) != NULL) {
+        if (strcmp(v, "use-last") == 0) nd.on_multiple_match = 1;
+        else if (strcmp(v, "fail") == 0) nd.on_multiple_match = 2;
+        else bad = 1;
+    }
+    if ((v = leptris_element_attribute(e, "warning-on-no-match")) != NULL) {
+        if (!mode_parse_yes_no(v, &nd.warning_on_no_match)) bad = 1;
+    }
+    if ((v = leptris_element_attribute(e, "warning-on-multiple-match")) != NULL) {
+        if (!mode_parse_yes_no(v, &nd.warning_on_multiple_match)) bad = 1;
+    }
+    if ((v = leptris_element_attribute(e, "typed")) != NULL) {
+        if (strcmp(v, "yes") == 0 || strcmp(v, "true") == 0 ||
+            strcmp(v, "1") == 0) nd.typed = 1;
+        else if (strcmp(v, "no") == 0 || strcmp(v, "false") == 0 ||
+                 strcmp(v, "0") == 0) nd.typed = 0;
+        else if (strcmp(v, "strict") == 0) nd.typed = 2;
+        else if (strcmp(v, "lax") == 0) nd.typed = 3;
+        else if (strcmp(v, "unspecified") == 0) nd.typed = 4;
+        else bad = 1;
+    }
+    if ((v = leptris_element_attribute(e, "validation")) != NULL) {
+        if (strcmp(v, "strict") == 0) nd.validation = 0;
+        else if (strcmp(v, "lax") == 0) nd.validation = 1;
+        else if (strcmp(v, "preserve") == 0) nd.validation = 2;
+        else if (strcmp(v, "strip") == 0) nd.validation = 3;
+        else if (strcmp(v, "unspecified") == 0) nd.validation = 4;
+        else bad = 1;
+    }
+    if ((v = leptris_element_attribute(e, "visibility")) != NULL) {
+        if (strcmp(v, "public") == 0) nd.visibility = 0;
+        else if (strcmp(v, "private") == 0) nd.visibility = 1;
+        else if (strcmp(v, "final") == 0) nd.visibility = 2;
+        else if (strcmp(v, "abstract") == 0) nd.visibility = 3;
+        else if (strcmp(v, "hidden") == 0) nd.visibility = 4;
+        else bad = 1;
+    }
+    if ((v = leptris_element_attribute(e, "use-accumulators")) != NULL) {
+        nd.use_acc_raw = mode_norm_acc_list(v);
+        if (!nd.use_acc_raw) bad = 1;
+    }
+    if (!bad && nd.use_acc_raw) {
+        if (!mode_parse_acc_names(&nd)) {
+            /* #all mixed with names, or allocation failure */
+            bad = 1;
+        }
+    }
+    if (bad) {
+        sp->errors = 1;
+        mode_decl_free_fields(&nd);
+        return;
+    }
+
+    XsltModeDecl* d = NULL;
+    for (d = sp->sheet->mode_decls; d; d = d->next) {
+        if ((d->name == NULL && nd.name == NULL) ||
+            (d->name && nd.name && strcmp(d->name, nd.name) == 0))
+            break;
+    }
+    if (!d) {
+        XsltModeDecl* n = (XsltModeDecl*)calloc(1, sizeof(*n));
+        if (!n) {
+            sp->errors = 1;
+            mode_decl_free_fields(&nd);
+            return;
+        }
+        *n = nd;
+        n->import_rank = sp->import_rank;
+        XsltModeDecl** tail = &sp->sheet->mode_decls;
+        while (*tail) tail = &(*tail)->next;
+        *tail = n;
+        return;
+    }
+
+    int higher = sp->import_rank < d->import_rank;
+    int same = sp->import_rank == d->import_rank;
+    int conflict = 0;
+    mode_merge_int(&d->streamable, nd.streamable, -1, higher, same, &conflict);
+    mode_merge_int(&d->on_no_match, nd.on_no_match, 0, higher, same, &conflict);
+    mode_merge_int(&d->on_multiple_match, nd.on_multiple_match, 0, higher, same,
+                   &conflict);
+    mode_merge_int(&d->warning_on_no_match, nd.warning_on_no_match, -1, higher,
+                   same, &conflict);
+    mode_merge_int(&d->warning_on_multiple_match, nd.warning_on_multiple_match,
+                   -1, higher, same, &conflict);
+    mode_merge_int(&d->typed, nd.typed, -1, higher, same, &conflict);
+    mode_merge_int(&d->validation, nd.validation, -1, higher, same, &conflict);
+    mode_merge_int(&d->visibility, nd.visibility, -1, higher, same, &conflict);
+    if (nd.use_acc_raw) {
+        if (!d->use_acc_raw || higher) {
+            free(d->use_acc_raw);
+            d->use_acc_raw = nd.use_acc_raw;
+            nd.use_acc_raw = NULL;
+            for (size_t i = 0; i < d->use_acc_count; i++)
+                free(d->use_acc_names[i]);
+            free(d->use_acc_names);
+            d->use_acc_names = NULL;
+            d->use_acc_count = 0;
+            d->use_acc_all = 0;
+            if (!mode_parse_acc_names(d)) conflict = 1;
+        } else if (same && strcmp(d->use_acc_raw, nd.use_acc_raw) != 0) {
+            conflict = 1;
+        }
+    }
+    if (conflict) {
+        sp->errors = 1;   /* XTSE0545: conflicting xsl:mode declarations */
+    } else if (higher) {
+        d->import_rank = sp->import_rank;
+    }
+    mode_decl_free_fields(&nd);
+}
+
+/* The legacy unnamed-mode mirrors (mode_acc_names/count/all and
+ * mode_on_no_match) are synced from the unnamed XsltModeDecl after
+ * the top-level parse (existing accumulator tests depend on them). */
+static void xslt_sync_mode_mirrors(XsltStylesheet* sheet) {
+    /* #2685: xsl:mode typed="yes"|"strict"|"lax" on any mode
+     * declaration makes the stylesheet schema-aware (the streaming
+     * mode table holds the merged values; the schema-aware mirror
+     * reads the flag). */
+    for (const XsltModeDecl* t = sheet->mode_decls; t; t = t->next)
+        if (t->typed == 1 || t->typed == 2 || t->typed == 3)
+            sheet->mode_typed = 1;
+    const XsltModeDecl* d = NULL;
+    for (const XsltModeDecl* p = sheet->mode_decls; p; p = p->next)
+        if (!p->name) { d = p; break; }
+    if (!d) return;
+    if (d->on_no_match) sheet->mode_on_no_match = d->on_no_match;
+    if (d->use_acc_raw) {
+        for (size_t i = 0; i < sheet->mode_acc_count; i++)
+            free(sheet->mode_acc_names[i]);
+        free(sheet->mode_acc_names);
+        sheet->mode_acc_names = NULL;
+        sheet->mode_acc_count = 0;
+        sheet->mode_acc_all = d->use_acc_all;
+        if (d->use_acc_count) {
+            sheet->mode_acc_names =
+                (char**)calloc(d->use_acc_count, sizeof(char*));
+            if (sheet->mode_acc_names) {
+                for (size_t i = 0; i < d->use_acc_count; i++)
+                    sheet->mode_acc_names[i] = leptris_strdup(d->use_acc_names[i]);
+                sheet->mode_acc_count = d->use_acc_count;
+            }
+        }
+    }
+}
+
 static void parse_top_level(SheetParser* sp, LeptrisElement root) {
     /* EXSLT func pre-scan: the function namespaces are excluded from
      * LRE ns-copy (EXSLT: they never reach the result), and the
@@ -1343,6 +1813,10 @@ static void parse_top_level(SheetParser* sp, LeptrisElement root) {
          n; n = leptris_node_next_sibling(n)) {
         if (leptris_node_get_type(n) != LEPTRIS_NODE_TYPE_ELEMENT) continue;
         LeptrisElement e = (LeptrisElement)n;
+        if (node_is_xsl(e, "import-schema")) {
+            parse_import_schema(sp, e);
+            continue;
+        }
         if (node_is_xsl(e, "import")) {
             const char* href = leptris_element_attribute(e, "href");
             if (href && *href && !chain_has(&sp->chain, href) &&
@@ -1416,15 +1890,38 @@ static void parse_top_level(SheetParser* sp, LeptrisElement root) {
             continue;
         }
         /* xsl:accumulator (3.0 §18.2): declaration + ordered rules.
-         * initial-value/@select attributes only — sequence-constructor
-         * bodies (both attributes and rules) are not compiled yet. */
+         * initial-value and rule values are either an expression
+         * attribute (@initial-value / @select) or a sequence
+         * constructor (§18.2.4) — not both (static error XTSE0010). */
         if (node_is_xsl(e, "accumulator")) {
             const char* an = leptris_element_attribute(e, "name");
-            if (!an || !*an) continue;
+            if (!an || !*an) { sp->errors = 1; continue; }
             XsltAccumulator* a = (XsltAccumulator*)calloc(1, sizeof(*a));
             if (!a) continue;
             a->name = leptris_strdup(an);
             a->initial = compile_attr_sp(sp, e, "initial-value");
+            /* Sequence-constructor content = any non-whitespace text
+             * or element child other than the accumulator-rule
+             * declarations. */
+            int body_present = 0;
+            for (LeptrisNodeRef n = leptris_node_first_child(
+                     leptris_element_as_node(e));
+                 n && !body_present; n = leptris_node_next_sibling(n)) {
+                int ty = leptris_node_get_type(n);
+                if (ty == LEPTRIS_NODE_TYPE_ELEMENT) {
+                    if (node_is_xsl((LeptrisElement)n, "accumulator-rule"))
+                        continue;
+                    body_present = 1;
+                } else if (ty == LEPTRIS_NODE_TYPE_TEXT) {
+                    const char* t = leptris_node_text(n);
+                    for (const char* p = t ? t : ""; *p; p++)
+                        if (*p != ' ' && *p != '\t' && *p != '\n' &&
+                            *p != '\r') { body_present = 1; break; }
+                }
+            }
+            if (a->initial && body_present) sp->errors = 1;
+            if (!a->initial && body_present)
+                a->initial_body = parse_content(sp, e);
             XsltAccRule** tail = &a->rules;
             for (LeptrisElement c = leptris_element_first_child_any(e); c;
                  c = leptris_element_next_sibling_any(c)) {
@@ -1433,8 +1930,28 @@ static void parse_top_level(SheetParser* sp, LeptrisElement root) {
                 if (!r) continue;
                 r->match = compile_attr_sp(sp, c, "match");
                 r->select = compile_attr_sp(sp, c, "select");
+                int rbody = 0;
+                for (LeptrisNodeRef n = leptris_node_first_child(
+                         leptris_element_as_node(c));
+                     n && !rbody; n = leptris_node_next_sibling(n)) {
+                    int ty = leptris_node_get_type(n);
+                    if (ty == LEPTRIS_NODE_TYPE_ELEMENT) {
+                        rbody = 1;
+                    } else if (ty == LEPTRIS_NODE_TYPE_TEXT) {
+                        const char* t = leptris_node_text(n);
+                        for (const char* p = t ? t : ""; *p; p++)
+                            if (*p != ' ' && *p != '\t' && *p != '\n' &&
+                                *p != '\r') { rbody = 1; break; }
+                    }
+                }
+                if (r->select && rbody) sp->errors = 1;
+                if (!r->select && rbody) r->body = parse_content(sp, c);
                 const char* ph = leptris_element_attribute(c, "phase");
-                r->phase_end = ph && strcmp(ph, "end") == 0;
+                if (ph && *ph) {
+                    if (strcmp(ph, "start") == 0) r->phase_end = 0;
+                    else if (strcmp(ph, "end") == 0) r->phase_end = 1;
+                    else sp->errors = 1;
+                }
                 *tail = r;
                 tail = &r->next;
             }
@@ -1443,59 +1960,14 @@ static void parse_top_level(SheetParser* sp, LeptrisElement root) {
             *at = a;
             continue;
         }
-        /* xsl:mode (3.0 §10): only the unnamed mode's
-         * use-accumulators is captured (§18.2.2 applicability gate).
-         * The other attributes (on-no-match, warning/on-no-match,
-         * typed, visibility) land with full xsl:mode support. */
+        /* xsl:mode (3.0 §10.1): named + unnamed mode declarations are
+         * parsed into the sheet's XsltModeDecl table (streamable,
+         * on-no-match, on-multiple-match, warning flags, typed,
+         * validation, visibility, use-accumulators). Repeated
+         * declarations merge per §6.6.1; conflicting values at the
+         * same import precedence are static error XTSE0545. */
         if (node_is_xsl(e, "mode")) {
-            const char* mn = leptris_element_attribute(e, "name");
-            const char* ua = leptris_element_attribute(e, "use-accumulators");
-            if ((!mn || !*mn) && ua && *ua) {
-                if (strcmp(ua, "#all") == 0) {
-                    sp->sheet->mode_acc_all = 1;
-                } else {
-                    char* dup = leptris_strdup(ua);
-                    if (dup) {
-                        char* save = NULL;
-                        for (char* tok = xslt_strtok(dup, " \t\n,", &save);
-                             tok; tok = xslt_strtok(NULL, " \t\n,", &save)) {
-                            char** grown = (char**)realloc(
-                                sp->sheet->mode_acc_names,
-                                (sp->sheet->mode_acc_count + 1) *
-                                    sizeof(char*));
-                            if (!grown) break;
-                            sp->sheet->mode_acc_names = grown;
-                            sp->sheet->mode_acc_names[
-                                sp->sheet->mode_acc_count++] =
-                                leptris_strdup(tok);
-                        }
-                        free(dup);
-                    }
-                }
-            }
-            /* §6.7 on-no-match for the unnamed mode: 1 unspecified
-             * (runtime resolves by version — 3.0 default is
-             * shallow-copy, 1.0 keeps the text built-in), 2
-             * deep-copy, 3 shallow-copy, 4 shallow-skip, 5
-             * deep-skip, 6 text-only-copy, 7 fail. */
-            if (!mn || !*mn) {
-                const char* onm =
-                    leptris_element_attribute(e, "on-no-match");
-                if (onm && *onm) {
-                    if (strcmp(onm, "deep-copy") == 0)
-                        sp->sheet->mode_on_no_match = 2;
-                    else if (strcmp(onm, "shallow-copy") == 0)
-                        sp->sheet->mode_on_no_match = 3;
-                    else if (strcmp(onm, "shallow-skip") == 0)
-                        sp->sheet->mode_on_no_match = 4;
-                    else if (strcmp(onm, "deep-skip") == 0)
-                        sp->sheet->mode_on_no_match = 5;
-                    else if (strcmp(onm, "text-only-copy") == 0)
-                        sp->sheet->mode_on_no_match = 6;
-                    else if (strcmp(onm, "fail") == 0)
-                        sp->sheet->mode_on_no_match = 7;
-                }
-            }
+            parse_mode_decl(sp, e);
             continue;
         }
         /* xsl:global-context-item (3.0 §10): the transform always
@@ -2205,9 +2677,47 @@ const XsltModeBucket* xslt_sheet_mode(const XsltStylesheet* sheet,
     return NULL;
 }
 
+const XsltModeDecl* xslt_sheet_mode_decl(const XsltStylesheet* sheet,
+                                         const char* mode) {
+    if (!sheet) return NULL;
+    if (mode && !*mode) mode = NULL;
+    for (const XsltModeDecl* d = sheet->mode_decls; d; d = d->next)
+        if ((d->name == NULL && mode == NULL) ||
+            (d->name && mode && strcmp(d->name, mode) == 0))
+            return d;
+    return NULL;
+}
+
+int xslt_sheet_on_no_match(const XsltStylesheet* sheet, const char* mode) {
+    if (!sheet) return 0;
+    const XsltModeDecl* d = xslt_sheet_mode_decl(sheet, mode);
+    if (d && d->on_no_match) return d->on_no_match;
+    /* The unnamed mode's legacy mirror (unspecified or 1.0 sheet). */
+    if (!mode || !*mode) return sheet->mode_on_no_match;
+    return 0;
+}
+
+int xslt_sheet_on_multiple_match(const XsltStylesheet* sheet,
+                                 const char* mode) {
+    const XsltModeDecl* d = xslt_sheet_mode_decl(sheet, mode);
+    return d ? d->on_multiple_match : 0;
+}
+
+int xslt_sheet_mode_streamable(const XsltStylesheet* sheet,
+                               const char* mode) {
+    const XsltModeDecl* d = xslt_sheet_mode_decl(sheet, mode);
+    return d && d->streamable == 1;
+}
+
 void xslt_stylesheet_free(XsltStylesheet* sheet) {
     if (!sheet) return;
     free(sheet->named_slot);
+    while (sheet->mode_decls) {
+        XsltModeDecl* md = sheet->mode_decls;
+        sheet->mode_decls = md->next;
+        mode_decl_free_fields(md);
+        free(md);
+    }
     for (size_t i = 0; i < sheet->mode_count; i++) {
         if (sheet->modes[i].keys) {
             for (size_t k = 0; k < sheet->modes[i].keycap; k++)
@@ -2248,11 +2758,21 @@ void xslt_stylesheet_free(XsltStylesheet* sheet) {
             a->rules = r->next;
             if (r->match) leptris_xpath_compiled_free(r->match);
             if (r->select) leptris_xpath_compiled_free(r->select);
+            if (r->body) free_instr_list(r->body);
             free(r);
         }
         if (a->initial) leptris_xpath_compiled_free(a->initial);
+        if (a->initial_body) free_instr_list(a->initial_body);
         free((void*)a->name);
         free(a);
+    }
+    while (sheet->schemas) {
+        XsltImportedSchema* is = sheet->schemas;
+        sheet->schemas = is->next;
+        free(is->target_ns);
+        free(is->location);
+        if (is->schema) leptris_xsd_free(is->schema);
+        free(is);
     }
     if (sheet->mode_acc_names) {
         for (size_t i = 0; i < sheet->mode_acc_count; i++)
@@ -2423,6 +2943,12 @@ XsltStylesheet* xslt_stylesheet_parse(LeptrisDocument doc) {
 
 XsltStylesheet* xslt_stylesheet_parse_root(LeptrisDocument doc,
                                            LeptrisElement root) {
+    return xslt_stylesheet_parse_root_ex(doc, root, NULL);
+}
+
+XsltStylesheet* xslt_stylesheet_parse_root_ex(
+    LeptrisDocument doc, LeptrisElement root,
+    const LeptrisXsltCompileOptions* opts) {
     if (!doc || !root) return NULL;
     if (!node_is_xsl(root, "stylesheet") && !node_is_xsl(root, "transform")) {
         return NULL;
@@ -2433,7 +2959,9 @@ XsltStylesheet* xslt_stylesheet_parse_root(LeptrisDocument doc,
     sheet->out_standalone = -1;
     sheet->out_indent = -1;
     SheetParser sp;
+    memset(&sp, 0, sizeof(sp));
     sp.doc = doc; sp.sheet = sheet; sp.import_rank = 0; sp.errors = 0;
+    sp.opts = opts;
     sp.chain.paths = NULL; sp.chain.len = 0; sp.chain.cap = 0;
     /* §2.5: a version other than 1.0 enables forwards-compatible
      * processing (unknown top-level elements ignored; unknown
@@ -2508,9 +3036,12 @@ XsltStylesheet* xslt_stylesheet_parse_root(LeptrisDocument doc,
     while (sp.chain.len) chain_pop(&sp.chain);
     free(sp.chain.paths);
     if (sp.errors) {
+        if (sp.err[0])
+            leptris_set_error(LEPTRIS_ERROR_PARSE_FAILED, sp.err);
         xslt_stylesheet_free(sheet);
         return NULL;
     }
+    xslt_sync_mode_mirrors(sheet);
     xslt_sheet_build_dispatch(sheet);
 
     /* #682 parity gate: admit only the result shapes the stream

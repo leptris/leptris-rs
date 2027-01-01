@@ -392,6 +392,37 @@ typedef struct xslt_mode_bucket {
     size_t npkeys, pkeycap;
 } XsltModeBucket;
 
+/* xsl:mode declaration (XSLT 3.0 §10.1), one entry per declared mode:
+ * name NULL = the unnamed mode. Repeated xsl:mode declarations for the
+ * same mode merge per §6.6.1 (attributes not specified are taken from
+ * the other declaration; conflicting values at the same import
+ * precedence are static error XTSE0545; a higher-precedence
+ * declaration wins). Every int field uses -1 (or 0 for the enums whose
+ * zero value is "unspecified") as "not declared". */
+typedef struct xslt_mode_decl {
+    char* name;                 /* owned; NULL = unnamed mode */
+    int streamable;             /* -1 unset, 0 no, 1 yes */
+    int on_no_match;            /* 0 unset; 2..7 (see mode_on_no_match) */
+    int on_multiple_match;      /* 0 unset, 1 use-last, 2 fail */
+    int warning_on_no_match;    /* -1 unset, 0 no, 1 yes */
+    int warning_on_multiple_match; /* -1 unset, 0 no, 1 yes */
+    int typed;                  /* -1 unset; 0 no, 1 yes, 2 strict,
+                                   3 lax, 4 unspecified */
+    int validation;             /* -1 unset; 0 strict, 1 lax, 2 preserve,
+                                   3 strip, 4 unspecified */
+    int visibility;             /* -1 unset; 0 public, 1 private,
+                                   2 final, 3 abstract, 4 hidden */
+    int import_rank;            /* import precedence of the winning
+                                   declaration (0 = principal sheet) */
+    /* use-accumulators (§18.2.2): "#all" or a QName list (raw string
+     * kept for conflict comparison + parsed list for lookup). */
+    char* use_acc_raw;          /* owned; NULL = not declared */
+    char** use_acc_names;       /* owned names (non-#all) */
+    size_t use_acc_count;
+    int use_acc_all;
+    struct xslt_mode_decl* next;
+} XsltModeDecl;
+
 /* EXSLT func:function (http://exslt.org/functions): a stylesheet-
  * defined extension function callable from XPath. Registered in the
  * per-eval bridge registry under its raw qname; the body runs with
@@ -424,6 +455,9 @@ typedef struct xslt_keydef {
 typedef struct xslt_acc_rule {
     LeptrisXPathCompiled match;
     LeptrisXPathCompiled select;    /* NULL = empty sequence */
+    XsltInstr* body;                /* sequence-constructor form
+                                       (select and body are mutually
+                                       exclusive; §18.2.4) */
     int phase_end;                  /* 0 = "start" (default), 1 = "end" */
     struct xslt_acc_rule* next;
 } XsltAccRule;
@@ -431,6 +465,8 @@ typedef struct xslt_acc_rule {
 typedef struct xslt_accumulator {
     const char* name;
     LeptrisXPathCompiled initial;   /* NULL = empty sequence */
+    XsltInstr* initial_body;        /* sequence-constructor form of
+                                       initial-value (§18.2) */
     XsltAccRule* rules;
     struct xslt_accumulator* next;
 } XsltAccumulator;
@@ -453,6 +489,15 @@ typedef struct {
     size_t count;
 } XsltCharMap;
 
+/* xsl:import-schema (3.0 §3.11, leptris#2685): one imported schema
+ * compiled with the XSD engine at stylesheet compile time. */
+typedef struct xslt_imported_schema {
+    char* target_ns;            /* @namespace, NULL = no namespace */
+    char* location;             /* @schema-location, NULL = inline */
+    LeptrisXsdSchema schema;    /* compiled by the XSD engine */
+    struct xslt_imported_schema* next;
+} XsltImportedSchema;
+
 struct xslt_styles {
     /* Templates in source order; selection sorts by (import_rank,
      * priority, order) at apply time per §5.4/5.5. */
@@ -471,12 +516,26 @@ struct xslt_styles {
     struct xslt_mode_bucket* modes;
     size_t mode_count;
 
+    /* xsl:mode declarations (3.0 §10.1), named + unnamed. The legacy
+     * mode_acc_names/mode_acc_all/mode_on_no_match fields below stay
+     * as a mirror of the unnamed mode's declaration. */
+    XsltModeDecl* mode_decls;
+
     /* Named template lookup: linear over the same array (stylesheets
      * rarely have many named templates; revisit at scale). */
     XsltKeyDef* keys;
 
     /* xsl:accumulator declarations (3.0 §18.2). */
     XsltAccumulator* accs;
+
+    /* xsl:import-schema declarations (3.0 §3.11, #2685): schemas
+     * compiled with the XSD engine at stylesheet compile time. */
+    XsltImportedSchema* schemas;
+    size_t schema_count;
+
+    /* xsl:mode typed="yes" (§10, #2685): the source document is
+     * validated against the imported schema set at transform start. */
+    int mode_typed;
 
     /* xsl:mode use-accumulators of the UNNAMED mode (3.0 §18.2.2
      * applicability gate): accumulator names applicable to the
@@ -578,9 +637,42 @@ struct xslt_styles {
      * media-type (advisory). */
     int out_standalone;
     const char* out_media_type;
+
+    /* XSLT-scoped extension function registry (#2686): a BORROWED
+     * pointer to the LeptrisXslt wrapper's XsltHostFns (owned by the
+     * wrapper, freed by leptris_xslt_free). NULL for stylesheets
+     * parsed outside leptris_xslt_parse (internal callers). */
+    void* host_fns;
 };
 
 typedef struct xslt_styles XsltStylesheet;
+
+/* ---- XSLT-scoped extension function registry (#2686) ----
+ * One registration on a compiled stylesheet handle: callable by
+ * namespace URI + local name from every expression evaluated while a
+ * transform of that handle is in flight. Entries are owned by the
+ * wrapper (LeptrisXslt) and immutable while transforms run; `order` is
+ * the slot index into each XsltExec's per-transform state array. */
+typedef struct xslt_host_fn {
+    char* ns_uri;                  /* owned; "" = no namespace */
+    char* name;                    /* owned local name */
+    int min_args;
+    int max_args;                  /* -1 = unlimited */
+    LeptrisXsltFnCallback callback;
+    void* user_data;
+    LeptrisXsltFnFreeUserData free_user_data;
+    LeptrisXsltFnInitState init_state;
+    LeptrisXsltFnFreeState free_state;
+    size_t order;
+    struct xslt_host_fn* next;
+} XsltHostFn;
+
+typedef struct xslt_host_fns {
+    XsltHostFn* head;
+    size_t count;
+} XsltHostFns;
+
+void xslt_host_fns_free(XsltHostFns* reg);
 
 /* xslt_exec.c — §16.1 character-map substitution on a serialized
  * result string (NULL when no active map matches). Used by the
@@ -802,6 +894,18 @@ typedef struct xslt_exec {
      * wrong append. */
     LeptrisElement last_append_parent;
     LeptrisNodeRef last_append_child;
+
+    /* XSLT-scoped extension functions (#2686): per-APPLY state slots,
+     * one per registration on the stylesheet (xslt_host_states_init
+     * fills them at transform start, xslt_host_states_free releases
+     * them at exec free). A slot holds init_state(user_data) when the
+     * registration installed an init_state hook, else the
+     * registration's user_data. */
+    void** host_states;
+    size_t host_state_count;
+    /* #2685: schema-aware type annotations of the source document
+     * (xslt_types.c); NULL outside schema-aware transforms. */
+    struct xslt_type_map* types;
 } XsltExec;
 
 /* xslt_exec.c — public transform entry. xslt_transform_doc_params
@@ -828,6 +932,18 @@ XsltTemplate* xslt_sheet_named(const XsltStylesheet* sheet,
                                const char* name);
 const XsltModeBucket* xslt_sheet_mode(const XsltStylesheet* sheet,
                                       const char* mode);
+/* xsl:mode declaration lookup (named or NULL/"" = unnamed mode). */
+const XsltModeDecl* xslt_sheet_mode_decl(const XsltStylesheet* sheet,
+                                         const char* mode);
+/* Effective §6.7 on-no-match for a mode: the declaration's value, or
+ * the unnamed mirror, or 0 (unspecified — runtime resolves). */
+int xslt_sheet_on_no_match(const XsltStylesheet* sheet, const char* mode);
+/* Effective on-multiple-match: 0 unspecified, 1 use-last, 2 fail. */
+int xslt_sheet_on_multiple_match(const XsltStylesheet* sheet,
+                                 const char* mode);
+/* 1 when the mode is declared streamable="yes". */
+int xslt_sheet_mode_streamable(const XsltStylesheet* sheet,
+                               const char* mode);
 const XsltNameKey* xslt_bucket_name_key(const XsltModeBucket* b,
                                         const char* name);
 const struct xslt_pkey* xslt_bucket_pred_key(const XsltModeBucket* b,
@@ -836,7 +952,23 @@ const struct xslt_pkey* xslt_bucket_pred_key(const XsltModeBucket* b,
                                              const char* val);
 XsltStylesheet* xslt_stylesheet_parse_root(LeptrisDocument doc,
                                            LeptrisElement root);
+/* #2685: compile with options (xsl:import-schema resolution). opts may
+ * be NULL (identical to xslt_stylesheet_parse_root). */
+XsltStylesheet* xslt_stylesheet_parse_root_ex(
+    LeptrisDocument doc, LeptrisElement root,
+    const LeptrisXsltCompileOptions* opts);
 void xslt_stylesheet_free(XsltStylesheet* sheet);
+
+/* xslt_types.c — schema-aware type annotations (#2685). */
+typedef struct xslt_type_map XsltTypeMap;
+XsltTypeMap* xslt_type_map_new(void);
+void xslt_type_map_free(XsltTypeMap* m);
+void xslt_type_map_set(XsltTypeMap* m, const void* node,
+                       const char* type_name);
+const XsltImportedSchema* xslt_schema_for_doc(const XsltStylesheet* sheet,
+                                              LeptrisDocument doc);
+int xslt_annotate_source(const XsltStylesheet* sheet, LeptrisDocument doc,
+                         XsltTypeMap* map);
 
 /* xslt_pattern.c — pattern matching (§5.2). ns carries the owning
  * template's in-scope bindings so prefixed name tests resolve by
@@ -885,6 +1017,13 @@ int xslt_exec_instrs(XsltExec* ex, const XsltInstr* list,
 struct leptris_xpath_result* xslt_eval(XsltExec* ex,
                                        LeptrisXPathCompiled c,
                                        LeptrisElement node);
+/* xslt_exec.c — evaluate an xsl:sequence-constructor body (an
+ * xsl:accumulator / xsl:accumulator-rule content form, §18.2): a lone
+ * xsl:sequence/@select (or atomic-producing instruction) yields its
+ * value sequence directly; any other constructor captures an RTF
+ * document (same value model as the content form of xsl:variable). */
+struct leptris_xpath_result* xslt_eval_constructor(
+    XsltExec* ex, const XsltInstr* body, LeptrisElement node);
 void xslt_push_var(XsltExec* ex, const char* name,
                    struct leptris_xpath_result* v);
 void xslt_pop_var(XsltExec* ex, const char* name);
@@ -907,6 +1046,10 @@ void xslt_docs_free(XsltExec* ex);
 void xslt_ufn_free(XsltExec* ex);
 void xslt_gids_free(XsltExec* ex);
 
+/* xslt_functions.c — XSLT-scoped extension functions (#2686). */
+void xslt_host_states_init(XsltExec* ex);
+void xslt_host_states_free(XsltExec* ex);
+
 /* format-number(§12.3) — shared by the bridge; returns an OWNED
  * string. df_name NULL/"" selects the default decimal-format. */
 struct leptris_xpath_ns_map;
@@ -919,5 +1062,13 @@ char* xslt_format_number(const XsltStylesheet* sheet, double value,
  * (§7.1.4 — later sets and explicit attrs win). */
 void xslt_apply_attr_sets(XsltExec* ex, const XsltInstr* in,
                           LeptrisElement target, LeptrisElement node);
+
+/* xslt_grounded.c — XSLT 3.0 §19.2/§19.8 streamability (grounded
+ * expression) static check for templates in streamable modes
+ * (#2684). Runs at the end of stylesheet compilation when a mode is
+ * declared streamable="yes"; returns 0 when the stylesheet passes,
+ * -1 (with an "XTSE3430: ..." message in errbuf) otherwise. */
+int xslt_grounded_check(const XsltStylesheet* sheet, LeptrisDocument doc,
+                        LeptrisElement root, char* errbuf, size_t errcap);
 
 #endif /* LEPTRIS_XSLT_INTERNAL_H */

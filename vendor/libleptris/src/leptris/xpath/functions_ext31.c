@@ -190,6 +190,38 @@ static unsigned char avg_kind_of(const char* content, int is_text) {
     return AVG_KIND_NON;
 }
 
+/* #2685: annotate an atomized node value with its schema type mark
+ * (schema-aware XSLT): a typed element's data() item rides the same
+ * \x03<mark> carrier the constructors use, so `instance of` / casts /
+ * comparisons see the assessed type. Unannotated nodes and non-
+ * schema-aware transforms are unchanged (doc_types NULL). */
+static char* typed_node_atom(XPathContext* ctx, void* nd, char* plain) {
+    if (!ctx || !ctx->doc_types || !nd || !plain) return plain;
+    const char* ty = xslt_type_map_lookup(ctx->doc_types, nd);
+    if (!ty) return plain;
+    char mark = xpath_atomic_mark_for_type(ty);
+    if (!mark) return plain;
+    if (mark == 'B') {
+        /* xs:boolean lexical 1/0 → the canonical true/false the
+         * \x03B carrier spells. */
+        if (strcmp(plain, "1") == 0) {
+            free(plain);
+            plain = leptris_strdup("true");
+        } else if (strcmp(plain, "0") == 0) {
+            free(plain);
+            plain = leptris_strdup("false");
+        }
+    }
+    size_t n = strlen(plain);
+    char* out = (char*)malloc(n + 3);
+    if (!out) return plain;
+    out[0] = '\x03';
+    out[1] = mark;
+    memcpy(out + 2, plain, n + 1);
+    free(plain);
+    return out;
+}
+
 static char** collect_items(XPathContext* ctx, XPathASTNode** args,
                             size_t n, size_t i, size_t* out_n,
                             int* out_all_float, int atomize,
@@ -275,6 +307,8 @@ static char** collect_items(XPathContext* ctx, XPathASTNode** args,
                 ? avg_kind_of(mc, 1)
                 : AVG_KIND_NON;
             char* t = get_node_text(nd);
+            if (atomize)
+                t = typed_node_atom(ctx, nd, t ? t : leptris_strdup(""));
             items[cnt++] = t ? t : leptris_strdup("");
         }
     } else {
@@ -7203,6 +7237,67 @@ int xpath_array_members_of(const char* content, char*** out, size_t* out_n) {
     *out = flat;
     *out_n = fn_;
     return 1;
+}
+
+/* XSLT value-of / string conversion of an array carrier: members
+ * flattened into one space-separated string (array:for-each([10,20],
+ * function($n){$n+1}) displays "11 21"). Typed 2-byte marks strip;
+ * node pointer carriers contribute their string value; nested
+ * sequence-valued entries expand. Returns a malloc'd string, or NULL
+ * when content is not an array carrier. */
+static void array_str_append(char** out, size_t* len, size_t* cap,
+                             const char* item) {
+    if (!item) return;
+    const char* s = item;
+    char* owned = NULL;
+    if (s[0] == '\x03' && s[1] == 'P') {
+        void* nd = xpath_carrier_node_of(s);
+        owned = nd ? get_node_text(nd) : NULL;
+        s = owned;
+    } else if (s[0] == '\x05') {
+        char** its = NULL;
+        size_t n = 0;
+        if (xpath_map_seq_items(s, &its, &n)) {
+            for (size_t i = 0; i < n; i++)
+                array_str_append(out, len, cap, its[i]);
+            for (size_t i = 0; i < n; i++) free(its[i]);
+            free(its);
+            return;
+        }
+    } else if (s[0] == '\x03' && s[1] && !xpath_carrier_is_agg(s) &&
+               strncmp(s, "\x03SEQ", 4) != 0 && s[1] != 'P') {
+        s += 2;
+    }
+    if (s) {
+        size_t sl = strlen(s);
+        if (*len + sl + 2 > *cap) {
+            size_t nc = *cap ? *cap : 64;
+            while (nc < *len + sl + 2) nc *= 2;
+            char* g = (char*)realloc(*out, nc);
+            if (!g) { free(owned); return; }
+            *out = g;
+            *cap = nc;
+        }
+        if (*len) (*out)[(*len)++] = ' ';
+        memcpy(*out + *len, s, sl);
+        *len += sl;
+        (*out)[*len] = '\0';
+    }
+    free(owned);
+}
+
+char* xpath_array_string_value(const char* content) {
+    char** mem = NULL;
+    size_t mn = 0;
+    if (!content || !xpath_carrier_is_array(content)) return NULL;
+    if (!xpath_array_members_of(content, &mem, &mn)) return NULL;
+    char* out = NULL;
+    size_t len = 0, cap = 0;
+    for (size_t i = 0; i < mn; i++)
+        array_str_append(&out, &len, &cap, mem[i]);
+    for (size_t i = 0; i < mn; i++) free(mem[i]);
+    free(mem);
+    return out ? out : leptris_strdup("");
 }
 
 /* Members of a SEQUENCE carrier ("\x03SEQ" + the same "\x02"k"\x01"v

@@ -17,6 +17,8 @@
 #include "../xpath/xpath_internal.h"  /* xpath_ast_cache_owner_* (#682 Phase 2) */
 #include "../dom/cdata.h"
 #include "../dom/element_index.h"  /* index_invalidate: append parity */
+#include "../xpath/xpath_carrier.h"  /* array-carrier string display (#2612) */
+char* xpath_array_string_value(const char* content);
 
 /* Result-tree appends: the exec already holds the owning document
  * (ex->result — swapped in sync during RTF capture), so append via
@@ -1281,6 +1283,19 @@ static int op_text(XsltExec* ex, const XsltInstr* in, LeptrisElement node) {
     return 0;
 }
 
+/* Text of one sequence item for value-of display: an array-carrier
+ * text node (array:for-each / array:filter results, #2612) displays
+ * its members flattened and space-joined ("11 21"), not the raw
+ * \x03LST encoding. */
+static char* value_of_item_text(void* node) {
+    char* t = get_node_text(node);
+    if (t && t[0] == '\x03' && xpath_carrier_is_array(t)) {
+        char* fl = xpath_array_string_value(t);
+        if (fl) { free(t); return fl; }
+    }
+    return t;
+}
+
 /* value-of display semantics: an item sequence (for/range/sequence)
  * joins members with the default separator " "; a 2.0+ stylesheet
  * selects a sequence from ANY expression — every item prints. A 1.0
@@ -1293,7 +1308,7 @@ static char* value_of_string(XsltExec* ex,
         XPathNodeSet* ns = r->value.nodeset_value;
         size_t total = 1;   /* NUL; + separators below */
         for (size_t i = 0; i < ns->count; i++) {
-            char* t = get_node_text(ns->nodes[i]);
+            char* t = value_of_item_text(ns->nodes[i]);
             if (t) { total += strlen(t); free(t); }
             if (i + 1 < ns->count) total += 1;   /* " " */
         }
@@ -1301,7 +1316,7 @@ static char* value_of_string(XsltExec* ex,
         if (sv) {
             char* w = sv;
             for (size_t i = 0; i < ns->count; i++) {
-                char* t = get_node_text(ns->nodes[i]);
+                char* t = value_of_item_text(ns->nodes[i]);
                 if (t) { size_t l = strlen(t); memcpy(w, t, l); w += l; free(t); }
                 if (i + 1 < ns->count) *w++ = ' ';
             }
@@ -3189,6 +3204,54 @@ static struct leptris_xpath_result* xslt_capture_content(
     return v;
 }
 
+/* #2684: evaluate an xsl:sequence-constructor body (the content form
+ * of xsl:accumulator / xsl:accumulator-rule, §18.2.4). A lone
+ * select-bearing instruction yields its value SEQUENCE (xsl:sequence
+ * is the way to return an atomic value from an accumulator body;
+ * xsl:value-of yields the string of its select); any other constructor
+ * captures an RTF document, the same value model as the content form
+ * of xsl:variable. */
+struct leptris_xpath_result* xslt_eval_constructor(
+        XsltExec* ex, const XsltInstr* body, LeptrisElement node) {
+    if (!ex) return NULL;
+    /* Skip no-op placeholder instructions (the UNKNOWN_XSL containers
+     * the accumulator element's sibling xsl:accumulator-rule children
+     * compile to inside the initial-value constructor). */
+    const XsltInstr* only = NULL;
+    int meaningful = 0;
+    for (const XsltInstr* b = body; b; b = b->next) {
+        if (b->kind == XSLT_INSTR_UNKNOWN_XSL && !b->child) continue;
+        only = b;
+        meaningful++;
+    }
+    if (!meaningful) {
+        struct leptris_xpath_result* r =
+            xpath_result_new(XPATH_RESULT_NODESET);
+        if (!r) return NULL;
+        r->value.nodeset_value = xpath_nodeset_new();
+        if (!r->value.nodeset_value) { xpath_result_free(r); return NULL; }
+        return r;
+    }
+    if (meaningful == 1 && only) {
+        if (only->kind == XSLT_INSTR_SEQUENCE && only->select)
+            return xslt_eval(ex, only->select, node);
+        if (only->kind == XSLT_INSTR_VALUE_OF && only->select) {
+            struct leptris_xpath_result* sv =
+                xslt_eval(ex, only->select, node);
+            if (!sv) return NULL;
+            char* s = leptris_xpath_result_string(sv);
+            leptris_xpath_result_free(sv);
+            struct leptris_xpath_result* r =
+                xpath_result_new(XPATH_RESULT_STRING);
+            if (!r) { free(s); return NULL; }
+            r->value.string_value = s ? s : leptris_strdup("");
+            if (!r->value.string_value) { xpath_result_free(r); return NULL; }
+            return r;
+        }
+    }
+    return xslt_capture_content(ex, body, node);
+}
+
 static int xslt_invoke_template(XsltExec* ex, const XsltTemplate* t,
                                 LeptrisElement node,
                                 const XsltInstr* with_params);
@@ -3359,11 +3422,12 @@ static int pattern_matches_nodekind(const XsltPattern* p,
  * position predicates included. The old kind-only shortcut made
  * match="text()[2]" fire for every text node (libxslt bug-182). */
 static const XsltTemplate* xslt_select_template(
-        const XsltExec* ex, LeptrisElement node, const char* mode,
+        XsltExec* ex, LeptrisElement node, const char* mode,
         int min_rank) {
     const XsltTemplate* best = NULL;
     double best_pri = 0;
     size_t best_order = 0;
+    int best_tie = 0;
     /* Mode bucket (#682): same candidates in the same sheet order,
      * without the per-template mode comparison the full-list scan
      * paid on every dispatch. */
@@ -3447,8 +3511,32 @@ static const XsltTemplate* xslt_select_template(
             wins = t->import_rank < best->import_rank;
         else if (pri != best_pri) wins = pri > best_pri;
         else wins = order >= best_order;   /* tie: last declared */
-        if (wins) { best = t; best_pri = pri; best_order = order; }
+        if (wins) {
+            /* §6.6 conflict resolution: two rules tying on import
+             * precedence and priority are ambiguous — use-last by
+             * default, XTDE0540 when the mode declares
+             * on-multiple-match="fail". */
+            if (best && t->import_rank == best->import_rank &&
+                pri == best_pri)
+                best_tie = 1;
+            else
+                best_tie = 0;
+            best = t; best_pri = pri; best_order = order;
+        }
     }
+    }
+    if (best && best_tie &&
+        xslt_sheet_on_multiple_match(ex->sheet, mode) == 2) {
+        ex->eval_error = 1;
+        if (mode && *mode)
+            snprintf(ex->error, sizeof(ex->error),
+                     "XTDE0540: ambiguous rule match in mode '%s' "
+                     "(on-multiple-match=fail)", mode);
+        else
+            snprintf(ex->error, sizeof(ex->error),
+                     "XTDE0540: ambiguous rule match in the unnamed mode "
+                     "(on-multiple-match=fail)");
+        return NULL;
     }
     return best;
 }
@@ -3675,15 +3763,13 @@ static int xslt_invoke_template(XsltExec* ex, const XsltTemplate* t,
 static int op_apply_templates(XsltExec* ex, const XsltInstr* in,
                               LeptrisElement node);
 
-/* §6.7 on-no-match of the unnamed mode, for a node NO template
- * matched. Returns -1 to defer to the legacy 1.0 built-in walk
- * (unspecified 1.0 sheets and text-only-copy — the existing
- * behavior); otherwise the walker rc. Only the unnamed mode has a
- * captured declaration (named modes are not parsed yet). */
+/* §6.7 on-no-match of the effective mode (named or unnamed), for a
+ * node NO template matched. Returns -1 to defer to the legacy 1.0
+ * built-in walk (unspecified 1.0 sheets and text-only-copy — the
+ * existing behavior); otherwise the walker rc. */
 static int builtin_no_match(XsltExec* ex, const char* mode,
                             LeptrisElement node) {
-    if (mode && *mode) return -1;
-    int v = ex->sheet->mode_on_no_match;
+    int v = xslt_sheet_on_no_match(ex->sheet, mode);
     if (!v) {
         if (ex->sheet->version_major >= 3) v = 3;   /* shallow-copy */
         else return -1;   /* 1.0: the text built-ins */
@@ -3696,10 +3782,16 @@ static int builtin_no_match(XsltExec* ex, const char* mode,
                     LEPTRIS_NODE_TYPE_ELEMENT
                 ? leptris_element_get_name(node) : "node";
         ex->eval_error = 1;
-        snprintf(ex->error, sizeof(ex->error),
-                 "XTDE0500: no template rule matches %s in the "
-                 "unnamed mode (on-no-match=fail)",
-                 nn ? nn : "node");
+        if (mode && *mode)
+            snprintf(ex->error, sizeof(ex->error),
+                     "XTDE0500: no template rule matches %s in mode "
+                     "'%s' (on-no-match=fail)",
+                     nn ? nn : "node", mode);
+        else
+            snprintf(ex->error, sizeof(ex->error),
+                     "XTDE0500: no template rule matches %s in the "
+                     "unnamed mode (on-no-match=fail)",
+                     nn ? nn : "node");
         return 1;
     }
     if (leptris_node_get_type((LeptrisNodeRef)node) !=
@@ -5116,6 +5208,7 @@ static void register_ops(void) {
 
 void xslt_exec_free(XsltExec* ex) {
     if (!ex) return;
+    xslt_host_states_free(ex);
     if (ex->sbuf) { buffer_free(ex->sbuf); ex->sbuf = NULL; }
     xslt_keys_free(ex);
     xslt_accs_free(ex);
@@ -5125,6 +5218,7 @@ void xslt_exec_free(XsltExec* ex) {
     xslt_gids_free(ex);
     xslt_avt_free(ex);
     xslt_compiled_cache_free(ex);
+    if (ex->types) { xslt_type_map_free(ex->types); ex->types = NULL; }
     if (ex->fn_result) leptris_xpath_result_free(ex->fn_result);
     while (ex->vars) xslt_pop_var(ex, NULL);
     if (ex->caller_param_names) {
@@ -5172,6 +5266,9 @@ static XsltExec* transform_doc_ex(const XsltStylesheet* sheet,
     ex->source = source;
     ex->current_pos = 1;   /* §12.4: position() default context position */
     ex->current_size = 1;  /* last() default context size */
+    /* XSLT-scoped extension functions (#2686): per-apply state slots
+     * for the stylesheet's host-function registrations. */
+    xslt_host_states_init(ex);
     ex->result = leptris_document_create();
     if (!ex->result) { xslt_exec_free(ex); return NULL; }
     if (allow_stream && sheet->can_stream) {
@@ -5204,6 +5301,15 @@ static XsltExec* transform_doc_ex(const XsltStylesheet* sheet,
     leptris_dtd_apply_attribute_defaults((struct leptris_document*)source);
 
     strip_source_whitespace(ex);
+
+    /* #2685: schema-aware processing — validate the source against
+     * the imported schema and record element-type annotations for
+     * typed atomization (fn:data / instance of). Annotations live on
+     * the exec; untyped nodes stay untyped when validation misses. */
+    if (sheet->schemas) {
+        ex->types = xslt_type_map_new();
+        if (ex->types) xslt_annotate_source(sheet, source, ex->types);
+    }
 
     /* Globals — each with its DECLARING element's namespace
      * context (included sheets bind their own prefixes, bug-36-).
