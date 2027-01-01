@@ -37,10 +37,13 @@ mod guards;
 pub mod diff;
 pub mod plan;
 pub mod schematron;
+pub mod writer;
 pub mod xquery;
 pub mod xsd;
 pub mod xslt;
 pub mod xslt30;
+
+pub use writer::{XmlWriter, XmlWriterOptions};
 
 // #1900: the wasm-bindgen face (wasm32 + `wasm` feature only —
 // native targets keep the dynamic-link Document API).
