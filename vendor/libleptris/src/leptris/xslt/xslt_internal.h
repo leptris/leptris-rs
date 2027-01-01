@@ -101,6 +101,10 @@ typedef enum {
                                      by the enclosing result element —
                                      content runs only when the
                                      element's content came back empty */
+    XSLT_INSTR_VALIDATE,          /* xsl:validate (#2692): validate
+                                     element/attribute operands against
+                                     the imported schema set and emit
+                                     annotated copies */
     XSLT_INSTR_UNKNOWN_XSL        /* forwards-compat container: executes
                                       its xsl:fallback children (§15) */
 } XsltInstrKind;
@@ -251,6 +255,12 @@ typedef struct xslt_lattr {
      * parse time so the exec path can hand a literal straight to the
      * serializer instead of re-scanning and re-copying it per element. */
     int has_avt;
+    /* §7.1.4: an xsl:attribute inside xsl:attribute-set takes its
+     * value from its CONTENT sequence constructor (value-of,
+     * xsl:text, copy-of, literal text) evaluated at the use site —
+     * NOT from the element's static text snapshot. Compiled once at
+     * parse time; NULL for literal-result-element attributes. */
+    struct xslt_instr* content;
     struct xslt_lattr* next;
 } XsltLAttr;
 
@@ -761,6 +771,11 @@ typedef struct xslt_exec {
      * the caller value. */
     char** caller_param_names;
     size_t caller_param_count;
+    /* xslt_exec.c — §11.4 global-binding slots (opaque): per declared
+     * top-level xsl:variable/xsl:param state (unresolved / evaluating /
+     * resolved) driving dependency-ordered evaluation and circularity
+     * detection. NULL when the sheet declares no globals. */
+    void* globals_rt;
     int vars_dirty;                /* a frame changed since the last
                                       varset materialization — the
                                       next xslt_eval rebuilds the
@@ -784,6 +799,12 @@ typedef struct xslt_exec {
                                     * fragment buffers. */
     size_t rtf_text_len, rtf_text_cap;
     int rtf_capturing;
+    /* xslt_capture_content: 1 while building an RTF fragment — the
+     * top-level text runs materialize as children of the fragment
+     * DOCUMENT node (flushed before non-text top-level nodes and at
+     * capture end); 0 for xslt_capture_children_text (string capture)
+     * and outside captures. */
+    int rtf_fragment;
 
     /* #682 parity: streaming result mode. sheet->can_stream admits
      * only result shapes the stream emitters cover byte-exactly
@@ -834,6 +855,10 @@ typedef struct xslt_exec {
     /* xslt_functions.c: per-(accumulator, tree) computed value maps
      * (3.0 §18.2) — see XsltAccMap. */
     void* accs;
+    /* xslt_stream.c (#2684 S4): streaming accumulator state when the
+     * transform runs through xslt_stream_apply — the live per-depth
+     * snapshots replace the lazy whole-tree fold. NULL elsewhere. */
+    void* stream_acc;
     void* docs;
 
     /* EXSLT func:function in flight: func:result stores the return
@@ -970,6 +995,14 @@ XsltExec* xslt_transform_doc_params(const XsltStylesheet* sheet,
 XsltExec* xslt_transform_doc(const XsltStylesheet* sheet,
                              LeptrisDocument sheet_doc,
                              LeptrisDocument source);
+/* Streaming walker initialisation (#2684): evaluate the global
+ * variables/params and set up the exec WITHOUT running the root
+ * template against the placeholder document and without enabling the
+ * result-side stream emitters. The streamed walker dispatches the root
+ * template itself from the event stream. */
+XsltExec* xslt_transform_doc_stream_init(const XsltStylesheet* sheet,
+                                         LeptrisDocument sheet_doc,
+                                         LeptrisDocument source);
 #define xslt_transform(sheet, source) \
     xslt_transform_doc((sheet), NULL, (source))
 void xslt_exec_free(XsltExec* ex);
@@ -1044,11 +1077,20 @@ int xslt_validate_attr_type(const XsltStylesheet* sheet,
                             const char* type_name, const char* value,
                             char* err, size_t errsz);
 /* Validate a constructed attribute (local name + namespace uri) against
- * the schema's global attribute declaration (validation="strict"|"lax").
- * Returns 1 valid, 0 invalid, -1 no matching declaration/schema. */
+ * the schema's attribute declaration (validation="strict"|"lax").
+ * The declaration is looked up first among the attribute uses of the
+ * owning element's declared complex type (element-type-scoped
+ * attributes — #2685 S5), then among the schema's global attribute
+ * declarations. `owner` may be NULL to consult globals only. When a
+ * declaration matches, its assessed type name ("xs:…" spelling, or
+ * "xs:anySimpleType") is copied to out_type (out_sz bytes; "" when
+ * unmatched). Returns 1 valid, 0 invalid, -1 no matching
+ * declaration/schema. */
 int xslt_validate_result_attr(const XsltStylesheet* sheet,
+                              LeptrisElement owner,
                               const char* local, const char* ns_uri,
-                              const char* value, char* err, size_t errsz);
+                              const char* value, char* out_type,
+                              size_t out_sz, char* err, size_t errsz);
 /* Attribute annotations (S4): keyed by owner element pointer + local
  * attribute name (the XPath attribute node is synthetic per access). */
 void xslt_type_map_set_attr(XsltTypeMap* m, const void* owner,
@@ -1136,6 +1178,19 @@ XPathFunctionRegistry* xslt_bridge_registry(XsltExec* ex);
 void xslt_bridge_free(XsltExec* ex);
 void xslt_keys_free(XsltExec* ex);
 void xslt_accs_free(XsltExec* ex);
+/* xslt_functions.c: snapshot copy of an accumulator value (shared with
+ * the streaming accumulator state machine in xslt_stream.c). */
+struct leptris_xpath_result* xslt_acc_result_copy(
+    const struct leptris_xpath_result* r);
+/* xslt_stream.c (#2684 S4): accumulator-before/after on a streamed
+ * context node. Returns an OWNED snapshot result, or NULL with
+ * ex->eval_error set and ex->error carrying the XTDE/XTSE code. Called
+ * from xslt_functions.c's accumulator functions when the transform runs
+ * in streaming mode (ex->stream_acc != NULL). */
+struct leptris_xpath_result* xslt_stream_acc_value(XsltExec* ex,
+                                                   const XsltAccumulator* a,
+                                                   const void* ctx_node,
+                                                   int after);
 void xslt_docs_free(XsltExec* ex);
 void xslt_ufn_free(XsltExec* ex);
 void xslt_gids_free(XsltExec* ex);

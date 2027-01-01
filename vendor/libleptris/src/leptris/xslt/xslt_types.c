@@ -35,6 +35,9 @@ struct xslt_type_map {
     XsltAttrSlot* attr_slots;
     size_t attr_cap;    /* power of two */
     size_t attr_count;
+    /* #2685 S5: the stylesheet whose imported schemas annotate this
+     * map (schema-element() substitution-group lookup). */
+    const XsltStylesheet* sheet;
 };
 
 static size_t type_slot_hash(const void* p) {
@@ -121,6 +124,17 @@ static void annotate_cb(void* ud, const void* node, const char* type_name,
     xslt_type_map_set((XsltTypeMap*)ud, node, type_name);
 }
 
+/* #2685 S4: attribute annotations — the XSD validator reports the
+ * assessed attribute type per (owner element, attribute local name);
+ * the map keys attributes on that pair because XPath attribute nodes
+ * are synthetic per-access wrappers. */
+static void annotate_attr_cb(void* ud, const void* owner,
+                             const char* local, const char* ns_uri,
+                             const char* type_name) {
+    (void)ns_uri;
+    xslt_type_map_set_attr((XsltTypeMap*)ud, owner, local, type_name);
+}
+
 /* The imported schema whose target namespace matches the document
  * element's namespace (NULL when none). */
 const XsltImportedSchema* xslt_schema_for_doc(const XsltStylesheet* sheet,
@@ -128,12 +142,21 @@ const XsltImportedSchema* xslt_schema_for_doc(const XsltStylesheet* sheet,
     if (!sheet || !doc || !sheet->schemas) return NULL;
     LeptrisElement root = leptris_document_root(doc);
     if (!root) return NULL;
+    const char* rl = NULL;
     const char* ruri = NULL;
-    leptris_element_expanded_name(root, NULL, NULL, &ruri);
+    leptris_element_expanded_name(root, &rl, NULL, &ruri);
     const char* ru = ruri ? ruri : "";
     for (const XsltImportedSchema* is = sheet->schemas; is; is = is->next) {
         const char* tns = is->target_ns ? is->target_ns : "";
         if (strcmp(tns, ru) == 0) return is;
+    }
+    /* #2692: an xs:import inside an imported schema makes a foreign
+     * namespace's components available through the same handle — pick
+     * the schema that declares the root element. */
+    if (rl && rl[0]) {
+        for (const XsltImportedSchema* is = sheet->schemas; is;
+             is = is->next)
+            if (xsd_find_element_ns(is->schema, rl, ru)) return is;
     }
     return NULL;
 }
@@ -142,7 +165,31 @@ int xslt_annotate_source(const XsltStylesheet* sheet, LeptrisDocument doc,
                          XsltTypeMap* map) {
     const XsltImportedSchema* is = xslt_schema_for_doc(sheet, doc);
     if (!is || !map) return -1;
-    return xsd_validate_annotate(is->schema, doc, annotate_cb, map);
+    map->sheet = sheet;
+    return xsd_validate_annotate(is->schema, doc, annotate_cb, map,
+                                 annotate_attr_cb, map);
+}
+
+/* #2685 S5: substitution-group-aware schema-element(QName) — an
+ * element (local, uri) matches the declaration (decl_local, decl_uri)
+ * when it IS that declaration or sits in its substitution group in one
+ * of the stylesheet's imported schemas. The caller has already checked
+ * the element carries a schema type annotation. */
+int xslt_schema_element_substitutes(const void* map, const char* local,
+                                    const char* uri, const char* decl_local,
+                                    const char* decl_uri) {
+    const XsltTypeMap* m = (const XsltTypeMap*)map;
+    if (!m || !m->sheet || !local || !decl_local) return 0;
+    const char* u = uri ? uri : "";
+    const char* du = decl_uri ? decl_uri : "";
+    if (strcmp(local, decl_local) == 0 && strcmp(u, du) == 0) return 1;
+    for (const XsltImportedSchema* is = m->sheet->schemas; is;
+         is = is->next) {
+        if (xsd_substitute_member_ns(is->schema, local, u, decl_local,
+                                     du))
+            return 1;
+    }
+    return 0;
 }
 
 const void* leptris_doc_type_map(struct leptris_document* doc) {
@@ -184,6 +231,18 @@ int xslt_validate_result_element(const XsltStylesheet* sheet,
     const char* uri = NULL;
     leptris_element_expanded_name(elem, &local, NULL, &uri);
     struct leptris_xsd_schema* s = schema_for_ns(sheet, uri);
+    if (!s && local) {
+        /* #2692: foreign-namespace components reached through an
+         * xs:import inside an imported schema — select the handle
+         * that declares the element. */
+        for (const XsltImportedSchema* is = sheet->schemas; is;
+             is = is->next) {
+            if (xsd_find_element_ns(is->schema, local, uri)) {
+                s = is->schema;
+                break;
+            }
+        }
+    }
     if (!s) {
         if (err && errsz)
             snprintf(err, errsz,
@@ -200,8 +259,10 @@ int xslt_validate_result_element(const XsltStylesheet* sheet,
     }
     struct leptris_document* doc = leptris_element_get_document(elem);
     if (!doc) return -1;
+    if (map) map->sheet = sheet;
     return xsd_validate_annotate_element(s, doc, elem,
                                          map ? annotate_cb : NULL, map,
+                                         map ? annotate_attr_cb : NULL, map,
                                          err, errsz);
 }
 
@@ -423,12 +484,83 @@ static int schema_typeref_valid(struct leptris_xsd_schema* s,
     return r ? 1 : 0;
 }
 
+/* #2685 S5: element-type-scoped attribute declaration — the
+ * attribute use of the owner element's declared complex type (its
+ * attribute rows, then the restriction base chain, mirroring the
+ * validator's strict attribute walk). NULL when the owner element is
+ * undeclared or its type carries no such use. */
+static const struct xsd_attr_decl* result_attr_use(
+        struct leptris_xsd_schema* s, const char* owner_local,
+        const char* owner_ns, const char* local, const char* auri) {
+    if (!s || !owner_local || !local) return NULL;
+    const XsdElementDecl* d =
+        xsd_find_element_ns(s, owner_local, owner_ns);
+    if (!d || !d->type) return NULL;
+    const char* ct_uri = owner_ns ? owner_ns : "";
+    const XsdTypeAttrs* rows =
+        xsd_find_type_attrs_ns(s, d->type, ct_uri);
+    if (!rows) rows = xsd_find_type_attrs(s, d->type);
+    const XsdCm* ct = xsd_find_complex_ns(s, d->type, ct_uri);
+    if (!ct) ct = xsd_find_complex(s, d->type);
+    for (int hop = 0; hop < 8; hop++) {
+        for (const struct xsd_attr_decl* a = rows ? rows->attrs : NULL;
+             a; a = a->next) {
+            if (a->prohibited) continue;
+            if (strcmp(a->name, local) != 0) continue;
+            if (a->ns && a->ns[0] &&
+                (!auri || strcmp(a->ns, auri) != 0))
+                continue;
+            return a;
+        }
+        if (!ct || !ct->res_base) break;
+        const char* bns = ct->res_base_ns;
+        rows = bns ? xsd_find_type_attrs_ns(s, ct->res_base, bns) : NULL;
+        if (!rows) rows = xsd_find_type_attrs(s, ct->res_base);
+        const XsdCm* base_ct = bns
+            ? xsd_find_complex_ns(s, ct->res_base, bns) : NULL;
+        if (!base_ct) base_ct = xsd_find_complex(s, ct->res_base);
+        ct = base_ct;
+    }
+    return NULL;
+}
+
 int xslt_validate_result_attr(const XsltStylesheet* sheet,
+                              LeptrisElement owner,
                               const char* local, const char* ns_uri,
-                              const char* value, char* err, size_t errsz) {
+                              const char* value, char* out_type,
+                              size_t out_sz, char* err, size_t errsz) {
     if (!sheet || !local || !*local) return -1;
     if (err && errsz) err[0] = '\0';
+    if (out_type && out_sz) out_type[0] = '\0';
     const char* au = ns_uri ? ns_uri : "";
+    /* #2685 S5: the owner element's declared type scopes the attribute
+     * declaration — its attribute use wins over a global declaration
+     * of the same name. */
+    if (owner) {
+        const char* ol = NULL;
+        const char* ou = NULL;
+        leptris_element_expanded_name(owner, &ol, NULL, &ou);
+        const char* ouu = ou ? ou : "";
+        if (ol && ol[0]) {
+            for (const XsltImportedSchema* is = sheet->schemas; is;
+                 is = is->next) {
+                const char* tns = is->target_ns ? is->target_ns : "";
+                if (strcmp(tns, ouu) != 0) continue;
+                const struct xsd_attr_decl* a = result_attr_use(
+                    is->schema, ol, ouu, local, au);
+                if (!a) continue;
+                if (out_type && out_sz)
+                    snprintf(out_type, out_sz, "%s",
+                             (a->type && a->type[0]) ? a->type
+                                                     : "xs:anySimpleType");
+                if (!a->type || !a->type[0]) return 1;
+                int r = schema_typeref_valid(is->schema, a->type,
+                                             value ? value : "", err,
+                                             errsz);
+                return r < 0 ? -1 : r;
+            }
+        }
+    }
     for (int pass = 0; pass < 2; pass++) {
         for (const XsltImportedSchema* is = sheet->schemas; is;
              is = is->next) {
@@ -438,6 +570,10 @@ int xslt_validate_result_attr(const XsltStylesheet* sheet,
             const struct xsd_attr_decl* a =
                 xsd_find_top_attr(is->schema, local);
             if (!a) continue;
+            if (out_type && out_sz)
+                snprintf(out_type, out_sz, "%s",
+                         (a->type && a->type[0]) ? a->type
+                                                 : "xs:anySimpleType");
             if (!a->type) return 1;   /* xs:anySimpleType */
             int r = schema_typeref_valid(is->schema, a->type,
                                          value ? value : "", err, errsz);

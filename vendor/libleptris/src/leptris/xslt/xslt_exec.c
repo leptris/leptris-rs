@@ -61,6 +61,11 @@ static char* xslt_capture_children_text(XsltExec* ex,
 static struct leptris_xpath_result* xslt_capture_content(
         XsltExec* ex, const XsltInstr* child, LeptrisElement node);
 
+/* §11.4: resolve unresolved globals referenced by a compiled
+ * expression (dependencies first; cycles set ex->eval_error). */
+static int xslt_resolve_globals_for_expr(XsltExec* ex,
+                                         LeptrisXPathCompiled c);
+
 /* Portable ASCII case-insensitive comparison (strcasecmp is
  * POSIX-only; MSVC has _stricmp). */
 static int xslt_ci_eq(const char* a, const char* b) {
@@ -89,6 +94,28 @@ struct xslt_rtf_entry {
     LeptrisDocument doc;
     struct xslt_rtf_entry* next;
 };
+
+/* §11.4 global variable/parameter dependency-driven evaluation.
+ * Every declared top-level xsl:variable/xsl:param (not bound by a
+ * caller-supplied param) gets a slot: state 0 = unresolved (its
+ * pre-bound placeholder frame holds an empty nodeset), 1 = evaluating
+ * (a reference back into it is a circularity), 2 = resolved (the
+ * frame carries the value). An XPath evaluation resolves an
+ * unresolved global it references — dependencies recursively first —
+ * so evaluation order follows the dependency graph, not document
+ * order; nothing is emitted and forward references work. */
+typedef struct xslt_global_slot {
+    const XsltInstr* instr;   /* borrowed from sheet->globals */
+    XsltVar* frame;           /* placeholder frame in the globals chain */
+    int state;                /* 0 unresolved, 1 evaluating, 2 resolved */
+} XsltGlobalSlot;
+
+typedef struct xslt_globals_rt {
+    XsltGlobalSlot* slots;    /* one per declared global, document order */
+    size_t count;
+    size_t pending;           /* unresolved slots remaining */
+    LeptrisElement ctx;       /* document node — globals' context node */
+} XsltGlobalsRt;
 
 /* ---- Scratch varset (the §11 frame mirror) ----
  *
@@ -255,6 +282,13 @@ struct leptris_xpath_result* xslt_eval(XsltExec* ex,
                                        LeptrisElement node) {
     if (!c || !ex) return NULL;
 
+    /* §11.4: resolve any still-unresolved global this expression
+     * references — dependencies recursively first (fast path when the
+     * sheet has no pending globals). A circularity sets eval_error. */
+    if (ex->globals_rt &&
+        xslt_resolve_globals_for_expr(ex, c) != 0)
+        return NULL;
+
     /* current() (§12.4): save and set on EVERY path — the var-less
      * fast route previously skipped this and current() resolved to
      * an empty nodeset in plain for-each bodies. Restore on exit so
@@ -308,6 +342,9 @@ struct leptris_xpath_result* xslt_eval(XsltExec* ex,
 static struct leptris_xpath_result* xslt_eval_absent_focus(
         XsltExec* ex, LeptrisXPathCompiled c) {
     if (!c || !ex || !ex->source) return NULL;
+    if (ex->globals_rt &&
+        xslt_resolve_globals_for_expr(ex, c) != 0)
+        return NULL;
     LeptrisElement anchor = leptris_document_root(ex->source);
     if (!anchor)
         anchor = (LeptrisElement)leptris_document_get_node(ex->source);
@@ -393,6 +430,37 @@ void xslt_pop_vars_to(XsltExec* ex, XsltVar* mark) {
     while (ex->vars && ex->vars != mark) xslt_pop_var(ex, NULL);
 }
 
+/* ---- RTF fragment construction (xslt_capture_content) ----
+ *
+ * The fragment is a DOCUMENT node whose children are the captured
+ * top-level nodes in emission order (doc_children chain): text runs,
+ * elements, comments, PIs. The first top-level element is also the
+ * fragment root (new_dom_root) for absolute-path `/name` matching.
+ * Top-level text is buffered in ex->rtf_text and flushed as ONE text
+ * node before any non-text node and at capture end — adjacent text
+ * merges as in the XPath data model. */
+static void rtf_doc_append_child(XsltExec* ex, LeptrisNodeRef n) {
+    struct leptris_document* fd = (struct leptris_document*)ex->result;
+    if (!fd || !n) return;
+    if (!fd->doc_children_head) {
+        fd->doc_children_head = n;
+        fd->doc_children_tail = n;
+    } else {
+        leptris_node_set_next_sibling(fd->doc_children_tail, n);
+        fd->doc_children_tail = n;
+    }
+}
+
+static void rtf_flush_text(XsltExec* ex) {
+    if (!ex->rtf_fragment || ex->rtf_text_len == 0 || !ex->rtf_text)
+        return;
+    LeptrisNodeRef t = leptris_text_node_create(ex->result, ex->rtf_text);
+    if (!t) return;
+    rtf_doc_append_child(ex, t);
+    ex->rtf_text_len = 0;
+    ex->rtf_text[0] = '\0';
+}
+
 /* ---- Shared small helpers ---- */
 
 /* Place a created element into the result (root chain or parent),
@@ -401,6 +469,18 @@ static LeptrisElement out_place_elem(XsltExec* ex, LeptrisElement parent,
                                      LeptrisElement e) {
     if (!e) return NULL;
     if (!parent) {
+        if (ex->rtf_fragment) {
+            /* RTF capture: the element joins the fragment document's
+             * child chain in emission order (flushing any pending
+             * top-level text first); the first element is the root. */
+            rtf_flush_text(ex);
+            rtf_doc_append_child(ex, leptris_element_as_node(e));
+            if (!leptris_document_root(ex->result)) {
+                leptris_document_set_root(ex->result, e);
+                ex->root_sib_tail = NULL;
+            }
+            return e;
+        }
         LeptrisElement root = leptris_document_root(ex->result);
         if (!root) {
             leptris_document_set_root(ex->result, e);
@@ -875,7 +955,27 @@ typedef struct {
     char** names;
     char** values;
     size_t n, cap;
+    /* Dynamic (AVT) names evaluated from xsl:attribute-set
+     * xsl:attribute/@name: owned until xslt_apply_attr_sets ends
+     * (attrvec_set borrows the name pointer). */
+    char** owned_names;
+    size_t owned_n, owned_cap;
 } AttrVec;
+
+/* Take ownership of a dynamically evaluated attribute name so it
+ * outlives every NameBag/AttrVec reference in the current apply. */
+static int attrvec_own(AttrVec* v, char* nm) {
+    if (!nm) return 0;
+    if (v->owned_n == v->owned_cap) {
+        size_t cap = v->owned_cap ? v->owned_cap * 2 : 4;
+        char** g = (char**)realloc(v->owned_names, cap * sizeof(*g));
+        if (!g) return 0;
+        v->owned_names = g;
+        v->owned_cap = cap;
+    }
+    v->owned_names[v->owned_n++] = nm;
+    return 1;
+}
 
 static size_t attrvec_find(const AttrVec* v, const char* nm) {
     for (size_t i = 0; i < v->n; i++)
@@ -979,12 +1079,27 @@ static void apply_named_set(XsltExec* ex, const char* name,
             for (j = na; j-- > 0;) {
                 const XsltLAttr* a = rev[j];
                 if (!a->name) continue;
-                name_bag_add(&own, a->name);
-                if (name_bag_has(&locked, a->name)) continue;
-                char* v = eval_avt(ex, a->value, node);
-                if (v) attrvec_set(vec, a->name, v);
+                /* §7.1.4: the xsl:attribute name is an AVT (it may
+                 * reference variables/params) and its value is the
+                 * string value of its content sequence constructor,
+                 * evaluated here at the use site. */
+                char* dyn_nm = NULL;
+                const char* nm = a->name;
+                if (strchr(a->name, '{')) {
+                    dyn_nm = eval_avt(ex, a->name, node);
+                    if (!dyn_nm) continue;
+                    if (!attrvec_own(vec, dyn_nm)) { free(dyn_nm); continue; }
+                    nm = dyn_nm;
+                }
+                if (!*nm) continue;
+                name_bag_add(&own, nm);
+                if (name_bag_has(&locked, nm)) continue;
+                char* v = a->content
+                    ? xslt_capture_children_text(ex, a->content, node)
+                    : eval_avt(ex, a->value, node);
+                if (v) attrvec_set(vec, nm, v);
                 else free(v);
-                name_bag_add(written, a->name);
+                name_bag_add(written, nm);
             }
             free(rev);
         }
@@ -1004,7 +1119,7 @@ static void apply_named_set(XsltExec* ex, const char* name,
 void xslt_apply_attr_sets(XsltExec* ex, const XsltInstr* in,
                           LeptrisElement target, LeptrisElement node) {
     if (!ex || !ex->sheet || !target || !in || in->attr_set_count == 0) return;
-    AttrVec vec = {NULL, NULL, 0, 0};
+    AttrVec vec = {NULL, NULL, 0, 0, NULL, 0, 0};
     NameBag written = {NULL, 0, 0};
     for (size_t i = 0; i < in->attr_set_count; i++) {
         if (!in->attr_set_names[i]) continue;
@@ -1021,6 +1136,8 @@ void xslt_apply_attr_sets(XsltExec* ex, const XsltInstr* in,
     for (size_t i = 0; i < vec.n; i++) free(vec.values[i]);
     free(vec.names);
     free(vec.values);
+    for (size_t i = 0; i < vec.owned_n; i++) free(vec.owned_names[i]);
+    free(vec.owned_names);
     free(written.names);
 }
 
@@ -1142,10 +1259,19 @@ static int xslt_apply_attribute_validation(XsltExec* ex,
                 auri = leptris_element_namespace_for_prefix(parent, pfx);
             }
         }
-        int vr = xslt_validate_result_attr(ex->sheet, local, auri,
-                                           value ? value : "", verr,
+        char atype[300];
+        atype[0] = '\0';
+        int vr = xslt_validate_result_attr(ex->sheet, parent, local, auri,
+                                           value ? value : "", atype,
+                                           sizeof(atype), verr,
                                            sizeof(verr));
-        if (vr == 1) return 0;
+        if (vr == 1) {
+            /* #2685 S4: a validated attribute carries its declared
+             * type annotation. */
+            if (ex->types && atype[0])
+                xslt_type_map_set_attr(ex->types, parent, local, atype);
+            return 0;
+        }
         if (lax && vr <= 0 && !verr[0]) return 0;   /* undeclared: untyped */
         if (vr < 0 && lax) return 0;
         ex->eval_error = 1;
@@ -1374,6 +1500,13 @@ static int op_result_elem(XsltExec* ex, const XsltInstr* in,
  * append at the CACHED tail — the per-append tail walk was O(N)
  * (#682). */
 static void xslt_append_fragment_node(XsltExec* ex, LeptrisNodeRef n) {
+    if (ex->rtf_fragment) {
+        /* RTF capture: top-level node joins the fragment document's
+         * child chain in order (pending text first). */
+        rtf_flush_text(ex);
+        rtf_doc_append_child(ex, n);
+        return;
+    }
     LeptrisElement root = leptris_document_root(ex->result);
     if (root) {
         /* Chain AFTER the root's sibling tail — the same layout
@@ -1629,6 +1762,16 @@ static int op_value_of(XsltExec* ex, const XsltInstr* in,
             }
         }
         sv = leptris_strdup(v ? v : "");
+    } else if (in->child) {
+        /* §11.2 content-valued xsl:value-of: the string value of the
+         * sequence constructor. */
+        sv = xslt_capture_children_text(ex, in->child, node);
+        if (!sv) return 0;
+        op_text(ex, &(XsltInstr){ .kind = XSLT_INSTR_TEXT, .text = sv,
+                                  .doe = in->doe },
+                node);
+        free(sv);
+        return 0;
     } else {
         struct leptris_xpath_result* r = xslt_eval(ex, in->select, node);
         if (!r) return 0;
@@ -2878,29 +3021,92 @@ static int op_if(XsltExec* ex, const XsltInstr* in, LeptrisElement node) {
 static int copy_node_deep(XsltExec* ex, LeptrisElement node,
                           LeptrisElement parent, LeptrisElement* out_e);
 
-static int op_copy_of(XsltExec* ex, const XsltInstr* in,
-                      LeptrisElement node) {
-    struct leptris_xpath_result* r = xslt_eval(ex, in->select, node);
-    if (!r) return 0;
+/* Copy one non-element node into the result for xsl:copy-of (also
+ * used for each non-element child of a copied DOCUMENT node): text
+ * appends at the pending parent (or fragment level); comment/PI/CDATA
+ * become fresh nodes. */
+static void copy_of_leaf_node(XsltExec* ex, LeptrisNodeRef cn, int cty) {
+    if (cty == LEPTRIS_NODE_TYPE_COMMENT) {
+        LeptrisNodeRef cm = leptris_comment_node_create(
+            ex->result, leptris_comment_node_get_content(cn));
+        if (cm) {
+            if (ex->pending_parent)
+                leptris_element_append_child_internal(
+                    ex->pending_parent, (LeptrisNode*)cm);
+            else
+                xslt_append_fragment_node(ex, cm);
+        }
+    } else if (cty == LEPTRIS_NODE_TYPE_PI) {
+        LeptrisNodeRef pi = leptris_pi_node_create(
+            ex->result, leptris_pi_node_get_target(cn),
+            leptris_pi_node_get_data(cn));
+        if (pi) {
+            if (ex->pending_parent)
+                leptris_element_append_child_internal(
+                    ex->pending_parent, (LeptrisNode*)pi);
+            else
+                xslt_append_fragment_node(ex, pi);
+        }
+    } else if (cty == LEPTRIS_NODE_TYPE_CDATA) {
+        const char* ccd =
+            leptris_cdata_get_content((LeptrisCDATANode*)cn);
+        LeptrisNodeRef cc = (LeptrisNodeRef)leptris_cdata_create(
+            ccd, ccd ? strlen(ccd) : 0,
+            ((struct leptris_document*)ex->result)->pool);
+        if (cc) {
+            if (ex->pending_parent)
+                leptris_element_append_child_internal(
+                    ex->pending_parent, (LeptrisNode*)cc);
+            else
+                xslt_append_fragment_node(ex, cc);
+        }
+    } else if (cty == LEPTRIS_NODE_TYPE_TEXT) {
+        const char* tc = leptris_text_get_content((LeptrisTextNode*)cn);
+        if (tc) out_append_text(ex, ex->pending_parent, tc);
+    }
+}
+
+/* #2685 S3 / #2692: copy the items of an evaluated result into the
+ * current output position, applying the instruction's validation /
+ * type attributes (XSLT 3.0 §25.4.1) to copied elements and
+ * attributes. Shared by xsl:copy-of and xsl:validate. Returns 0 on
+ * success, 1 when validation failed (ex->eval_error + ex->error set
+ * by xslt_apply_result_validation). */
+static int xslt_copy_validated_result(XsltExec* ex, const XsltInstr* in,
+                                      struct leptris_xpath_result* r) {
     int vrc = 0;
     int saved_preserve = ex->copy_preserve;
-    ex->copy_preserve = in->validation != XSLT_VALID_STRIP;
+    /* strict/lax re-assess the copy from scratch (the validation walk
+     * annotates every resolved node); preserve keeps the source
+     * annotations; strip drops them. */
+    ex->copy_preserve = in->validation != XSLT_VALID_STRIP &&
+                        in->validation != XSLT_VALID_STRICT &&
+                        in->validation != XSLT_VALID_LAX;
     if (leptris_xpath_result_count(r) > 0) {
         size_t n = leptris_xpath_result_count(r);
         for (size_t i = 0; i < n; i++) {
             LeptrisNodeRef cn = leptris_xpath_result_get_node(r, i);
             if (cn && leptris_node_get_type(cn) ==
                          LEPTRIS_NODE_TYPE_DOCUMENT) {
-                /* An RTF fragment root: copy its children (the
-                 * top-level nodes of the fragment). */
+                /* An RTF fragment / document node: copy ALL of its
+                 * children in document order — top-level text nodes,
+                 * elements, comments/PIs (the doc_children chain; fall
+                 * back to the root chain for docs without one). The
+                 * old root-only walk dropped every top-level text
+                 * node (t28: <xsl:variable> of a text node copy-of'd
+                 * empty; t30/t31: mixed content lost its text). */
                 struct leptris_document* fd =
                     ((LeptrisDocumentNode*)cn)->doc;
-                for (LeptrisNodeRef c =
-                         (LeptrisNodeRef)(fd->new_dom_root
-                              ? fd->new_dom_root : fd->root);
-                     c; c = leptris_node_next_sibling(c)) {
-                    if (leptris_node_get_type(c) ==
-                        LEPTRIS_NODE_TYPE_ELEMENT) {
+                LeptrisNodeRef start =
+                    (LeptrisNodeRef)fd->doc_children_head;
+                if (!start)
+                    start = (LeptrisNodeRef)(fd->new_dom_root
+                                                 ? fd->new_dom_root
+                                                 : fd->root);
+                for (LeptrisNodeRef c = start; c;
+                     c = leptris_node_next_sibling(c)) {
+                    int cty = leptris_node_get_type(c);
+                    if (cty == LEPTRIS_NODE_TYPE_ELEMENT) {
                         LeptrisElement ce = NULL;
                         copy_node_deep(ex, (LeptrisElement)c,
                                        ex->pending_parent, &ce);
@@ -2909,6 +3115,8 @@ static int op_copy_of(XsltExec* ex, const XsltInstr* in,
                         if (ce && xslt_apply_result_validation(ex, in,
                                                                ce))
                             vrc = 1;
+                    } else {
+                        copy_of_leaf_node(ex, c, cty);
                     }
                 }
             } else if (cn && leptris_node_get_type(cn) ==
@@ -2920,46 +3128,11 @@ static int op_copy_of(XsltExec* ex, const XsltInstr* in,
                     vrc = 1;
             } else if (cn) {
                 int cty = leptris_node_get_type(cn);
-                if (cty == LEPTRIS_NODE_TYPE_COMMENT) {
-                    LeptrisNodeRef cm = leptris_comment_node_create(
-                        ex->result,
-                        leptris_comment_node_get_content(cn));
-                    if (cm) {
-                        if (ex->pending_parent)
-                            leptris_element_append_child_internal(
-                                ex->pending_parent, (LeptrisNode*)cm);
-                        else
-                            xslt_append_fragment_node(ex, cm);
-                    }
-                } else if (cty == LEPTRIS_NODE_TYPE_PI) {
-                    LeptrisNodeRef pi = leptris_pi_node_create(
-                        ex->result,
-                        leptris_pi_node_get_target(cn),
-                        leptris_pi_node_get_data(cn));
-                    if (pi) {
-                        if (ex->pending_parent)
-                            leptris_element_append_child_internal(
-                                ex->pending_parent, (LeptrisNode*)pi);
-                        else
-                            xslt_append_fragment_node(ex, pi);
-                    }
-                } else if (cty == LEPTRIS_NODE_TYPE_CDATA) {
-                    const char* ccd =
-                        leptris_text_get_content((LeptrisTextNode*)cn);
-                    LeptrisNodeRef cc = (LeptrisNodeRef)leptris_cdata_create(
-                        ccd, ccd ? strlen(ccd) : 0,
-                        ((struct leptris_document*)ex->result)->pool);
-                    if (cc) {
-                        if (ex->pending_parent)
-                            leptris_element_append_child_internal(
-                                ex->pending_parent, (LeptrisNode*)cc);
-                        else
-                            xslt_append_fragment_node(ex, cc);
-                    }
-                } else if (cty == LEPTRIS_NODE_TYPE_TEXT) {
-                    const char* tc =
-                        leptris_text_get_content((LeptrisTextNode*)cn);
-                    if (tc) out_append_text(ex, ex->pending_parent, tc);
+                if (cty == LEPTRIS_NODE_TYPE_COMMENT ||
+                    cty == LEPTRIS_NODE_TYPE_PI ||
+                    cty == LEPTRIS_NODE_TYPE_CDATA ||
+                    cty == LEPTRIS_NODE_TYPE_TEXT) {
+                    copy_of_leaf_node(ex, cn, cty);
                 } else if (cty == LEPTRIS_NODE_ATTRIBUTE) {
                     /* §11.3: copy-of an attribute node adds the
                      * name/value onto the pending parent (bug-3-:
@@ -3017,8 +3190,44 @@ static int op_copy_of(XsltExec* ex, const XsltInstr* in,
         if (sv) { out_append_text(ex, ex->pending_parent, sv); free(sv); }
     }
     ex->copy_preserve = saved_preserve;
+    return vrc;
+}
+
+static int op_copy_of(XsltExec* ex, const XsltInstr* in,
+                      LeptrisElement node) {
+    struct leptris_xpath_result* r = xslt_eval(ex, in->select, node);
+    if (!r) return 0;
+    int vrc = xslt_copy_validated_result(ex, in, r);
     leptris_xpath_result_free(r);
     return vrc;
+}
+
+/* #2692: xsl:validate — validate element/attribute operands against
+ * the stylesheet's imported schema set (the XSLT 3.0 §25.4
+ * validation model as an instruction). The operand is @select or the
+ * sequence constructor content; the result is validated, annotated
+ * copies emitted exactly like xsl:copy-of's items. Strict/lax
+ * failures raise the §25.4.1.1/§25.4.1.2 dynamic errors XTTE1510 /
+ * XTTE1540 through the shared result-validation helper; preserve
+ * keeps source annotations, strip drops them. */
+static int op_validate(XsltExec* ex, const XsltInstr* in,
+                       LeptrisElement node) {
+    if (in->select) {
+        struct leptris_xpath_result* r = xslt_eval(ex, in->select, node);
+        if (!r) return 0;
+        int vrc = xslt_copy_validated_result(ex, in, r);
+        leptris_xpath_result_free(r);
+        return vrc;
+    }
+    if (in->child) {
+        struct leptris_xpath_result* r =
+            xslt_capture_content(ex, in->child, node);
+        if (!r) return 0;
+        int vrc = xslt_copy_validated_result(ex, in, r);
+        leptris_xpath_result_free(r);
+        return vrc;
+    }
+    return 0;
 }
 
 static int op_copy(XsltExec* ex, const XsltInstr* in, LeptrisElement node) {
@@ -3335,6 +3544,31 @@ static struct leptris_xpath_result* xslt_capture_content(
     struct leptris_xpath_result* v = NULL;
     LeptrisDocument main_result = ex->result;
     LeptrisElement saved = ex->pending_parent;
+    /* A capture builds an RTF fragment, never streamed output: run the
+     * body on the result-tree path even when the sheet is streaming.
+     * A named template's content-valued variable/param is outside the
+     * static can_stream gate, and streaming emitters would write its
+     * literal result elements straight to the stream buffer instead of
+     * into the fragment. */
+    int o_stream = ex->streaming;
+    ex->streaming = 0;
+    /* The result-side append memos belong to the (suspended) main
+     * result tree; a fresh fragment starts with none. Save/restore
+     * keeps nested captures (and lazy global evaluation triggered
+     * mid-template) from chaining across documents. */
+    LeptrisNodeRef o_sib_tail = ex->root_sib_tail;
+    ex->root_sib_tail = NULL;
+    LeptrisElement o_la_parent = ex->last_append_parent;
+    LeptrisNodeRef o_la_child = ex->last_append_child;
+    ex->last_append_parent = NULL;
+    ex->last_append_child = NULL;
+    /* The main result's pre-root fragment list belongs to the
+     * suspended result tree; the fragment's own top-level nodes go on
+     * its DOCUMENT child chain (rtf_fragment mode), never there. */
+    void* o_frag_nodes = ex->frag_nodes;
+    void* o_frag_tail = ex->frag_tail;
+    ex->frag_nodes = NULL;
+    ex->frag_tail = NULL;
     ex->result = leptris_document_create();
     ex->pending_parent = NULL;
     /* Fresh buffer per capture (the xslt_capture_children_text
@@ -3346,11 +3580,17 @@ static struct leptris_xpath_result* xslt_capture_content(
     char* o_buf = ex->rtf_text;
     size_t o_cap = ex->rtf_text_cap;
     int o_capt = ex->rtf_capturing;
+    int o_frag = ex->rtf_fragment;
     ex->rtf_capturing = 1;
+    ex->rtf_fragment = 1;
     ex->rtf_text = (char*)calloc(1, 1);
     ex->rtf_text_len = 0;
     ex->rtf_text_cap = 1;
     xslt_exec_instrs(ex, child, node);
+    /* Materialize the trailing top-level text run as a document child
+     * (non-trailing runs were flushed before the node that followed). */
+    rtf_flush_text(ex);
+    ex->rtf_fragment = o_frag;
     ex->rtf_capturing = 0;
     ex->pending_parent = saved;
     char* frag_text = ex->rtf_text;   /* owned by this block */
@@ -3359,6 +3599,12 @@ static struct leptris_xpath_result* xslt_capture_content(
     ex->rtf_text_len = o_len;
     ex->rtf_text_cap = o_cap;
     ex->rtf_capturing = o_capt;
+    ex->streaming = o_stream;
+    ex->root_sib_tail = o_sib_tail;
+    ex->last_append_parent = o_la_parent;
+    ex->last_append_child = o_la_child;
+    ex->frag_nodes = o_frag_nodes;
+    ex->frag_tail = o_frag_tail;
     LeptrisDocument frag_doc = ex->result;
     ex->result = main_result;
     LeptrisElement rr = leptris_document_root(frag_doc);
@@ -3430,6 +3676,139 @@ static struct leptris_xpath_result* xslt_capture_content(
         leptris_document_free(frag_doc);
     }
     return v;
+}
+
+/* ---- §11.4 global dependency resolution ---- */
+
+static int xslt_global_cycle_error(XsltExec* ex, const char* name) {
+    ex->eval_error = 1;
+    snprintf(ex->error, sizeof(ex->error),
+             "circular reference in global variable $%s",
+             name ? name : "(unnamed)");
+    return -1;
+}
+
+static int xslt_eval_global_slot(XsltExec* ex, XsltGlobalsRt* gr,
+                                 XsltGlobalSlot* slot);
+
+/* The unresolved-global slot `name` currently resolves to, or NULL:
+ * the newest frame with that name must BE the slot's placeholder
+ * (a local variable / parameter / template param shadowing the name
+ * hides the global, and resolved/already-evaluating slots are not
+ * returned as unresolved). */
+static XsltGlobalSlot* visible_unresolved_global(
+        XsltExec* ex, const XsltGlobalsRt* gr, const char* name) {
+    XsltVar* vis = NULL;
+    for (XsltVar* f = ex->vars; f; f = f->prev) {
+        if (f->name && strcmp(f->name, name) == 0) {
+            vis = f;
+            break;
+        }
+    }
+    if (!vis) return NULL;
+    for (size_t i = 0; i < gr->count; i++) {
+        if (gr->slots[i].frame == vis)
+            return gr->slots[i].state == 2 ? NULL : &gr->slots[i];
+    }
+    return NULL;
+}
+
+struct xslt_global_resolve_ctx {
+    XsltExec* ex;
+    XsltGlobalsRt* gr;
+};
+
+static int xslt_global_ref_visit(void* ud, const char* name) {
+    struct xslt_global_resolve_ctx* c =
+        (struct xslt_global_resolve_ctx*)ud;
+    if (c->ex->eval_error) return 1;
+    if (!name) return 0;
+    XsltGlobalSlot* slot = visible_unresolved_global(c->ex, c->gr, name);
+    if (!slot) return 0;
+    if (slot->state == 1)
+        return xslt_global_cycle_error(c->ex, slot->instr->name);
+    return xslt_eval_global_slot(c->ex, c->gr, slot) != 0;
+}
+
+static int xslt_resolve_globals_for_expr(XsltExec* ex,
+                                         LeptrisXPathCompiled c) {
+    if (!ex || !c) return 0;
+    XsltGlobalsRt* gr = (XsltGlobalsRt*)ex->globals_rt;
+    if (!gr || gr->pending == 0) return 0;
+    struct xslt_global_resolve_ctx ctx;
+    ctx.ex = ex;
+    ctx.gr = gr;
+    xpath_compiled_walk_vars(c, xslt_global_ref_visit, &ctx);
+    return ex->eval_error ? -1 : 0;
+}
+
+/* Evaluate one global binding (dependency-ordered, memoized). The
+ * binding runs in the GLOBAL scope: globals + caller params only
+ * (never the locals of the template that triggered the lazy
+ * resolution), with the document node as context and no in-flight
+ * template/position state (§11.4). */
+static int xslt_eval_global_slot(XsltExec* ex, XsltGlobalsRt* gr,
+                                 XsltGlobalSlot* slot) {
+    if (!slot || slot->state == 2) return 0;
+    if (!slot->instr || !slot->instr->name) {
+        slot->state = 2;
+        return 0;
+    }
+    if (slot->state == 1)
+        return xslt_global_cycle_error(ex, slot->instr->name);
+
+    const XsltInstr* g = slot->instr;
+    slot->state = 1;
+
+    XsltVar* saved_vars = ex->vars;
+    LeptrisXPathNsSet saved_gns = ex->current_ns;
+    LeptrisElement saved_cur = ex->current_node;
+    size_t saved_pos = ex->current_pos;
+    size_t saved_size = ex->current_size;
+    const XsltTemplate* saved_tmpl = ex->current_template;
+    int swapped = (ex->vars != ex->global_vars);
+    if (swapped) {
+        ex->vars = ex->global_vars;
+        ex->vars_dirty = 1;
+    }
+    ex->current_ns = g->ns;
+    ex->current_node = gr->ctx;
+    ex->current_pos = 1;
+    ex->current_size = 1;
+    ex->current_template = NULL;
+
+    struct leptris_xpath_result* gv =
+        eval_variable_value(ex, g, gr->ctx);
+
+    ex->current_ns = saved_gns;
+    ex->current_template = saved_tmpl;
+    ex->current_node = saved_cur;
+    ex->current_pos = saved_pos;
+    ex->current_size = saved_size;
+    if (swapped) {
+        ex->vars = saved_vars;
+        ex->vars_dirty = 1;
+    }
+
+    XsltVar* frame = slot->frame;
+    if (frame) {
+        if (frame->value) leptris_xpath_result_free(frame->value);
+        frame->value = gv;
+        /* Keep the scratch varset mirror in step: live-clean → bind
+         * the new value; otherwise the next eval rebuilds. */
+        if (ex->varset && !ex->vars_dirty)
+            xslt_scratch_bind(ex, frame->name, gv);
+        else
+            ex->vars_dirty = 1;
+    } else if (gv) {
+        leptris_xpath_result_free(gv);
+    }
+    slot->state = 2;
+    /* pending counts slots not yet RESOLVED (unresolved + evaluating),
+     * so the resolver's pending==0 fast path never skips a cycle
+     * check while another global is mid-evaluation. */
+    if (gr->pending) gr->pending--;
+    return ex->eval_error ? -1 : 0;
 }
 
 /* #2684: evaluate an xsl:sequence-constructor body (the content form
@@ -3865,33 +4244,14 @@ static int xslt_bind_param_defaults(XsltExec* ex, const XsltInstr* body,
         } else if (p->select) {
             v = xslt_eval(ex, p->select, node);
         } else if (p->child) {
-            /* Content default: build the RTF like op_variable. */
-            LeptrisElement saved = ex->pending_parent;
-            ex->pending_parent = NULL;
-            xslt_exec_instrs(ex, p->child, node);
-            ex->pending_parent = saved;
-            LeptrisElement rr = leptris_document_root(ex->result);
-            v = xpath_result_new(XPATH_RESULT_NODESET);
-            if (v && rr) {
-                v->value.nodeset_value = xpath_nodeset_new();
-                if (v->value.nodeset_value)
-                    for (LeptrisElement c = rr; c;
-                         c = leptris_element_next_sibling_any(c))
-                        xpath_nodeset_add(v->value.nodeset_value,
-                                          (LeptrisNodeRef)c);
-            }
-            if (rr) {
-                struct xslt_rtf_entry* ent =
-                    (struct xslt_rtf_entry*)malloc(sizeof(*ent));
-                if (ent) {
-                    ent->doc = ex->result;
-                    ent->next = (struct xslt_rtf_entry*)ex->rtf_chain;
-                    ex->rtf_chain = ent;
-                } else {
-                    leptris_document_free(ex->result);
-                }
-                ex->result = leptris_document_create();
-            }
+            /* §11.6 content default: evaluated exactly like an
+             * xsl:variable content body — captured into a fresh RTF
+             * document, bound as the fragment's string value, and
+             * NEVER emitted into the result tree at the call site.
+             * (The old pending_parent=NULL walk ran the content into
+             * the MAIN result doc: the text leaked at the call and
+             * the binding came out empty.) */
+            v = xslt_capture_content(ex, p->child, node);
         }
         xslt_push_var(ex, p->name, v);
         pushed++;
@@ -4386,10 +4746,7 @@ static int op_apply_templates(XsltExec* ex, const XsltInstr* in,
 static int builtin_no_match(XsltExec* ex, const char* mode,
                             LeptrisElement node) {
     int v = xslt_sheet_on_no_match(ex->sheet, mode);
-    if (!v) {
-        if (ex->sheet->version_major >= 3) v = 3;   /* shallow-copy */
-        else return -1;   /* 1.0: the text built-ins */
-    }
+    if (!v) return -1;   /* default on-no-match: text-only-copy (legacy) */
     if (v == 6) return -1;                 /* text-only-copy: legacy */
     if (v == 5) return 0;                  /* deep-skip: nothing */
     if (v == 7) {                          /* fail: XTDE0500 */
@@ -4973,7 +5330,9 @@ static char* xslt_capture_children_text(XsltExec* ex,
     char* saved_buf = ex->rtf_text;
     size_t saved_cap = ex->rtf_text_cap;
     int saved_capturing = ex->rtf_capturing;
+    int saved_fragment = ex->rtf_fragment;
     ex->rtf_capturing = 1;
+    ex->rtf_fragment = 0;   /* string capture: text goes to the buffer */
     ex->rtf_text = (char*)calloc(1, 1);
     ex->rtf_text_len = 0;
     ex->rtf_text_cap = 1;   /* MUST match the fresh 1-byte buffer —
@@ -4988,6 +5347,7 @@ static char* xslt_capture_children_text(XsltExec* ex,
     ex->rtf_text_len = saved_len;
     ex->rtf_text_cap = saved_cap;
     ex->rtf_capturing = saved_capturing;
+    ex->rtf_fragment = saved_fragment;
     return acc;
 }
 
@@ -5318,7 +5678,34 @@ static unsigned long long any_number(const XsltInstr* in, LeptrisElement node,
         }
         return 1;
     }
-    unsigned long long pos = 1;
+    int target_ty = leptris_node_get_type((LeptrisNodeRef)node);
+    /* Walk the tree that OWNS the target: a source node, or a node
+     * from an RTF nodeset / document() tree (xsl:number applied to
+     * xalan:nodeset($rtf) content). ex->source is only the fallback
+     * for detached nodes. */
+    LeptrisDocument own = NULL;
+    if (target_ty == LEPTRIS_NODE_TYPE_DOCUMENT)
+        own = ((LeptrisDocumentNode*)node)->doc;
+    else
+        own = leptris_element_get_document((LeptrisElement)node);
+    if (own) doc = own;
+    /* Document node target: it is the first node in document order.
+     * §7.7 / libxslt parity: the default count matches the node's
+     * own kind and "/" matches the document node; any other pattern
+     * has no matching node at or before it, so the number is 0 (the
+     * instruction emits "0", never nothing). */
+    if (target_ty == LEPTRIS_NODE_TYPE_DOCUMENT) {
+        if (!in->num_count) return 1;
+        const char* e = leptris_xpath_compiled_text(in->num_count);
+        if (!e) return 0;
+        while (*e == ' ' || *e == '\t' || *e == '\n' || *e == '\r') e++;
+        size_t el = strlen(e);
+        while (el && (e[el - 1] == ' ' || e[el - 1] == '\t' ||
+                      e[el - 1] == '\n' || e[el - 1] == '\r'))
+            el--;
+        return (el == 1 && e[0] == '/') ? 1 : 0;
+    }
+    unsigned long long pos = 0;
     LeptrisNodeRef target = (LeptrisNodeRef)node;
     struct leptris_document* sd = (struct leptris_document*)doc;
     LeptrisNodeRef start =
@@ -5326,25 +5713,41 @@ static unsigned long long any_number(const XsltInstr* in, LeptrisElement node,
     if (!start)
         start = leptris_element_as_node(leptris_document_root(doc));
     for (LeptrisNodeRef n = start; n; n = next_node_doc_order(n)) {
-        if (n == target) return pos;
+        int nty = leptris_node_get_type(n);
         int m;
-        {
-            int nty = leptris_node_get_type(n);
-            if (nty == LEPTRIS_NODE_TYPE_ELEMENT) {
+        if (n == target) {
+            /* The target itself counts only when it matches the
+             * count pattern (the default count always matches the
+             * node's own kind). A non-matching target's number is
+             * the count of matching nodes strictly before it —
+             * which is 0 when none precede (libxslt §7.7). */
+            if (!in->num_count) {
+                m = 1;
+            } else if (nty == LEPTRIS_NODE_TYPE_ELEMENT) {
                 m = count_matches(in, (LeptrisElement)n, node, doc, ex);
-            } else if (in->num_count) {
+            } else {
                 XsltPattern pat;
                 memset(&pat, 0, sizeof(pat));
                 pat.expr = in->num_count;
                 m = pattern_matches_nodekind(&pat, nty, NULL);
-            } else {
-                /* §7.7 default count: the node's own kind. */
-                m = (nty == leptris_node_get_type(target));
             }
+            if (m) pos++;
+            return pos;
+        }
+        if (nty == LEPTRIS_NODE_TYPE_ELEMENT) {
+            m = count_matches(in, (LeptrisElement)n, node, doc, ex);
+        } else if (in->num_count) {
+            XsltPattern pat;
+            memset(&pat, 0, sizeof(pat));
+            pat.expr = in->num_count;
+            m = pattern_matches_nodekind(&pat, nty, NULL);
+        } else {
+            /* §7.7 default count: the node's own kind. */
+            m = (nty == target_ty);
         }
         if (m) pos++;
     }
-    return 0;   /* detached node: §7.7 says nothing is emitted */
+    return pos;   /* detached target: no matching nodes → 0 */
 }
 
 static void emit_number_chunk(unsigned long long v, char spec,
@@ -5569,7 +5972,6 @@ static int op_number(XsltExec* ex, const XsltInstr* in,
         nv = 1;
     } else if (in->num_level == 2) {
         values[0] = any_number(in, node, ex->source, ex);
-        if (!values[0]) return 0;
         if (in->num_start_at) values[0] += (unsigned long long)(in->num_start_at - 1);
         nv = 1;
     } else if (in->num_level == 1) {
@@ -5816,6 +6218,7 @@ static void register_ops(void) {
     g_ops[XSLT_INSTR_APPLY_TEMPLATES] = op_apply_templates;
     g_ops[XSLT_INSTR_CALL_TEMPLATE] = op_call_template;
     g_ops[XSLT_INSTR_COPY_OF] = op_copy_of;
+    g_ops[XSLT_INSTR_VALIDATE] = op_validate;
     g_ops[XSLT_INSTR_COPY] = op_copy;
     g_ops[XSLT_INSTR_ELEMENT] = op_element;
     g_ops[XSLT_INSTR_ATTRIBUTE] = op_attribute;
@@ -5867,6 +6270,12 @@ void xslt_exec_free(XsltExec* ex) {
             free(ex->caller_param_names[i]);
         free(ex->caller_param_names);
     }
+    if (ex->globals_rt) {
+        XsltGlobalsRt* gr = (XsltGlobalsRt*)ex->globals_rt;
+        free(gr->slots);
+        free(gr);
+        ex->globals_rt = NULL;
+    }
     while (ex->tunnel_vars) {
         XsltVar* t = ex->tunnel_vars;
         ex->tunnel_vars = t->prev;
@@ -5897,7 +6306,8 @@ static XsltExec* transform_doc_ex(const XsltStylesheet* sheet,
                                   LeptrisDocument source,
                                   int allow_stream,
                                   const char* const* pairs,
-                                  size_t pair_count) {    if (!sheet || !source) return NULL;
+                                  size_t pair_count,
+                                  int run_root) {    if (!sheet || !source) return NULL;
     register_ops();
 
     XsltExec* ex = (XsltExec*)calloc(1, sizeof(*ex));
@@ -6023,23 +6433,34 @@ static XsltExec* transform_doc_ex(const XsltStylesheet* sheet,
         }
         if (ex->eval_error) { xslt_exec_free(ex); return NULL; }
     }
-    /* #2537 (libxslt bug-225): XSLT 1.0 §11 leaves the order of
-     * global variable evaluation unspecified, and a template or
-     * extension function applied while building an earlier global
-     * can reference a later (or in-progress) global. Pre-bind every
-     * declared global name with an empty nodeset placeholder so that
-     * reference resolves instead of aborting as an unbound variable;
-     * the sequential loop below replaces each frame's value in place
-     * as it evaluates the binding. */
+    /* §11.4 global variables/params: dependency-driven evaluation.
+     * Every declared top-level binding gets a slot and a pre-bound
+     * placeholder frame (caller-supplied params keep their value and
+     * get no slot). xslt_eval resolves an unresolved global the first
+     * time an expression references it — recursively resolving its
+     * dependencies first — so a global select, content body, or a
+     * template it calls may read a global declared LATER (or one
+     * still being built, which is reported as a circularity naming
+     * the variable). Once resolution is wired, the document-order
+     * sweep forces the remaining globals. Pre-binding the names keeps
+     * an in-progress reference from aborting as an unbound variable
+     * (#2537 / libxslt bug-225). */
     size_t gv_count = 0;
     for (const XsltInstr* g = sheet->globals; g; g = g->next)
         if (g->kind == XSLT_INSTR_VARIABLE && g->name) gv_count++;
-    XsltVar** gv_frames = gv_count
-        ? (XsltVar**)calloc(gv_count, sizeof(*gv_frames)) : NULL;
-    size_t gv_idx = 0;
-    if (gv_frames) {
+    XsltGlobalsRt* gr = (XsltGlobalsRt*)calloc(1, sizeof(*gr));
+    XsltGlobalSlot* gslots = gv_count
+        ? (XsltGlobalSlot*)calloc(gv_count, sizeof(*gslots)) : NULL;
+    if (gr && (gslots || gv_count == 0)) {
+        gr->slots = gslots;
+        gr->count = gv_count;
+        gr->ctx = globals_ctx;
+        size_t gi = 0;
         for (const XsltInstr* g = sheet->globals; g; g = g->next) {
             if (g->kind != XSLT_INSTR_VARIABLE || !g->name) continue;
+            XsltGlobalSlot* sl = &gslots[gi++];
+            sl->instr = g;
+            sl->state = 2;   /* caller-bound / placeholder-less: done */
             int cb = 0;
             for (size_t i = 0; i < ex->caller_param_count; i++) {
                 if (ex->caller_param_names[i] &&
@@ -6048,63 +6469,30 @@ static XsltExec* transform_doc_ex(const XsltStylesheet* sheet,
                     break;
                 }
             }
-            if (cb) { gv_frames[gv_idx++] = NULL; continue; }
+            if (cb) continue;
             struct leptris_xpath_result* ph =
                 xpath_result_new(XPATH_RESULT_NODESET);
             if (ph) {
                 ph->value.nodeset_value = xpath_nodeset_new();
                 xslt_push_var(ex, g->name, ph);
-                gv_frames[gv_idx++] = ex->vars;
-            } else {
-                gv_frames[gv_idx++] = NULL;
+                sl->frame = ex->vars;
+                sl->state = 0;
+                gr->pending++;
             }
         }
+        ex->globals_rt = gr;
         ex->global_vars = ex->vars;
-    }
-    size_t gvi = 0;
-    for (const XsltInstr* g = sheet->globals; g; g = g->next) {
-        if (g->kind == XSLT_INSTR_VARIABLE) {
-            XsltVar* pre = NULL;
-            if (g->name && gv_frames && gvi < gv_count)
-                pre = gv_frames[gvi];
-            if (g->name) gvi++;
-            int caller_bound = 0;
-            for (size_t i = 0; i < ex->caller_param_count; i++) {
-                if (g->name && ex->caller_param_names[i] &&
-                    strcmp(g->name, ex->caller_param_names[i]) == 0) {
-                    caller_bound = 1;
-                    break;
-                }
-            }
-            if (!caller_bound) {
-                LeptrisXPathNsSet saved_gns = ex->current_ns;
-                ex->current_ns = g->ns;
-                struct leptris_xpath_result* gv =
-                    eval_variable_value(ex, g, globals_ctx);
-                if (pre && pre->name == g->name) {
-                    struct leptris_xpath_result* old = pre->value;
-                    pre->value = gv;
-                    if (ex->varset && !ex->vars_dirty)
-                        xslt_scratch_bind(ex, g->name, gv);
-                    else
-                        ex->vars_dirty = 1;
-                    if (old) leptris_xpath_result_free(old);
-                } else {
-                    xslt_push_var(ex, g->name, gv);
-                }
-                ex->current_ns = saved_gns;
-            }
-            /* §11: a named template invoked while later globals are
-             * still evaluating (bug-192: $template-value calls
-             * get-dummy mid-loop) must see the globals bound so far —
-             * keep the call-template reset point current instead of
-             * leaving it NULL until the loop ends. */
-            ex->global_vars = ex->vars;
+        for (size_t i = 0; i < gr->count; i++) {
+            if (gr->slots[i].state == 0)
+                xslt_eval_global_slot(ex, gr, &gr->slots[i]);
+            if (ex->eval_error) break;
         }
+    } else {
+        free(gslots);
+        free(gr);
     }
-    if (gv_frames) free(gv_frames);
     ex->global_vars = ex->vars;   /* §11: the call-template reset point */
-    if (!ex->terminated) {
+    if (!ex->terminated && run_root) {
 
     /* Root invocation (§5.1): the context is the DOCUMENT node —
      * patterns match it via "/" only; other patterns never match
@@ -6146,12 +6534,21 @@ XsltExec* xslt_transform_doc_params(const XsltStylesheet* sheet,
                                     const char* const* pairs,
                                     size_t count) {
     XsltExec* ex = transform_doc_ex(sheet, sheet_doc, source, 1,
-                                    pairs, count);
+                                    pairs, count, 1);
     if (ex && ex->streaming && ex->stream_bail_html) {
         xslt_exec_free(ex);
         ex = transform_doc_ex(sheet, sheet_doc, source, 0,
-                              pairs, count);
+                              pairs, count, 1);
     }
     return ex;
+}
+
+/* #2684: streaming walker initialisation — globals only, no root
+ * template invocation on a placeholder document, no result-side
+ * streaming emitters (the walker owns the output sink). */
+XsltExec* xslt_transform_doc_stream_init(const XsltStylesheet* sheet,
+                                         LeptrisDocument sheet_doc,
+                                         LeptrisDocument source) {
+    return transform_doc_ex(sheet, sheet_doc, source, 0, NULL, 0, 0);
 }
 

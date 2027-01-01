@@ -30,6 +30,7 @@
  * per-mode on-no-match built-in rules. */
 #include "xslt_internal.h"
 #include "../serialize/serialize.h"
+#include "../encoding/encoding.h"
 #include "../dom/text.h"
 #include "../xpath/xpath_carrier.h"
 #include "../../include/leptris/sax/sax.h"
@@ -37,6 +38,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdarg.h>
+#include <ctype.h>
 
 extern char* get_node_text(void* node);
 extern char* xpath_array_string_value(const char* content);
@@ -85,13 +87,74 @@ typedef struct xslt_sns {
     char* uri;             /* owned */
 } XsltSNs;
 
+#define XSTREAM_METHOD_XML 0
+#define XSTREAM_METHOD_HTML 1
+#define XSTREAM_METHOD_TEXT 2
+
+/* One open result element (#2684 S5): the streaming serializer needs
+ * the element's name and content state to emit HTML void/rawtext
+ * rules, cdata-section-elements runs, and adaptive indentation. */
+typedef struct xslt_sout_frame {
+    char* qname;                 /* owned qualified name */
+    unsigned html_flags;         /* HTML_F_* (html method, unprefixed) */
+    unsigned char is_cdata;      /* cdata-section-elements member */
+    unsigned char noformat;      /* XML indent: inline below here */
+    unsigned char had_child;     /* content emitted inside the element */
+    unsigned char last_text;     /* last child emitted was text */
+    unsigned char cd_open;       /* CDATA run open (deferred ]]> merge) */
+    unsigned char head_meta;     /* html head: meta injection undecided */
+    unsigned char ws_pending;    /* cdata parent: ws-only text held */
+    char* ws_buf;                /* held ws-only text (owned) */
+    size_t ws_len, ws_cap;
+} XsltSOutFrame;
+
 typedef struct xslt_sout {
     struct SerializeBuffer* buf;
     XsltStreamSink sink;
     void* ud;
     size_t chunk;
     int failed;
+
+    /* S5 serializer state (from xsl:output) */
+    int method;                  /* XSTREAM_METHOD_* */
+    int method_known;            /* 0 = unset method sniff pending */
+    int indent;                  /* effective indent */
+    int started;                 /* prologue emitted / first token seen */
+    int at_line_start;           /* XML indent: cursor at line start */
+    int root_seen;               /* doctype slot passed */
+    const char* encoding;        /* xsl:output/@encoding (borrowed) */
+    XsltSOutFrame* frames;       /* open result elements */
+    size_t nframes, frames_cap;
 } XsltSOut;
+
+/* Streaming accumulator state (#2684 S4, XSLT 3.0 §18.2/§19): the event
+ * fold runs as source events pass, keeping the running value and a
+ * before/after snapshot per open depth (0 = document node, 1.. =
+ * elements). accumulator-before/after() on the streamed context node
+ * read these snapshots (xslt_stream_acc_value). */
+typedef struct xslt_sacc_inst {
+    const XsltAccumulator* acc;      /* declaration (borrowed) */
+    struct leptris_xpath_result* cur;/* running value, owned */
+    struct leptris_xpath_result* before[XSTREAM_MAX_DEPTH + 2];
+    struct leptris_xpath_result* after[XSTREAM_MAX_DEPTH + 2];
+} XsltSAccInst;
+
+typedef struct xslt_sacc {
+    XsltSAccInst* insts;             /* one per declared accumulator */
+    size_t n;
+    int enabled;
+    const XsltAccumulator* computing;/* accumulator whose rule is firing
+                                        (XTDE3400 self-reference) */
+    const void* cur_node;            /* context node of the executing
+                                        frame (pointer into its scratch
+                                        path doc) */
+    size_t cur_depth;                /* its depth index (0 = document) */
+    const char* cur_mode;            /* mode of the executing template */
+    unsigned misc_kinds;             /* non-element rule hints:
+                                        1 text(), 2 comment(),
+                                        4 processing-instruction(),
+                                        8 node() */
+} XsltSAcc;
 
 typedef struct xslt_stream {
     const XsltStylesheet* sheet;
@@ -112,10 +175,21 @@ typedef struct xslt_stream {
     int text_capture;
     char* vcap;
     size_t vcap_len, vcap_cap;
+    /* S5: capture-mode element stack (markup built while text_capture) */
+    char** cap_names;
+    unsigned char* cap_empty;
+    size_t cap_n, cap_cap;
+    XsltSAcc acc;                  /* streaming accumulator state */
     int failed;
     char err[256];
     LeptrisStatus status;
 } XsltStream;
+
+/* xslt_stream.c: accumulator event hook (S4) — defined after the
+ * scratch-DOM helpers below. */
+static int sacc_event(XsltStream* S, const LeptrisPullEvent* e);
+static int sacc_begin(XsltStream* S);
+static void sacc_cleanup(XsltStream* S);
 
 typedef struct xslt_sframe {
     LeptrisDocument doc;    /* scratch doc owning node */
@@ -149,24 +223,212 @@ static int sfail_status(XsltStream* S, LeptrisStatus st,
 }
 
 /* ------------------------------------------------------------------ */
-/* Chunked output sink                                                 */
+/* Chunked output sink + streaming serializer (S5, §16)                */
 /* ------------------------------------------------------------------ */
+
+static int s_ascii_case_eq(const char* a, const char* b) {
+    if (!a || !b) return 0;
+    while (*a && *b) {
+        if (tolower((unsigned char)*a) != tolower((unsigned char)*b))
+            return 0;
+        a++;
+        b++;
+    }
+    return *a == 0 && *b == 0;
+}
+
+static int s_ws_only(const char* t, size_t n) {
+    for (size_t i = 0; i < n; i++) {
+        char c = t[i];
+        if (c != ' ' && c != '\t' && c != '\n' && c != '\r') return 0;
+    }
+    return 1;
+}
+
+static void sout_write_all(XsltStream* S, const char* data, size_t n) {
+    XsltSOut* o = &S->out;
+    size_t off = 0;
+    while (off < n) {
+        size_t take = n - off;
+        if (o->chunk && take > o->chunk) take = o->chunk;
+        size_t w = o->sink ? o->sink(o->ud, data + off, take) : 0;
+        if (w != take) {
+            o->failed = 1;
+            sfail_status(S, LEPTRIS_ERROR_IO,
+                         "output sink wrote %zu of %zu bytes", w, take);
+            return;
+        }
+        off += take;
+    }
+}
+
+/* Complete UTF-8 prefix of s[0..n): holds back a trailing partial
+ * codepoint so chunked transcoding never splits a sequence. */
+static size_t utf8_safe_prefix(const char* s, size_t n) {
+    if (!n) return 0;
+    size_t i = n;
+    size_t cont = 0;
+    while (i > 0 && cont < 3 && ((unsigned char)s[i - 1] & 0xC0) == 0x80) {
+        i--;
+        cont++;
+    }
+    if (i == 0) return n;
+    unsigned char lead = (unsigned char)s[i - 1];
+    size_t need = 0;
+    if ((lead & 0xE0) == 0xC0) need = 2;
+    else if ((lead & 0xF0) == 0xE0) need = 3;
+    else if ((lead & 0xF8) == 0xF0) need = 4;
+    if (!need) return n;
+    size_t have = n - (i - 1);
+    return have < need ? i - 1 : n;
+}
+
+/* us-ascii output: non-ASCII codepoints become numeric character
+ * references (libxslt parity, tree path's us-ascii rule). */
+static char* s_us_ascii_escape(const char* s, size_t n, size_t* out_len) {
+    size_t cap = n * 2 + 16, len = 0;
+    char* out = (char*)malloc(cap);
+    if (!out) return NULL;
+    size_t i = 0;
+    while (i < n) {
+        unsigned char c = (unsigned char)s[i];
+        if (c < 0x80) {
+            if (len + 2 > cap) {
+                size_t nc = cap * 2;
+                char* g = (char*)realloc(out, nc);
+                if (!g) { free(out); return NULL; }
+                out = g; cap = nc;
+            }
+            out[len++] = (char)c;
+            i++;
+            continue;
+        }
+        unsigned cp;
+        size_t k;
+        if ((c & 0xE0) == 0xC0) { cp = c & 0x1Fu; k = 1; }
+        else if ((c & 0xF0) == 0xE0) { cp = c & 0x0Fu; k = 2; }
+        else { cp = c & 0x07u; k = 3; }
+        i++;
+        for (size_t j = 0; j < k && i < n; j++, i++)
+            cp = (cp << 6) | ((unsigned char)s[i] & 0x3Fu);
+        char tmp[16];
+        int m = snprintf(tmp, sizeof tmp, "&#%u;", cp);
+        if (m < 0) continue;
+        while (len + (size_t)m + 1 > cap) {
+            size_t nc = cap * 2;
+            char* g = (char*)realloc(out, nc);
+            if (!g) { free(out); return NULL; }
+            out = g; cap = nc;
+        }
+        memcpy(out + len, tmp, (size_t)m);
+        len += (size_t)m;
+    }
+    out[len] = 0;
+    *out_len = len;
+    return out;
+}
+
+static int sout_enc_mode(const XsltSOut* o) {
+    const char* enc = o->encoding;
+    if (!enc || !*enc) return 0;
+    if (s_ascii_case_eq(enc, "utf-8") || s_ascii_case_eq(enc, "utf8"))
+        return 0;
+    if (s_ascii_case_eq(enc, "us-ascii") || s_ascii_case_eq(enc, "ascii"))
+        return 1;
+    return 2;
+}
+
+#ifndef LEPTRIS_HAS_ICONV
+/* Minimal UTF-8 -> ISO-8859-1 transcoder for builds without iconv
+ * (same rule as xslt_public.c's tree-path fallback). */
+static char* latin1_from_utf8_lite(const char* enc, const char* s,
+                                   size_t n, size_t* out_len) {
+    if (!s_ascii_case_eq(enc, "ISO-8859-1") &&
+        !s_ascii_case_eq(enc, "ISO8859-1") &&
+        !s_ascii_case_eq(enc, "LATIN1") &&
+        !s_ascii_case_eq(enc, "LATIN-1"))
+        return NULL;
+    char* out = (char*)malloc(n + 1);
+    if (!out) return NULL;
+    size_t w = 0;
+    for (size_t i = 0; i < n;) {
+        unsigned char c = (unsigned char)s[i];
+        unsigned cp = c;
+        size_t len = 1;
+        if (c >= 0xC2 && c <= 0xDF) len = 2;
+        else if (c >= 0xE0 && c <= 0xEF) len = 3;
+        else if (c >= 0xF0 && c <= 0xF4) len = 4;
+        if (len > 1) {
+            int ok = 1;
+            cp = c & (unsigned)(0x7Fu >> len);
+            for (size_t k = 1; k < len; k++) {
+                if (i + k >= n ||
+                    ((unsigned char)s[i + k] & 0xC0) != 0x80) {
+                    ok = 0;
+                    break;
+                }
+                cp = (cp << 6) | ((unsigned char)s[i + k] & 0x3Fu);
+            }
+            if (!ok) { cp = c; len = 1; }
+        }
+        i += len;
+        out[w++] = (cp <= 0xFF) ? (char)cp : '?';
+    }
+    *out_len = w;
+    return out;
+}
+#endif
 
 static void sout_flush(XsltStream* S, int force) {
     XsltSOut* o = &S->out;
     if (o->failed || S->failed) return;
     if (o->buf->size == 0) return;
     if (!force && o->buf->size < o->chunk) return;
-    size_t n = o->buf->size;
-    size_t w = o->sink ? o->sink(o->ud, o->buf->data, n) : 0;
-    if (w != n) {
-        o->failed = 1;
-        sfail_status(S, LEPTRIS_ERROR_IO,
-                     "output sink wrote %zu of %zu bytes", w, n);
+    int mode = sout_enc_mode(o);
+    if (mode == 0) {
+        sout_write_all(S, o->buf->data, o->buf->size);
+        o->buf->size = 0;
+        if (o->buf->data) o->buf->data[0] = 0;
         return;
     }
-    o->buf->size = 0;
-    if (o->buf->data) o->buf->data[0] = 0;
+    size_t safe = utf8_safe_prefix(o->buf->data, o->buf->size);
+    if (safe == 0) {
+        if (!force) return;
+        safe = o->buf->size;
+    }
+    if (mode == 1) {
+        size_t el = 0;
+        char* esc = s_us_ascii_escape(o->buf->data, safe, &el);
+        if (esc) {
+            sout_write_all(S, esc, el);
+            free(esc);
+        } else {
+            sout_write_all(S, o->buf->data, safe);
+        }
+    } else {
+        char* conv = NULL;
+        size_t outlen = 0;
+#ifdef LEPTRIS_HAS_ICONV
+        conv = leptris_encoding_convert("UTF-8", o->encoding,
+                                        o->buf->data, safe, &outlen);
+#else
+        conv = latin1_from_utf8_lite(o->encoding, o->buf->data, safe,
+                                     &outlen);
+#endif
+        if (conv) {
+            sout_write_all(S, conv, outlen);
+            free(conv);
+        } else if (!o->failed) {
+            /* Unrepresentable character: leave the UTF-8 bytes as-is
+             * (tree path's whole-string fallback behavior). */
+            sout_write_all(S, o->buf->data, safe);
+        }
+    }
+    if (o->failed) return;
+    size_t rem = o->buf->size - safe;
+    if (rem) memmove(o->buf->data, o->buf->data + safe, rem);
+    o->buf->size = rem;
+    if (o->buf->data) o->buf->data[rem] = 0;
 }
 
 static void sout_maybe_flush(XsltStream* S) {
@@ -175,8 +437,11 @@ static void sout_maybe_flush(XsltStream* S) {
     if (S->out.buf->size >= S->out.chunk) sout_flush(S, 0);
 }
 
+/* Append to the text-capture buffer; any capture append marks the
+ * enclosing captured element non-empty. */
 static void vcap_append(XsltStream* S, const char* s, size_t n) {
     if (!n) return;
+    if (S->cap_n > 0) S->cap_empty[S->cap_n - 1] = 0;
     if (S->vcap_len + n + 1 > S->vcap_cap) {
         size_t c = S->vcap_cap ? S->vcap_cap : 64;
         while (c < S->vcap_len + n + 1) c *= 2;
@@ -190,8 +455,9 @@ static void vcap_append(XsltStream* S, const char* s, size_t n) {
     S->vcap[S->vcap_len] = 0;
 }
 
-/* Raw bytes (markup, start/end tags): clears the pending empty tag. */
-static void sout_raw(XsltStream* S, const char* s, size_t n) {
+/* Raw bytes (markup, start/end tags, formatter whitespace): clears
+ * the pending empty tag; capture mode diverts to the text buffer. */
+static void sout_bytes(XsltStream* S, const char* s, size_t n) {
     if (S->failed || S->out.failed || !n) return;
     if (S->text_capture) {
         vcap_append(S, s, n);
@@ -199,83 +465,926 @@ static void sout_raw(XsltStream* S, const char* s, size_t n) {
     }
     S->pending_empty = 0;
     buffer_append_len(S->out.buf, s, n);
+    S->out.at_line_start = (s[n - 1] == '\n');
     sout_maybe_flush(S);
 }
 
-static void sout_raw_str(XsltStream* S, const char* s) {
-    if (s) sout_raw(S, s, strlen(s));
+/* ---- HTML element semantics (same table as the tree serializer) ---- */
+
+static unsigned s_html_flags(const char* qname) {
+    if (!qname || strchr(qname, ':')) return 0;   /* prefixed = foreign */
+    char lower[16];
+    size_t n = strlen(qname);
+    if (!n || n >= sizeof(lower)) return 0;
+    for (size_t i = 0; i < n; i++)
+        lower[i] = (char)tolower((unsigned char)qname[i]);
+    return (unsigned)html_elem_flags(lower, n);
 }
 
-/* Escaped text (#682's stream emitters: & < > CR around the run). */
-static void sout_text(XsltStream* S, const char* t) {
+static int s_is_cdata_elem(const XsltStream* S, const char* qname) {
+    const XsltStylesheet* sh = S->sheet;
+    if (!sh || !sh->out_cdata || !sh->out_cdata_count || !qname) return 0;
+    const char* colon = strchr(qname, ':');
+    const char* local = colon ? colon + 1 : qname;
+    for (size_t i = 0; i < sh->out_cdata_count; i++) {
+        const char* ent = sh->out_cdata[i];
+        if (!ent) continue;
+        if (strcmp(ent, qname) == 0) return 1;
+        if (!strchr(ent, ':') && !colon && strcmp(ent, local) == 0) return 1;
+    }
+    return 0;
+}
+
+static int s_attrs_has_xmlns(const XsltSAttr* attrs, size_t nattrs) {
+    for (size_t i = 0; i < nattrs; i++)
+        if (attrs[i].name && strcmp(attrs[i].name, "xmlns") == 0 &&
+            attrs[i].value && attrs[i].value[0])
+            return 1;
+    return 0;
+}
+
+/* ---- §16.1 character maps (mirrors xslt_apply_output_charmaps on a
+ * text span / attribute-value span) ---- */
+
+static int sout_has_charmap(const XsltStream* S) {
+    return S && S->sheet && S->sheet->out_charmap_name_count > 0 &&
+           S->sheet->charmap_count > 0;
+}
+
+static char* sout_charmap_subst(const XsltStream* S, const char* s,
+                                size_t n) {
+    const XsltStylesheet* sh = S->sheet;
+    size_t cap = n + 64, len = 0;
+    char* out = (char*)malloc(cap);
+    if (!out) return NULL;
+    int changed = 0;
+    for (size_t i = 0; i < n;) {
+        const char* repl = NULL;
+        size_t clen = 1;
+        for (size_t k = 0; k < sh->out_charmap_name_count && !repl; k++) {
+            for (size_t m = 0; m < sh->charmap_count && !repl; m++) {
+                const XsltCharMap* cm = &sh->charmaps[m];
+                if (!cm->name ||
+                    strcmp(sh->out_charmap_names[k], cm->name) != 0)
+                    continue;
+                for (size_t c = 0; c < cm->count; c++) {
+                    const char* mc = cm->chars[c];
+                    size_t ml = mc ? strlen(mc) : 0;
+                    if (ml && i + ml <= n && memcmp(s + i, mc, ml) == 0) {
+                        repl = cm->repls[c] ? cm->repls[c] : "";
+                        clen = ml;
+                        break;
+                    }
+                }
+            }
+        }
+        const char* emit;
+        size_t elen;
+        if (repl) {
+            emit = repl;
+            elen = strlen(repl);
+            changed = 1;
+        } else {
+            emit = s + i;
+            elen = 1;
+        }
+        while (len + elen + 1 > cap) {
+            size_t nc = cap * 2;
+            char* g = (char*)realloc(out, nc);
+            if (!g) { free(out); return NULL; }
+            out = g; cap = nc;
+        }
+        memcpy(out + len, emit, elen);
+        len += elen;
+        i += clen;
+    }
+    if (!changed) { free(out); return NULL; }
+    out[len] = 0;
+    return out;
+}
+
+/* ---- escaping helpers (temp copies, used when charmaps apply) ---- */
+
+static char* s_escape_text_tmp(const char* t, size_t n, size_t* out_len) {
+    size_t cap = n * 5 + 16, len = 0;
+    char* out = (char*)malloc(cap);
+    if (!out) return NULL;
+    for (size_t i = 0; i < n; i++) {
+        const char* rep = NULL;
+        size_t rl = 0;
+        switch (t[i]) {
+            case '&': rep = "&amp;"; rl = 5; break;
+            case '<': rep = "&lt;"; rl = 4; break;
+            case '>': rep = "&gt;"; rl = 4; break;
+            case '\r': rep = "&#13;"; rl = 5; break;
+            default: break;
+        }
+        if (rep) {
+            memcpy(out + len, rep, rl);
+            len += rl;
+        } else {
+            out[len++] = t[i];
+        }
+    }
+    out[len] = 0;
+    *out_len = len;
+    return out;
+}
+
+static char* s_escape_attr_xml_tmp(const char* t, size_t* out_len) {
+    size_t n = strlen(t), cap = n * 6 + 16, len = 0;
+    char* out = (char*)malloc(cap);
+    if (!out) return NULL;
+    for (size_t i = 0; i < n; i++) {
+        const char* rep = NULL;
+        size_t rl = 0;
+        switch (t[i]) {
+            case '&': rep = "&amp;"; rl = 5; break;
+            case '<': rep = "&lt;"; rl = 4; break;
+            case '>': rep = "&gt;"; rl = 4; break;
+            case '"': rep = "&quot;"; rl = 6; break;
+            case '\t': rep = "&#9;"; rl = 4; break;
+            case '\n': rep = "&#10;"; rl = 5; break;
+            case '\r': rep = "&#13;"; rl = 5; break;
+            default: break;
+        }
+        if (rep) {
+            memcpy(out + len, rep, rl);
+            len += rl;
+        } else {
+            out[len++] = t[i];
+        }
+    }
+    out[len] = 0;
+    *out_len = len;
+    return out;
+}
+
+static int s_html_uri_local(const char* name) {
+    if (!name) return 0;
+    const char* colon = strchr(name, ':');
+    const char* local = colon ? colon + 1 : name;
+    return strcmp(local, "href") == 0 || strcmp(local, "src") == 0 ||
+           strcmp(local, "name") == 0;
+}
+
+static char* s_escape_attr_html_tmp(const char* name, const char* t,
+                                    size_t* out_len) {
+    size_t n = strlen(t), cap = n * 6 + 16, len = 0;
+    char* out = (char*)malloc(cap);
+    if (!out) return NULL;
+    int uri = s_html_uri_local(name);
+    for (size_t i = 0; i < n; i++) {
+        unsigned char uc = (unsigned char)t[i];
+        if (uri && (uc <= 0x20 || uc >= 0x7f)) {
+            if (uc != '<' && uc != '>' && uc != '"' && uc != '&' &&
+                uc != '\'') {
+                out[len++] = '%';
+                out[len++] = "0123456789ABCDEF"[uc >> 4];
+                out[len++] = "0123456789ABCDEF"[uc & 0x0F];
+                continue;
+            }
+        }
+        const char* rep = NULL;
+        size_t rl = 0;
+        switch (t[i]) {
+            case '<': rep = "&lt;"; rl = 4; break;
+            case '>': rep = "&gt;"; rl = 4; break;
+            case '&': rep = "&amp;"; rl = 5; break;
+            case '"': rep = "&quot;"; rl = 6; break;
+            case '\r': rep = "&#13;"; rl = 5; break;
+            default: break;   /* tabs/newlines/apostrophes stay raw */
+        }
+        if (rep) {
+            memcpy(out + len, rep, rl);
+            len += rl;
+        } else {
+            out[len++] = t[i];
+        }
+    }
+    out[len] = 0;
+    *out_len = len;
+    return out;
+}
+
+/* Attribute value: method-aware escaping (HTML attrs/URI attrs,
+ * XML entities) + character-map substitution. */
+static void sout_attr_value_named(XsltStream* S, const char* name,
+                                  const char* t) {
     if (S->failed || S->out.failed || !t || !*t) return;
     if (S->text_capture) {
         vcap_append(S, t, strlen(t));
         return;
     }
-    S->pending_empty = 0;
-    xslt_stream_emit_text(S->out.buf, t);
-    sout_maybe_flush(S);
+    int html = S->out.method_known && S->out.method == XSTREAM_METHOD_HTML;
+    if (!sout_has_charmap(S)) {
+        if (html) {
+            size_t el = 0;
+            char* esc = s_escape_attr_html_tmp(name, t, &el);
+            if (!esc) return;
+            buffer_append_len(S->out.buf, esc, el);
+            free(esc);
+        } else {
+            xslt_stream_emit_attr_value(S->out.buf, t);
+        }
+        return;
+    }
+    size_t el = 0;
+    char* esc = html ? s_escape_attr_html_tmp(name, t, &el)
+                     : s_escape_attr_xml_tmp(t, &el);
+    if (!esc) return;
+    char* mapped = sout_charmap_subst(S, esc, el);
+    if (mapped) {
+        buffer_append(S->out.buf, mapped);
+        free(mapped);
+    } else {
+        buffer_append_len(S->out.buf, esc, el);
+    }
+    free(esc);
 }
 
-static void sout_attr_value(XsltStream* S, const char* t) {
-    if (S->failed || !t || !*t) return;
-    xslt_stream_emit_attr_value(S->out.buf, t);
+static void sout_text(XsltStream* S, const char* t);
+
+/* Escaped text emission with the optional character map applied to
+ * the serialized form (tree-path ordering: escape, then map). */
+static void sout_emit_text_escaped(XsltStream* S, const char* t, size_t n) {
+    if (S->failed || S->out.failed || !t || !n) return;
+    if (!sout_has_charmap(S)) {
+        S->pending_empty = 0;
+        if (t[n] == 0) {
+            xslt_stream_emit_text(S->out.buf, t);
+        } else {
+            char* tmp = s_dup_range(t, n);
+            if (!tmp) return;
+            xslt_stream_emit_text(S->out.buf, tmp);
+            free(tmp);
+        }
+        S->out.at_line_start =
+            S->out.buf->size > 0 &&
+            S->out.buf->data[S->out.buf->size - 1] == '\n';
+        sout_maybe_flush(S);
+        return;
+    }
+    size_t el = 0;
+    char* esc = s_escape_text_tmp(t, n, &el);
+    if (!esc) return;
+    char* mapped = sout_charmap_subst(S, esc, el);
+    if (mapped) {
+        sout_bytes(S, mapped, strlen(mapped));
+        free(mapped);
+    } else {
+        sout_bytes(S, esc, el);
+    }
+    free(esc);
 }
 
-/* Text content run with an explicit length (pull text events). */
+/* ---- output stack + prologue -------------------------------- */
+
+static XsltSOutFrame* sout_push_frame(XsltStream* S) {
+    XsltSOut* o = &S->out;
+    if (o->nframes == o->frames_cap) {
+        size_t c = o->frames_cap ? o->frames_cap * 2 : 16;
+        XsltSOutFrame* g =
+            (XsltSOutFrame*)realloc(o->frames, c * sizeof(*g));
+        if (!g) {
+            sfail_status(S, LEPTRIS_ERROR_MEMORY, "out of memory");
+            return NULL;
+        }
+        o->frames = g;
+        o->frames_cap = c;
+    }
+    XsltSOutFrame* f = &o->frames[o->nframes++];
+    memset(f, 0, sizeof(*f));
+    return f;
+}
+
+static void sout_free_frame(XsltSOutFrame* f) {
+    free(f->qname);
+    free(f->ws_buf);
+    f->qname = NULL;
+    f->ws_buf = NULL;
+}
+
+static void sout_prologue_append(XsltStream* S, const char* s, size_t n) {
+    if (!n) return;
+    XsltSOut* o = &S->out;
+    buffer_append_len(o->buf, s, n);
+    o->at_line_start = (s[n - 1] == '\n');
+}
+
+/* §16.2 doctype-system / doctype-public (+ the html version="5"
+ * HTML5 doctype), emitted right before the root element. */
+static void sout_emit_doctype(XsltStream* S, const char* qname) {
+    XsltSOut* o = &S->out;
+    if (o->root_seen) return;
+    o->root_seen = 1;
+    const XsltStylesheet* sh = S->sheet;
+    if (!sh || o->method == XSTREAM_METHOD_TEXT) return;
+    const char* pub = sh->out_doctype_public;
+    const char* sys = sh->out_doctype_system;
+    int html5 = o->method == XSTREAM_METHOD_HTML && sh->out_version &&
+                sh->out_version[0] == '5';
+    if (!html5 && !pub && !sys) return;
+    const char* local = qname ? qname : "doc";
+    const char* colon = strchr(local, ':');
+    if (colon) local = colon + 1;
+    size_t cap = 40 + strlen(local) + (pub ? strlen(pub) : 0) +
+                 (sys ? strlen(sys) : 0);
+    char* d = (char*)malloc(cap);
+    if (!d) return;
+    int n;
+    if (html5) {
+        n = snprintf(d, cap, "<!DOCTYPE html>\n");
+    } else if (pub && sys) {
+        n = snprintf(d, cap, "<!DOCTYPE %s PUBLIC \"%s\" \"%s\">\n",
+                     local, pub, sys);
+    } else if (pub) {
+        n = snprintf(d, cap, "<!DOCTYPE %s PUBLIC \"%s\">\n", local, pub);
+    } else {
+        n = snprintf(d, cap, "<!DOCTYPE %s SYSTEM \"%s\">\n", local, sys);
+    }
+    if (n > 0) sout_prologue_append(S, d, (size_t)n);
+    free(d);
+}
+
+/* Resolve the output method (incl. the §16.1 unqualified-html root
+ * sniff when xsl:output names no method) and emit the XML
+ * declaration / root doctype once. */
+static void sout_ensure_started(XsltStream* S, int elem, const char* qname,
+                                const XsltSAttr* attrs, size_t nattrs) {
+    XsltSOut* o = &S->out;
+    const XsltStylesheet* sh = S->sheet;
+    if (o->started) {
+        if (elem && o->nframes == 0) sout_emit_doctype(S, qname);
+        return;
+    }
+    if (!o->method_known) {
+        int html = 0;
+        if (elem && qname && !strchr(qname, ':') &&
+            s_ascii_case_eq(qname, "html") &&
+            !s_attrs_has_xmlns(attrs, nattrs))
+            html = 1;
+        o->method = html ? XSTREAM_METHOD_HTML : XSTREAM_METHOD_XML;
+        o->method_known = 1;
+        o->indent = (sh && sh->out_indent >= 0) ? sh->out_indent
+                                                : (html ? 1 : 0);
+    }
+    if (o->method == XSTREAM_METHOD_XML && sh && !sh->out_omit_decl) {
+        sout_prologue_append(S, "<?xml version=\"1.0\"", 19);
+        if (sh->out_encoding && *sh->out_encoding) {
+            sout_prologue_append(S, " encoding=\"", 11);
+            sout_prologue_append(S, sh->out_encoding,
+                                 strlen(sh->out_encoding));
+            sout_prologue_append(S, "\"", 1);
+        }
+        if (sh->out_standalone >= 0) {
+            sout_prologue_append(S, " standalone=\"", 13);
+            sout_prologue_append(S, sh->out_standalone ? "yes" : "no",
+                                 sh->out_standalone ? 3 : 2);
+            sout_prologue_append(S, "\"", 1);
+        }
+        sout_prologue_append(S, "?>\n", 3);
+    }
+    o->started = 1;
+    if (elem && o->nframes == 0) sout_emit_doctype(S, qname);
+}
+
+/* ---- cdata-section-elements runs + held ws-only text -------- */
+
+static void sout_cd_run_open(XsltStream* S, XsltSOutFrame* f) {
+    if (!f->cd_open) {
+        sout_bytes(S, "<![CDATA[", 9);
+        f->cd_open = 1;
+    }
+}
+
+static void sout_cd_run_close(XsltStream* S, XsltSOutFrame* f) {
+    if (f->cd_open) {
+        sout_bytes(S, "]]>", 3);
+        f->cd_open = 0;
+    }
+}
+
+/* CDATA body content: split any "]]>" across section boundaries
+ * (same bytes as serialize.c's emit_cdata_body). */
+static void sout_cd_run_body(XsltStream* S, const char* s, size_t n) {
+    size_t i = 0;
+    while (i < n) {
+        size_t j = i;
+        while (j + 3 <= n && !(s[j] == ']' && s[j + 1] == ']' &&
+                               s[j + 2] == '>'))
+            j++;
+        if (j + 3 <= n) {
+            sout_bytes(S, s + i, j + 2 - i);
+            sout_bytes(S, "]]><![CDATA[", 12);
+            i = j + 2;
+        } else {
+            sout_bytes(S, s + i, n - i);
+            i = n;
+        }
+    }
+}
+
+static void sout_ws_hold(XsltStream* S, XsltSOutFrame* f, const char* t,
+                         size_t n) {
+    if (f->ws_len + n + 1 > f->ws_cap) {
+        size_t c = f->ws_cap ? f->ws_cap : 32;
+        while (c < f->ws_len + n + 1) c *= 2;
+        char* g = (char*)realloc(f->ws_buf, c);
+        if (!g) return;
+        f->ws_buf = g;
+        f->ws_cap = c;
+    }
+    memcpy(f->ws_buf + f->ws_len, t, n);
+    f->ws_len += n;
+    f->ws_buf[f->ws_len] = 0;
+    f->ws_pending = 1;
+    (void)S;
+}
+static void sout_ws_clear(XsltSOutFrame* f) {
+    f->ws_pending = 0;
+    f->ws_len = 0;
+    if (f->ws_buf) f->ws_buf[0] = 0;
+}
+
+/* A held ws-only text becomes part of a complex cdata element's run
+ * as soon as another child (or another text node) appears. Character
+ * maps do not apply inside CDATA sections (tree-path parity). */
+static void sout_ws_to_run(XsltStream* S, XsltSOutFrame* f) {
+    if (!f->ws_pending) return;
+    sout_cd_run_open(S, f);
+    sout_cd_run_body(S, f->ws_buf, f->ws_len);
+    sout_ws_clear(f);
+}
+
+static void sout_cd_interrupt(XsltStream* S, XsltSOutFrame* f) {
+    if (!f) return;
+    if (f->ws_pending) sout_ws_to_run(S, f);
+    if (f->cd_open) sout_cd_run_close(S, f);
+}
+
+/* ---- §16.2 html meta charset injection ---------------------- */
+
+static void sout_emit_injected_meta(XsltStream* S) {
+    const char* enc = (S->sheet && S->sheet->out_encoding &&
+                       *S->sheet->out_encoding)
+        ? S->sheet->out_encoding : "UTF-8";
+    sout_bytes(S, "<meta charset=\"", 15);
+    sout_bytes(S, enc, strlen(enc));
+    sout_bytes(S, "\">", 2);
+}
+
+/* Decide on the deferred <head> meta injection at the first child
+ * token: an author meta carrying charset/http-equiv wins, otherwise
+ * the injected meta becomes the head's first child. */
+static void sout_meta_pending_resolve(XsltStream* S, XsltSOutFrame* p,
+                                      const char* child_qname,
+                                      const XsltSAttr* attrs, size_t nattrs,
+                                      int is_elem) {
+    if (!p || !p->head_meta) return;
+    p->head_meta = 0;
+    if (is_elem && child_qname) {
+        const char* local = child_qname;
+        const char* colon = strchr(local, ':');
+        if (colon) local = colon + 1;
+        if (strcmp(local, "meta") == 0) {
+            for (size_t i = 0; i < nattrs; i++) {
+                const char* an = attrs[i].name;
+                if (an && (strcmp(an, "charset") == 0 ||
+                           strcmp(an, "http-equiv") == 0))
+                    return;
+            }
+        }
+    }
+    sout_emit_injected_meta(S);
+    p->had_child = 1;
+    p->last_text = 0;
+}
+
+/* ---- XML adaptive indentation (/ indent="yes") ------------- */
+
+static void sout_indent_spaces(XsltStream* S, size_t level) {
+    char sp[64];
+    memset(sp, ' ', sizeof(sp));
+    size_t n = level * 2;
+    while (n > 0) {
+        size_t k = n < sizeof(sp) ? n : sizeof(sp);
+        sout_bytes(S, sp, k);
+        n -= k;
+    }
+}
+
+/* Separator before a child element/comment/PI of a non-mixed parent:
+ * newline (unless already at line start) + 2 spaces per open level. */
+static void sout_xml_sep(XsltStream* S) {
+    XsltSOut* o = &S->out;
+    if (!o->at_line_start) sout_bytes(S, "\n", 1);
+    sout_indent_spaces(S, o->nframes);
+}
+
+/* ---- text / markup emitters -------------------------------- */
+
+/* Escaped text (#682's stream emitters: & < > CR around the run),
+ * method-aware: raw under method=text and html rawtext parents,
+ * CDATA inside cdata-section-elements, character maps where set. */
 static void sout_text_len(XsltStream* S, const char* t, size_t n) {
-    if (!t || !n) return;
+    if (S->failed || S->out.failed || !t || !n) return;
     if (S->text_capture) {
         vcap_append(S, t, n);
         return;
     }
-    if (t[n] == 0) {
-        sout_text(S, t);
+    XsltSOut* o = &S->out;
+    if (o->method_known && o->method == XSTREAM_METHOD_TEXT) {
+        sout_bytes(S, t, n);
         return;
     }
-    char* tmp = s_dup_range(t, n);
-    if (!tmp) return;
-    sout_text(S, tmp);
-    free(tmp);
+    if (!o->method_known) sout_ensure_started(S, 0, NULL, NULL, 0);
+    if (o->method == XSTREAM_METHOD_TEXT) {
+        sout_bytes(S, t, n);
+        return;
+    }
+    XsltSOutFrame* p = o->nframes ? &o->frames[o->nframes - 1] : NULL;
+    if (p) sout_meta_pending_resolve(S, p, NULL, NULL, 0, 0);
+    if (p && p->is_cdata) {
+        /* cdata-section-elements: character maps do not apply inside
+         * CDATA sections (tree-path parity); a lone ws-only child
+         * keeps the plain unescaped form of the text-only fast path. */
+        if (s_ws_only(t, n)) {
+            if (!p->had_child && !p->cd_open && !p->ws_pending) {
+                sout_ws_hold(S, p, t, n);
+            } else {
+                if (p->ws_pending) sout_ws_to_run(S, p);
+                sout_cd_run_open(S, p);
+                sout_cd_run_body(S, t, n);
+            }
+        } else {
+            if (p->ws_pending) sout_ws_to_run(S, p);
+            sout_cd_run_open(S, p);
+            sout_cd_run_body(S, t, n);
+        }
+        p->had_child = 1;
+        p->last_text = 1;
+        p->noformat = 1;
+        return;
+    }
+    if (p && o->method == XSTREAM_METHOD_HTML &&
+        (p->html_flags & HTML_F_RAW)) {
+        if (sout_has_charmap(S)) {
+            char* mapped = sout_charmap_subst(S, t, n);
+            if (mapped) {
+                sout_bytes(S, mapped, strlen(mapped));
+                free(mapped);
+            } else {
+                sout_bytes(S, t, n);
+            }
+        } else {
+            sout_bytes(S, t, n);
+        }
+        p->had_child = 1;
+        p->last_text = 1;
+        p->noformat = 1;
+        return;
+    }
+    sout_emit_text_escaped(S, t, n);
+    if (p) {
+        p->had_child = 1;
+        p->last_text = 1;
+        p->noformat = 1;
+    }
 }
 
-/* Emit an element's start tag from the raw parts ("<name a="v">"; the
- * '>' is left replaceable for the empty-element rewrite). */
-static void sout_raw_start_tag(XsltStream* S, const char* qname,
-                               const XsltSAttr* attrs, size_t nattrs) {
-    if (S->failed || S->out.failed) return;
-    S->pending_empty = 0;
-    char buf[64];
-    size_t n = snprintf(buf, sizeof(buf), "<%s", qname ? qname : "element");
-    sout_raw(S, buf, n);
+static void sout_text(XsltStream* S, const char* t) {
+    if (t) sout_text_len(S, t, strlen(t));
+}
+
+/* disable-output-escaping text: verbatim (no escaping, no CDATA
+ * wrapping), character maps still apply over the text span. */
+static void sout_doe_text(XsltStream* S, const char* t, size_t n) {
+    if (S->failed || S->out.failed || !t || !n) return;
+    if (S->text_capture) {
+        vcap_append(S, t, n);
+        return;
+    }
+    XsltSOut* o = &S->out;
+    if (o->method_known && o->method == XSTREAM_METHOD_TEXT) {
+        sout_bytes(S, t, n);
+        return;
+    }
+    if (!o->method_known) sout_ensure_started(S, 0, NULL, NULL, 0);
+    if (o->method == XSTREAM_METHOD_TEXT) {
+        sout_bytes(S, t, n);
+        return;
+    }
+    XsltSOutFrame* p = o->nframes ? &o->frames[o->nframes - 1] : NULL;
+    if (p) {
+        sout_meta_pending_resolve(S, p, NULL, NULL, 0, 0);
+        if (p->is_cdata) sout_cd_interrupt(S, p);
+    }
+    if (sout_has_charmap(S)) {
+        char* mapped = sout_charmap_subst(S, t, n);
+        if (mapped) {
+            sout_bytes(S, mapped, strlen(mapped));
+            free(mapped);
+        } else {
+            sout_bytes(S, t, n);
+        }
+    } else {
+        sout_bytes(S, t, n);
+    }
+    if (p) {
+        p->had_child = 1;
+        p->last_text = 1;
+        p->noformat = 1;
+    }
+}
+
+/* Capture-mode element start/end (markup built inside comment / PI /
+ * value-of content bodies while text_capture is active). */
+static void sout_cap_push(XsltStream* S, const char* nm) {
+    if (S->cap_n == S->cap_cap) {
+        size_t c = S->cap_cap ? S->cap_cap * 2 : 8;
+        char** g = (char**)realloc(S->cap_names, c * sizeof(*g));
+        if (!g) return;
+        S->cap_names = g;
+        unsigned char* e =
+            (unsigned char*)realloc(S->cap_empty, c * sizeof(*e));
+        if (!e) return;
+        S->cap_empty = e;
+        S->cap_cap = c;
+    }
+    S->cap_names[S->cap_n] = leptris_strdup(nm ? nm : "element");
+    S->cap_empty[S->cap_n] = 1;
+    S->cap_n++;
+}
+
+static void sout_capture_elem_start(XsltStream* S, const char* qname,
+                                    const XsltSAttr* attrs, size_t nattrs) {
+    const char* nm = qname ? qname : "element";
+    sout_bytes(S, "<", 1);
+    sout_bytes(S, nm, strlen(nm));
     for (size_t i = 0; i < nattrs; i++) {
         if (!attrs[i].name) continue;
-        sout_raw(S, " ", 1);
-        sout_raw_str(S, attrs[i].name);
-        sout_raw(S, "=\"", 2);
-        sout_attr_value(S, attrs[i].value ? attrs[i].value : "");
-        sout_raw(S, "\"", 1);
+        sout_bytes(S, " ", 1);
+        sout_bytes(S, attrs[i].name, strlen(attrs[i].name));
+        sout_bytes(S, "=\"", 2);
+        if (attrs[i].value)
+            sout_bytes(S, attrs[i].value, strlen(attrs[i].value));
+        sout_bytes(S, "\"", 1);
     }
-    sout_raw(S, ">", 1);
-    S->pending_empty = 1;
+    sout_bytes(S, ">", 1);
+    sout_cap_push(S, nm);
 }
 
-/* Close an element started by sout_raw_start_tag: an element that
- * produced no content becomes <name/> (the serializer's empty form). */
-static void sout_raw_end_tag(XsltStream* S, const char* qname) {
-    if (S->failed || S->out.failed) return;
-    if (S->pending_empty && S->out.buf->size > 0) {
-        S->out.buf->data[S->out.buf->size - 1] = '/';
-        buffer_append_char(S->out.buf, '>');
-        S->pending_empty = 0;
+static void sout_capture_elem_end(XsltStream* S) {
+    if (S->cap_n == 0) return;
+    size_t idx = --S->cap_n;
+    char* nm = S->cap_names[idx];
+    unsigned char empty = S->cap_empty[idx];
+    S->cap_names[idx] = NULL;
+    if (empty) {
+        sout_bytes(S, "/>", 2);
     } else {
-        S->pending_empty = 0;
-        sout_raw(S, "</", 2);
-        sout_raw_str(S, qname ? qname : "element");
-        sout_raw(S, ">", 1);
+        sout_bytes(S, "</", 2);
+        sout_bytes(S, nm ? nm : "element", strlen(nm ? nm : "element"));
+        sout_bytes(S, ">", 1);
     }
-    sout_maybe_flush(S);
+    free(nm);
+}
+
+/* Element start: method resolution + prologue on the first token,
+ * html head-meta injection, XML adaptive indent, cdata run
+ * interruption, then `<name attr="v"...>`. */
+static void sout_elem_start(XsltStream* S, const char* qname,
+                            const XsltSAttr* attrs, size_t nattrs) {
+    if (S->failed || S->out.failed) return;
+    if (S->text_capture) {
+        sout_capture_elem_start(S, qname, attrs, nattrs);
+        return;
+    }
+    XsltSOut* o = &S->out;
+    if (o->method_known && o->method == XSTREAM_METHOD_TEXT) return;
+    const char* nm = qname ? qname : "element";
+    sout_ensure_started(S, 1, nm, attrs, nattrs);
+    if (o->method == XSTREAM_METHOD_TEXT) return;
+    size_t depth = o->nframes;
+    XsltSOutFrame* p = depth ? &o->frames[depth - 1] : NULL;
+    if (p) sout_meta_pending_resolve(S, p, nm, attrs, nattrs, 1);
+    if (o->method == XSTREAM_METHOD_XML && o->indent && p &&
+        !p->noformat)
+        sout_xml_sep(S);
+    if (p) sout_cd_interrupt(S, p);
+    sout_bytes(S, "<", 1);
+    sout_bytes(S, nm, strlen(nm));
+    for (size_t i = 0; i < nattrs; i++) {
+        if (!attrs[i].name) continue;
+        sout_bytes(S, " ", 1);
+        sout_bytes(S, attrs[i].name, strlen(attrs[i].name));
+        sout_bytes(S, "=\"", 2);
+        sout_attr_value_named(S, attrs[i].name,
+                              attrs[i].value ? attrs[i].value : "");
+        sout_bytes(S, "\"", 1);
+    }
+    if (S->failed || o->failed) return;
+    /* The final '>' is appended WITHOUT the flush check: the start
+     * tag must stay in the buffer until the element closes so the
+     * pending-empty rewrite (XML "/>", html void/empty) can act on
+     * it under any chunk size. */
+    S->pending_empty = 0;
+    buffer_append_char(o->buf, '>');
+    o->at_line_start = 0;
+    S->pending_empty = 1;
+    int parent_noformat = (p && p->noformat) ? 1 : 0;
+    if (p) {
+        p->had_child = 1;
+        p->last_text = 0;
+    }
+    XsltSOutFrame* f = sout_push_frame(S);
+    if (!f) return;
+    f->qname = leptris_strdup(nm);
+    f->html_flags = (o->method == XSTREAM_METHOD_HTML)
+        ? s_html_flags(nm) : 0;
+    f->is_cdata = s_is_cdata_elem(S, nm);
+    f->noformat = (o->method == XSTREAM_METHOD_XML && o->indent &&
+                   parent_noformat) ? 1 : 0;
+    f->head_meta = (o->method == XSTREAM_METHOD_HTML && depth == 1 &&
+                    strcmp(nm, "head") == 0) ? 1 : 0;
+}
+
+/* Element end: cdata run close, empty-element form (XML `/>`, html
+ * void at `>`, html non-void `</name>`), XML indent before close,
+ * then the parent's post-child bookkeeping. */
+static void sout_elem_end(XsltStream* S, const char* qname) {
+    (void)qname;
+    if (S->failed || S->out.failed) return;
+    if (S->text_capture) {
+        sout_capture_elem_end(S);
+        return;
+    }
+    XsltSOut* o = &S->out;
+    if (o->method_known && o->method == XSTREAM_METHOD_TEXT) return;
+    if (o->nframes == 0) return;
+    XsltSOutFrame* f = &o->frames[o->nframes - 1];
+    const char* nm = f->qname ? f->qname : "element";
+    if (f->is_cdata && f->ws_pending) {
+        char* mapped = sout_has_charmap(S)
+            ? sout_charmap_subst(S, f->ws_buf, f->ws_len) : NULL;
+        if (mapped) {
+            sout_bytes(S, mapped, strlen(mapped));
+            free(mapped);
+        } else {
+            sout_bytes(S, f->ws_buf, f->ws_len);
+        }
+        sout_ws_clear(f);
+    }
+    if (f->cd_open) sout_cd_run_close(S, f);
+    if (f->head_meta) {
+        f->head_meta = 0;
+        sout_emit_injected_meta(S);
+    }
+    if (S->pending_empty) {
+        if (o->method == XSTREAM_METHOD_HTML) {
+            S->pending_empty = 0;
+            if (!(f->html_flags & HTML_F_EMPTY)) {
+                sout_bytes(S, "</", 2);
+                sout_bytes(S, nm, strlen(nm));
+                sout_bytes(S, ">", 1);
+            }
+        } else {
+            /* XML self-closing: rewrite the start tag's '>' to '/>' */
+            if (o->buf->size > 0 &&
+                o->buf->data[o->buf->size - 1] == '>') {
+                o->buf->data[o->buf->size - 1] = '/';
+                buffer_append_char(o->buf, '>');
+                o->buf->data[o->buf->size] = 0;
+                o->at_line_start = 0;
+                S->pending_empty = 0;
+                sout_maybe_flush(S);
+            } else {
+                S->pending_empty = 0;
+                sout_bytes(S, "</", 2);
+                sout_bytes(S, nm, strlen(nm));
+                sout_bytes(S, ">", 1);
+            }
+        }
+    } else {
+        if (o->method == XSTREAM_METHOD_XML && o->indent &&
+            !f->noformat && f->had_child) {
+            if (!o->at_line_start) sout_bytes(S, "\n", 1);
+            sout_indent_spaces(S, o->nframes - 1);
+        }
+        sout_bytes(S, "</", 2);
+        sout_bytes(S, nm, strlen(nm));
+        sout_bytes(S, ">", 1);
+    }
+    sout_free_frame(f);
+    o->nframes--;
+    if (o->nframes > 0) {
+        XsltSOutFrame* p = &o->frames[o->nframes - 1];
+        p->had_child = 1;
+        p->last_text = 0;
+        if (o->method == XSTREAM_METHOD_XML && o->indent &&
+            !p->noformat)
+            sout_bytes(S, "\n", 1);
+    }
+}
+
+static void sout_comment(XsltStream* S, const char* body, size_t n) {
+    if (S->failed || S->out.failed) return;
+    if (S->text_capture) {
+        sout_bytes(S, "<!--", 4);
+        if (body && n) sout_bytes(S, body, n);
+        sout_bytes(S, "-->", 3);
+        return;
+    }
+    XsltSOut* o = &S->out;
+    if (o->method_known && o->method == XSTREAM_METHOD_TEXT) return;
+    if (!o->method_known) sout_ensure_started(S, 0, NULL, NULL, 0);
+    if (o->method == XSTREAM_METHOD_TEXT) return;
+    XsltSOutFrame* p = o->nframes ? &o->frames[o->nframes - 1] : NULL;
+    if (p) {
+        sout_meta_pending_resolve(S, p, NULL, NULL, 0, 0);
+        sout_cd_interrupt(S, p);
+    }
+    if (o->method == XSTREAM_METHOD_XML && o->indent && p &&
+        !p->noformat)
+        sout_xml_sep(S);
+    sout_bytes(S, "<!--", 4);
+    if (body && n) sout_bytes(S, body, n);
+    sout_bytes(S, "-->", 3);
+    if (p) {
+        p->had_child = 1;
+        p->last_text = 0;
+        if (o->method == XSTREAM_METHOD_XML && o->indent &&
+            !p->noformat)
+            sout_bytes(S, "\n", 1);
+    }
+}
+
+static void sout_pi(XsltStream* S, const char* target, const char* data,
+                    size_t dlen) {
+    if (S->failed || S->out.failed) return;
+    if (S->text_capture) {
+        sout_bytes(S, "<?", 2);
+        if (target) sout_bytes(S, target, strlen(target));
+        if (data && dlen) {
+            sout_bytes(S, " ", 1);
+            sout_bytes(S, data, dlen);
+        }
+        sout_bytes(S, "?>", 2);
+        return;
+    }
+    XsltSOut* o = &S->out;
+    if (o->method_known && o->method == XSTREAM_METHOD_TEXT) return;
+    if (!o->method_known) sout_ensure_started(S, 0, NULL, NULL, 0);
+    if (o->method == XSTREAM_METHOD_TEXT) return;
+    XsltSOutFrame* p = o->nframes ? &o->frames[o->nframes - 1] : NULL;
+    if (p) {
+        sout_meta_pending_resolve(S, p, NULL, NULL, 0, 0);
+        sout_cd_interrupt(S, p);
+    }
+    if (o->method == XSTREAM_METHOD_XML && o->indent && p &&
+        !p->noformat)
+        sout_xml_sep(S);
+    sout_bytes(S, "<?", 2);
+    if (target) sout_bytes(S, target, strlen(target));
+    if (data && dlen) {
+        sout_bytes(S, " ", 1);
+        sout_bytes(S, data, dlen);
+    }
+    /* §16.2: html PIs close with '>' (no trailing '?'). */
+    if (o->method == XSTREAM_METHOD_HTML)
+        sout_bytes(S, ">", 1);
+    else
+        sout_bytes(S, "?>", 2);
+    if (p) {
+        p->had_child = 1;
+        p->last_text = 0;
+        if (o->method == XSTREAM_METHOD_XML && o->indent &&
+            !p->noformat)
+            sout_bytes(S, "\n", 1);
+    }
+}
+
+/* End of the transform: resolve an empty result's prologue, write
+ * libxslt's single trailing newline when indenting, flush the tail. */
+static void sout_finish(XsltStream* S) {
+    if (S->failed || S->out.failed) return;
+    XsltSOut* o = &S->out;
+    if (!o->method_known) sout_ensure_started(S, 0, NULL, NULL, 0);
+    if (o->method != XSTREAM_METHOD_TEXT && o->indent && o->root_seen)
+        sout_bytes(S, "\n", 1);
+    sout_flush(S, 1);
+}
+
+/* Start tag helper kept from the S3 API: unified on the S5
+ * serializer (html void/rawtext, cdata, method, indent). */
+static void sout_raw_start_tag(XsltStream* S, const char* qname,
+                               const XsltSAttr* attrs, size_t nattrs) {
+    sout_elem_start(S, qname, attrs, nattrs);
+}
+
+static void sout_raw_end_tag(XsltStream* S, const char* qname) {
+    sout_elem_end(S, qname);
 }
 
 /* ------------------------------------------------------------------ */
@@ -350,6 +1459,10 @@ static const LeptrisPullEvent* stream_next_event(XsltStream* S) {
             continue;
         }
         if (e->type == LEPTRIS_PULL_END_DOCUMENT) S->at_end = 1;
+        /* #2684 S4: streaming accumulators fold each event as it passes
+         * (before the caller sees the event, so a template dispatched on
+         * the START_ELEMENT already reads the node's before snapshot). */
+        if (S->acc.enabled && sacc_event(S, e) != 0) return NULL;
         return e;
     }
 }
@@ -422,18 +1535,10 @@ static int stream_open_push_real(XsltStream* S) {
     return 0;
 }
 
-/* Depth-only open entry (capture / skip internals: descendants inside a
- * captured or skipped subtree are handled from the DOM or dropped). */
-static int stream_open_push_dummy(XsltStream* S) {
-    XsltSOpen* o = open_grow(S);
-    if (!o) return -1;
-    if (S->open_n > XSTREAM_MAX_DEPTH) {
-        sfail(S, "streamed input nesting exceeds %d levels",
-              XSTREAM_MAX_DEPTH);
-        return -1;
-    }
-    return 0;
-}
+/* Every START_ELEMENT is pushed with its name and attributes, including
+ * nodes inside captured/skipped/built-in-forwarded subtrees: the
+ * streaming accumulator fold (S4) matches rules and rebuilds path
+ * windows for every node, not only the dispatched ones. */
 
 static void stream_open_pop(XsltStream* S) {
     if (S->open_n == 0) return;
@@ -534,6 +1639,495 @@ static LeptrisDocument stream_doc_push(XsltStream* S, LeptrisDocument doc) {
     S->ex->source = doc;
     stream_doc_bind(S, doc);
     return saved;
+}
+
+/* ------------------------------------------------------------------ */
+/* Streaming accumulators (#2684 S4, XSLT 3.0 §18.2/§19)               */
+/*                                                                     */
+/* The event fold mirrors the tree path's acc_fold_node: every node    */
+/* has a start event and an end event; the LAST rule in declaration    */
+/* order matching the node in the right phase fires and its select     */
+/* (or sequence-constructor body) replaces the running value with      */
+/* $value bound to the previous one. before(depth) is snapshotted      */
+/* after the node's start event, after(depth) after its end event.     */
+/* Text/comment/PI nodes have no children: their start and end events  */
+/* both fire at the single pull event. The document node is depth 0.   */
+/* ------------------------------------------------------------------ */
+
+static struct leptris_xpath_result* sacc_empty_ns(void) {
+    struct leptris_xpath_result* r = xpath_result_new(XPATH_RESULT_NODESET);
+    if (!r) return NULL;
+    r->value.nodeset_value = xpath_nodeset_new();
+    if (!r->value.nodeset_value) {
+        xpath_result_free(r);
+        return NULL;
+    }
+    return r;
+}
+
+static void sacc_store_snap(XsltSAccInst* inst, size_t d, int after,
+                            struct leptris_xpath_result* v) {
+    if (d > XSTREAM_MAX_DEPTH + 1) {
+        if (v) leptris_xpath_result_free(v);
+        return;
+    }
+    struct leptris_xpath_result** slot =
+        after ? &inst->after[d] : &inst->before[d];
+    if (*slot) leptris_xpath_result_free(*slot);
+    *slot = v;
+}
+
+/* Copy the current pull event's attributes into a fresh array. */
+static int sacc_pull_attrs(XsltStream* S, XsltSAttr** out, size_t* out_n) {
+    *out = NULL;
+    *out_n = 0;
+    size_t n = leptris_pull_attr_count(S->pull);
+    if (!n) return 0;
+    XsltSAttr* at = (XsltSAttr*)calloc(n, sizeof(XsltSAttr));
+    if (!at) return -1;
+    size_t k = 0;
+    for (size_t i = 0; i < n; i++) {
+        const char* an = leptris_pull_attr_name(S->pull, i);
+        const char* av = leptris_pull_attr_value(S->pull, i);
+        at[k].name = leptris_strdup(an ? an : "");
+        at[k].value = leptris_strdup(av ? av : "");
+        if (at[k].name && at[k].value) k++;
+    }
+    *out = at;
+    *out_n = k;
+    return 0;
+}
+
+static void sacc_free_attrs(XsltSAttr* at, size_t n) {
+    if (!at) return;
+    for (size_t i = 0; i < n; i++) {
+        free(at[i].name);
+        free(at[i].value);
+    }
+    free(at);
+}
+
+/* Build a scratch document whose root..parent chain is S->open[0, upto)
+ * and, when `ev_name` is non-NULL, one extra element from the current
+ * START_ELEMENT pull event (name + attributes). Returns the top element
+ * (or the open-stack top when ev_name is NULL) and *out_doc, which the
+ * caller frees. NULL on allocation failure. */
+static LeptrisElement sacc_build_path(XsltStream* S, size_t upto,
+                                      const char* ev_name,
+                                      LeptrisDocument* out_doc) {
+    *out_doc = NULL;
+    LeptrisDocument doc = leptris_document_create();
+    if (!doc) return NULL;
+    LeptrisElement parent = NULL;
+    for (size_t i = 0; i < upto; i++) {
+        XsltSOpen* o = &S->open[i];
+        if (!o->name) continue;
+        LeptrisElement e =
+            stream_make_elem(S, doc, o->name, o->attrs, o->nattrs);
+        if (!e) {
+            leptris_document_free(doc);
+            return NULL;
+        }
+        if (!parent) {
+            leptris_document_set_root(doc, e);
+            LeptrisElement r = leptris_document_root(doc);
+            parent = r ? r : e;
+        } else {
+            leptris_element_append_child_internal(parent, (LeptrisNode*)e);
+            parent = e;
+        }
+    }
+    if (ev_name) {
+        XsltSAttr* at = NULL;
+        size_t an = 0;
+        if (sacc_pull_attrs(S, &at, &an) != 0) {
+            leptris_document_free(doc);
+            return NULL;
+        }
+        LeptrisElement e = stream_make_elem(S, doc, ev_name, at, an);
+        sacc_free_attrs(at, an);
+        if (!e) {
+            leptris_document_free(doc);
+            return NULL;
+        }
+        if (!parent) {
+            leptris_document_set_root(doc, e);
+            LeptrisElement r = leptris_document_root(doc);
+            parent = r ? r : e;
+        } else {
+            leptris_element_append_child_internal(parent, (LeptrisNode*)e);
+            parent = e;
+        }
+    }
+    stream_doc_bind(S, doc);
+    *out_doc = doc;
+    return parent;
+}
+
+/* §18.2.2 applicability against the mode declaration in force (the
+ * mode of the template being executed), mirroring the tree path's
+ * acc_applicable(). A named mode declaration with no use-accumulators
+ * makes every accumulator inapplicable. */
+static int sacc_mode_applicable(const XsltStylesheet* s, const char* mode,
+                                const XsltAccumulator* a) {
+    if (!s || !a) return 0;
+    const XsltModeDecl* d = xslt_sheet_mode_decl(s, mode);
+    if (d && (d->use_acc_raw || d->name)) {
+        if (d->use_acc_all) return 1;
+        for (size_t i = 0; i < d->use_acc_count; i++)
+            if (d->use_acc_names[i] && a->name &&
+                strcmp(d->use_acc_names[i], a->name) == 0)
+                return 1;
+        if (d->name || d->use_acc_raw) return 0;
+    }
+    if (s->mode_acc_all) return 1;
+    for (size_t i = 0; i < s->mode_acc_count; i++)
+        if (s->mode_acc_names[i] && a->name &&
+            strcmp(s->mode_acc_names[i], a->name) == 0)
+            return 1;
+    return 0;
+}
+
+/* Evaluate one matched rule against `node` with $value bound to the
+ * running value. Returns the owned new value (NULL + ex->eval_error on
+ * evaluation failure). */
+static struct leptris_xpath_result* sacc_eval_rule(
+        XsltStream* S, XsltSAccInst* inst, const XsltAccRule* r,
+        const void* node, LeptrisDocument doc, size_t depth) {
+    XsltExec* ex = S->ex;
+    LeptrisElement saved_cur = ex->current_node;
+    LeptrisDocument saved_src = ex->source;
+    const XsltAccumulator* saved_comp = S->acc.computing;
+    const void* saved_node = S->acc.cur_node;
+    size_t saved_depth = S->acc.cur_depth;
+    ex->current_node = (LeptrisElement)node;
+    ex->source = doc;
+    S->acc.computing = inst->acc;
+    S->acc.cur_node = node;
+    S->acc.cur_depth = depth;
+    xslt_push_var(ex, "value", xslt_acc_result_copy(inst->cur));
+    struct leptris_xpath_result* v = NULL;
+    if (r->select)
+        v = xslt_eval(ex, r->select, (LeptrisElement)node);
+    else if (r->body)
+        v = xslt_eval_constructor(ex, r->body, (LeptrisElement)node);
+    else
+        v = sacc_empty_ns();   /* no @select and no constructor */
+    xslt_pop_var(ex, "value");
+    S->acc.computing = saved_comp;
+    S->acc.cur_node = saved_node;
+    S->acc.cur_depth = saved_depth;
+    ex->source = saved_src;
+    ex->current_node = saved_cur;
+    return v;
+}
+
+/* Fire, for every applicable-declared accumulator, the LAST rule in
+ * declaration order whose pattern matches `node` in `phase_end`. */
+static int sacc_apply_phase(XsltStream* S, const void* node,
+                            LeptrisDocument doc, size_t depth,
+                            int phase_end) {
+    for (size_t i = 0; i < S->acc.n; i++) {
+        XsltSAccInst* inst = &S->acc.insts[i];
+        const XsltAccRule* fire = NULL;
+        for (const XsltAccRule* q = inst->acc->rules; q; q = q->next) {
+            if (q->phase_end != phase_end || !q->match) continue;
+            XsltPattern pat;
+            memset(&pat, 0, sizeof(pat));
+            pat.expr = q->match;
+            if (xslt_pattern_matches(&pat, (LeptrisElement)node, doc, NULL))
+                fire = q;
+        }
+        if (!fire) continue;
+        struct leptris_xpath_result* v =
+            sacc_eval_rule(S, inst, fire, node, doc, depth);
+        if (!v) {
+            if (!S->failed)
+                sfail(S, "accumulator '%s' rule evaluation failed%s%s",
+                      inst->acc->name ? inst->acc->name : "",
+                      S->ex->error[0] ? ": " : "", S->ex->error);
+            return -1;
+        }
+        if (inst->cur) leptris_xpath_result_free(inst->cur);
+        inst->cur = v;
+    }
+    return 0;
+}
+
+/* One pull event through the accumulator state machine. */
+static int sacc_event(XsltStream* S, const LeptrisPullEvent* e) {
+    if (!S->acc.enabled || S->failed || S->acc.n == 0) return 0;
+    switch (e->type) {
+        case LEPTRIS_PULL_START_ELEMENT: {
+            size_t depth = S->open_n + 1;
+            if (depth > XSTREAM_MAX_DEPTH + 1) return 0;  /* push will fail */
+            LeptrisDocument doc = NULL;
+            LeptrisElement elem = sacc_build_path(
+                S, S->open_n, e->name ? e->name : "element", &doc);
+            if (!elem) {
+                sfail_status(S, LEPTRIS_ERROR_MEMORY, "out of memory");
+                return -1;
+            }
+            /* snapshots at this depth belonged to the previous sibling */
+            for (size_t i = 0; i < S->acc.n; i++) {
+                sacc_store_snap(&S->acc.insts[i], depth, 0, NULL);
+                sacc_store_snap(&S->acc.insts[i], depth, 1, NULL);
+            }
+            int rc = sacc_apply_phase(S, elem, doc, depth, 0);
+            if (rc == 0)
+                for (size_t i = 0; i < S->acc.n; i++)
+                    sacc_store_snap(&S->acc.insts[i], depth, 0,
+                                    xslt_acc_result_copy(
+                                        S->acc.insts[i].cur));
+            leptris_document_free(doc);
+            return rc;
+        }
+        case LEPTRIS_PULL_END_ELEMENT: {
+            size_t depth = S->open_n;   /* the element is still on top */
+            if (depth == 0 || depth > XSTREAM_MAX_DEPTH + 1) return 0;
+            LeptrisDocument doc = NULL;
+            LeptrisElement elem = sacc_build_path(S, S->open_n, NULL, &doc);
+            if (!elem) {
+                sfail_status(S, LEPTRIS_ERROR_MEMORY, "out of memory");
+                return -1;
+            }
+            int rc = sacc_apply_phase(S, elem, doc, depth, 1);
+            if (rc == 0)
+                for (size_t i = 0; i < S->acc.n; i++)
+                    sacc_store_snap(&S->acc.insts[i], depth, 1,
+                                    xslt_acc_result_copy(
+                                        S->acc.insts[i].cur));
+            leptris_document_free(doc);
+            return rc;
+        }
+        case LEPTRIS_PULL_TEXT:
+        case LEPTRIS_PULL_CDATA:
+        case LEPTRIS_PULL_COMMENT:
+        case LEPTRIS_PULL_PI: {
+            if (S->open_n == 0 || S->open_n > XSTREAM_MAX_DEPTH) return 0;
+            unsigned need = e->type == LEPTRIS_PULL_COMMENT
+                                ? 2u
+                                : e->type == LEPTRIS_PULL_PI ? 4u : 1u;
+            if (!(S->acc.misc_kinds & need) && !(S->acc.misc_kinds & 8u))
+                return 0;   /* no rule can match this node kind */
+            LeptrisDocument doc = NULL;
+            LeptrisElement parent = sacc_build_path(S, S->open_n, NULL, &doc);
+            if (!parent) {
+                if (doc) leptris_document_free(doc);
+                return 0;
+            }
+            LeptrisNodeRef node = NULL;
+            if (e->type == LEPTRIS_PULL_COMMENT) {
+                node = leptris_comment_node_create(doc,
+                                                   e->text ? e->text : "");
+            } else if (e->type == LEPTRIS_PULL_PI) {
+                node = leptris_pi_node_create(doc, e->name ? e->name : "",
+                                              e->text ? e->text : "");
+            } else {
+                char* txt = s_dup_range(e->text ? e->text : "", e->text_len);
+                if (txt) {
+                    node = leptris_text_node_create(doc, txt);
+                    free(txt);
+                }
+            }
+            if (!node) {
+                leptris_document_free(doc);
+                sfail_status(S, LEPTRIS_ERROR_MEMORY, "out of memory");
+                return -1;
+            }
+            leptris_element_append_child_internal(parent,
+                                                  (LeptrisNode*)node);
+            size_t depth = S->open_n;
+            int rc = sacc_apply_phase(S, node, doc, depth, 0);
+            if (rc == 0) rc = sacc_apply_phase(S, node, doc, depth, 1);
+            leptris_document_free(doc);
+            return rc;
+        }
+        case LEPTRIS_PULL_END_DOCUMENT: {
+            LeptrisDocument root = S->root_doc;
+            LeptrisElement dn =
+                root ? (LeptrisElement)leptris_document_get_node(root) : NULL;
+            if (!dn) return 0;
+            int rc = sacc_apply_phase(S, dn, root, 0, 1);
+            if (rc == 0)
+                for (size_t i = 0; i < S->acc.n; i++)
+                    sacc_store_snap(&S->acc.insts[i], 0, 1,
+                                    xslt_acc_result_copy(
+                                        S->acc.insts[i].cur));
+            return rc;
+        }
+        default:
+            return 0;
+    }
+}
+
+/* Initialise the streaming accumulator state: evaluate every
+ * accumulator's initial-value with the document node as focus, then
+ * process the document node's start event (§18.2.3). */
+static int sacc_begin(XsltStream* S) {
+    const XsltStylesheet* sheet = S->sheet;
+    size_t n = 0;
+    for (const XsltAccumulator* a = sheet->accs; a; a = a->next) n++;
+    if (n == 0) return 0;
+    S->acc.insts = (XsltSAccInst*)calloc(n, sizeof(XsltSAccInst));
+    if (!S->acc.insts) {
+        sfail_status(S, LEPTRIS_ERROR_MEMORY, "out of memory");
+        return -1;
+    }
+    S->acc.n = n;
+    S->acc.enabled = 1;
+    unsigned kinds = 0;
+    size_t i = 0;
+    for (const XsltAccumulator* a = sheet->accs; a; a = a->next) {
+        XsltSAccInst* inst = &S->acc.insts[i++];
+        inst->acc = a;
+        for (const XsltAccRule* r = a->rules; r; r = r->next) {
+            const char* pt =
+                r->match ? leptris_xpath_compiled_text(r->match) : NULL;
+            if (!pt) continue;
+            if (strstr(pt, "text(")) kinds |= 1u;
+            if (strstr(pt, "comment(")) kinds |= 2u;
+            if (strstr(pt, "processing-instruction(")) kinds |= 4u;
+            if (strstr(pt, "node(")) kinds |= 8u;
+        }
+    }
+    S->acc.misc_kinds = kinds;
+    /* ex->stream_acc is live while initial-values evaluate so a rule or
+     * initial-value referencing another accumulator sees the state. */
+    S->ex->stream_acc = &S->acc;
+    LeptrisDocument root = S->root_doc;
+    LeptrisElement dn =
+        (LeptrisElement)leptris_document_get_node(root);
+    if (!dn) {
+        sfail_status(S, LEPTRIS_ERROR_MEMORY, "out of memory");
+        return -1;
+    }
+    LeptrisDocument saved_src = S->ex->source;
+    LeptrisElement saved_cur = S->ex->current_node;
+    S->ex->source = root;
+    S->ex->current_node = dn;
+    for (i = 0; i < n; i++) {
+        XsltSAccInst* inst = &S->acc.insts[i];
+        struct leptris_xpath_result* v = NULL;
+        if (inst->acc->initial)
+            v = xslt_eval(S->ex, inst->acc->initial, dn);
+        else if (inst->acc->initial_body)
+            v = xslt_eval_constructor(S->ex, inst->acc->initial_body, dn);
+        else
+            v = sacc_empty_ns();   /* default: empty sequence */
+        if (!v) {
+            sfail(S, "accumulator '%s' initial-value evaluation failed%s%s",
+                  inst->acc->name ? inst->acc->name : "",
+                  S->ex->error[0] ? ": " : "", S->ex->error);
+            S->ex->source = saved_src;
+            S->ex->current_node = saved_cur;
+            return -1;
+        }
+        inst->cur = v;
+    }
+    S->ex->source = saved_src;
+    S->ex->current_node = saved_cur;
+    /* the document node's start event: rules matching "/" */
+    int rc = sacc_apply_phase(S, dn, root, 0, 0);
+    if (rc == 0)
+        for (i = 0; i < n; i++)
+            sacc_store_snap(&S->acc.insts[i], 0, 0,
+                            xslt_acc_result_copy(S->acc.insts[i].cur));
+    return rc;
+}
+
+static void sacc_cleanup(XsltStream* S) {
+    if (S->ex) S->ex->stream_acc = NULL;
+    if (!S->acc.insts) {
+        S->acc.enabled = 0;
+        return;
+    }
+    for (size_t i = 0; i < S->acc.n; i++) {
+        XsltSAccInst* in = &S->acc.insts[i];
+        if (in->cur) leptris_xpath_result_free(in->cur);
+        for (size_t d = 0; d <= XSTREAM_MAX_DEPTH + 1; d++) {
+            if (in->before[d]) leptris_xpath_result_free(in->before[d]);
+            if (in->after[d]) leptris_xpath_result_free(in->after[d]);
+        }
+    }
+    free(S->acc.insts);
+    S->acc.insts = NULL;
+    S->acc.n = 0;
+    S->acc.enabled = 0;
+}
+
+/* accumulator-before/after() on a streamed context node (#2684 S4):
+ * called by xslt_functions.c when ex->stream_acc is set. Returns an
+ * owned snapshot, or NULL with ex->eval_error set / ex->error carrying
+ * the diagnostic. */
+struct leptris_xpath_result* xslt_stream_acc_value(XsltExec* ex,
+                                                   const XsltAccumulator* a,
+                                                   const void* ctx_node,
+                                                   int after) {
+    /* ex->stream_acc points at the XsltSAcc embedded in the XsltStream
+     * (the walker's pointer is not reachable outside that TU). */
+    XsltSAcc* A = ex ? (XsltSAcc*)ex->stream_acc : NULL;
+    if (!A || !A->enabled) return NULL;
+    const char* an = a && a->name ? a->name : "";
+    const char* fn = after ? "accumulator-after" : "accumulator-before";
+    if (A->computing == a) {
+        ex->eval_error = 1;
+        snprintf(ex->error, sizeof(ex->error),
+                 "XTDE3400: accumulator '%s' refers to itself", an);
+        return NULL;
+    }
+    if (!ctx_node || ctx_node != A->cur_node) {
+        ex->eval_error = 1;
+        snprintf(ex->error, sizeof(ex->error),
+                 "XTSE3430: %s('%s') is only available on the streamed "
+                 "context node (a materialized node is not streamable)",
+                 fn, an);
+        return NULL;
+    }
+    if (!sacc_mode_applicable(ex->sheet, A->cur_mode, a)) {
+        ex->eval_error = 1;
+        snprintf(ex->error, sizeof(ex->error),
+                 "XTDE3362: accumulator '%s' is not applicable to the "
+                 "current document (use-accumulators)", an);
+        return NULL;
+    }
+    XsltSAccInst* inst = NULL;
+    for (size_t i = 0; i < A->n; i++)
+        if (A->insts[i].acc == a) {
+            inst = &A->insts[i];
+            break;
+        }
+    if (!inst) {
+        ex->eval_error = 1;
+        snprintf(ex->error, sizeof(ex->error),
+                 "XTDE3340: accumulator '%s' is not declared", an);
+        return NULL;
+    }
+    size_t d = A->cur_depth;
+    if (d > XSTREAM_MAX_DEPTH + 1) d = XSTREAM_MAX_DEPTH + 1;
+    struct leptris_xpath_result* v = after ? inst->after[d] : inst->before[d];
+    if (!v) {
+        if (A->computing) {
+            /* Another accumulator's rule is firing on this event: the
+             * node's snapshots are mid-flight — use the running value. */
+            v = inst->cur;
+        } else if (!after) {
+            ex->eval_error = 1;
+            snprintf(ex->error, sizeof(ex->error),
+                     "XTSE3430: accumulator-before('%s') on a node whose "
+                     "streamed window has been recycled", an);
+            return NULL;
+        } else {
+            ex->eval_error = 1;
+            snprintf(ex->error, sizeof(ex->error),
+                     "XTSE3430: accumulator-after('%s') on the streamed "
+                     "context node is requested before its end event "
+                     "(place it after the child-consuming instruction)",
+                     an);
+            return NULL;
+        }
+    }
+    return xslt_acc_result_copy(v);
 }
 
 /* ------------------------------------------------------------------ */
@@ -843,41 +2437,40 @@ static void dom_emit_element(XsltStream* S, LeptrisElement e,
         decl_uri = "";
         child_default = "";
     }
-    sout_raw(S, "<", 1);
-    sout_raw_str(S, qname);
-    if (decl_uri) {
-        if (decl_pfx[0]) {
-            sout_raw(S, " ", 1);
-            sout_raw_str(S, decl_pfx);
-            sout_raw(S, "=\"", 2);
-        } else {
-            sout_raw(S, " xmlns=\"", 8);
-        }
-        sout_attr_value(S, decl_uri);
-        sout_raw(S, "\"", 1);
-    }
     size_t na = leptris_element_attribute_count(e);
-    for (size_t i = 0; i < na; i++) {
-        const char* an = leptris_element_attribute_name_at(e, i);
-        const char* av = leptris_element_attribute_value_at(e, i);
-        if (!an) continue;
-        sout_raw(S, " ", 1);
-        sout_raw_str(S, an);
-        sout_raw(S, "=\"", 2);
-        sout_attr_value(S, av ? av : "");
-        sout_raw(S, "\"", 1);
+    XsltSAttr* at = NULL;
+    size_t nn = 0;
+    if (decl_uri || na) {
+        at = (XsltSAttr*)calloc(na + 1, sizeof(XsltSAttr));
+        if (at) {
+            if (decl_uri) {
+                at[nn].name = leptris_strdup(decl_pfx[0] ? decl_pfx
+                                                         : "xmlns");
+                at[nn].value = leptris_strdup(decl_uri);
+                if (at[nn].name && at[nn].value) nn++;
+            }
+            for (size_t i = 0; i < na; i++) {
+                const char* an = leptris_element_attribute_name_at(e, i);
+                const char* av = leptris_element_attribute_value_at(e, i);
+                if (!an) continue;
+                at[nn].name = leptris_strdup(an);
+                at[nn].value = leptris_strdup(av ? av : "");
+                if (at[nn].name && at[nn].value) nn++;
+            }
+        }
     }
+    sout_elem_start(S, qname, at, nn);
+    for (size_t i = 0; i < nn; i++) {
+        free(at[i].name);
+        free(at[i].value);
+    }
+    free(at);
     LeptrisNodeRef fc = leptris_node_first_child(leptris_element_as_node(e));
-    if (!fc) {
-        sout_raw(S, "/>", 2);
-        return;
+    if (fc) {
+        for (LeptrisNodeRef c = fc; c; c = leptris_node_next_sibling(c))
+            dom_emit_deep(S, (void*)c, child_default);
     }
-    sout_raw(S, ">", 1);
-    for (LeptrisNodeRef c = fc; c; c = leptris_node_next_sibling(c))
-        dom_emit_deep(S, (void*)c, child_default);
-    sout_raw(S, "</", 2);
-    sout_raw_str(S, qname);
-    sout_raw(S, ">", 1);
+    sout_elem_end(S, qname);
 }
 
 static int dom_emit_deep(XsltStream* S, void* node,
@@ -892,19 +2485,11 @@ static int dom_emit_deep(XsltStream* S, void* node,
         if (t) sout_text(S, t);
     } else if (ty == LEPTRIS_NODE_TYPE_COMMENT) {
         const char* c = leptris_comment_node_get_content((LeptrisNodeRef)node);
-        sout_raw(S, "<!--", 4);
-        sout_raw_str(S, c ? c : "");
-        sout_raw(S, "-->", 3);
+        sout_comment(S, c ? c : "", c ? strlen(c) : 0);
     } else if (ty == LEPTRIS_NODE_TYPE_PI) {
         const char* tg = leptris_pi_node_get_target((LeptrisNodeRef)node);
         const char* dt = leptris_pi_node_get_data((LeptrisNodeRef)node);
-        sout_raw(S, "<?", 2);
-        sout_raw_str(S, tg ? tg : "");
-        if (dt && *dt) {
-            sout_raw(S, " ", 1);
-            sout_raw_str(S, dt);
-        }
-        sout_raw(S, "?>", 2);
+        sout_pi(S, tg, dt, dt ? strlen(dt) : 0);
     } else if (ty == LEPTRIS_NODE_ATTRIBUTE) {
         LeptrisAttributeNode* a = (LeptrisAttributeNode*)node;
         if (a->value) sout_text(S, a->value);
@@ -934,7 +2519,7 @@ static int stream_dom_dispatch(XsltStream* S, LeptrisDocument doc, void* node,
 
 static int stream_mode_on_no_match(XsltStream* S, const char* mode) {
     int v = xslt_sheet_on_no_match(S->sheet, mode);
-    if (!v) v = S->sheet && S->sheet->version_major >= 3 ? 3 : 6;
+    if (!v) v = 6;   /* default on-no-match: text-only-copy */
     return v;
 }
 
@@ -959,7 +2544,7 @@ static int stream_consume_until(XsltStream* S, size_t depth_after) {
         const LeptrisPullEvent* e = stream_next_event(S);
         if (!e) return -1;
         if (e->type == LEPTRIS_PULL_START_ELEMENT) {
-            if (stream_open_push_dummy(S) != 0) return -1;
+            if (stream_open_push_real(S) != 0) return -1;
         } else if (e->type == LEPTRIS_PULL_END_ELEMENT) {
             stream_open_pop(S);
         } else if (e->type == LEPTRIS_PULL_END_DOCUMENT) {
@@ -992,17 +2577,9 @@ static int stream_builtin_misc(XsltStream* S, const LeptrisPullEvent* e,
                                     mode);
     if (v == 2) {
         if (e->type == LEPTRIS_PULL_COMMENT) {
-            sout_raw(S, "<!--", 4);
-            sout_raw(S, e->text ? e->text : "", e->text_len);
-            sout_raw(S, "-->", 3);
+            sout_comment(S, e->text ? e->text : "", e->text ? e->text_len : 0);
         } else {
-            sout_raw(S, "<?", 2);
-            sout_raw_str(S, e->name ? e->name : "");
-            if (e->text && e->text_len) {
-                sout_raw(S, " ", 1);
-                sout_raw(S, e->text, e->text_len);
-            }
-            sout_raw(S, "?>", 2);
+            sout_pi(S, e->name, e->text, e->text ? e->text_len : 0);
         }
     }
     return 0;
@@ -1055,7 +2632,7 @@ static int stream_forward_subtree(XsltStream* S, const char* qname,
                 } else {
                     sout_raw_start_tag(S, e->name, NULL, 0);
                 }
-                if (stream_open_push_dummy(S) != 0) { free(names); return -1; }
+                if (stream_open_push_real(S) != 0) { free(names); return -1; }
                 if (nn == ncap) {
                     ncap *= 2;
                     char** g = (char**)realloc(names, sizeof(char*) * ncap);
@@ -1079,18 +2656,11 @@ static int stream_forward_subtree(XsltStream* S, const char* qname,
                 sout_text_len(S, e->text, e->text_len);
                 break;
             case LEPTRIS_PULL_COMMENT:
-                sout_raw(S, "<!--", 4);
-                sout_raw(S, e->text ? e->text : "", e->text_len);
-                sout_raw(S, "-->", 3);
+                sout_comment(S, e->text ? e->text : "",
+                             e->text ? e->text_len : 0);
                 break;
             case LEPTRIS_PULL_PI:
-                sout_raw(S, "<?", 2);
-                sout_raw_str(S, e->name ? e->name : "");
-                if (e->text && e->text_len) {
-                    sout_raw(S, " ", 1);
-                    sout_raw(S, e->text, e->text_len);
-                }
-                sout_raw(S, "?>", 2);
+                sout_pi(S, e->name, e->text, e->text ? e->text_len : 0);
                 break;
             case LEPTRIS_PULL_END_DOCUMENT:
                 sfail_status(S, LEPTRIS_ERROR_PARSE,
@@ -1450,7 +3020,7 @@ static const char* stream_source_uri(XsltStream* S, const char* qname) {
 static int stream_step_matches_name(XsltStream* S, const XsltSPathStep* st,
                                     const char* qname) {
     if (!qname) return 0;
-    if (st->kind == XSTEP_STAR) return 1;
+    if (st->kind == XSTEP_STAR || st->kind == XSTEP_NODE) return 1;
     if (st->kind != XSTEP_NAME) return 0;
     const char* elocal = strchr(qname, ':');
     elocal = elocal ? elocal + 1 : qname;
@@ -1479,6 +3049,71 @@ static const char* stream_apply_mode(const char* in_name,
     return in_name;
 }
 
+/* Build a scratch DOM window for the current streamed text / comment /
+ * PI event (the open ancestor chain plus the node itself) and dispatch
+ * it to the matching template rule in `target_mode` (or to the
+ * for-each body `fe`); with no matching rule the mode's built-in rule
+ * runs. Keeps the walker's template dispatch complete for non-element
+ * children of the axis. */
+static int stream_dispatch_misc_event(XsltStream* S,
+                                      const LeptrisPullEvent* e,
+                                      const char* cur_mode,
+                                      const char* target_mode,
+                                      const XsltInstr* fe,
+                                      const XsltTemplate* tmpl) {
+    LeptrisDocument doc = NULL;
+    LeptrisElement parent = NULL;
+    if (stream_build_path_doc(S, &doc, &parent) != 0) return -1;
+    LeptrisNodeRef node = NULL;
+    if (e->type == LEPTRIS_PULL_TEXT || e->type == LEPTRIS_PULL_CDATA) {
+        char* txt = s_dup_range(e->text ? e->text : "", e->text_len);
+        if (!txt) {
+            leptris_document_free(doc);
+            sfail_status(S, LEPTRIS_ERROR_MEMORY, "out of memory");
+            return -1;
+        }
+        node = leptris_text_node_create(doc, txt);
+        free(txt);
+    } else if (e->type == LEPTRIS_PULL_COMMENT) {
+        node = leptris_comment_node_create(doc, e->text ? e->text : "");
+    } else {
+        node = leptris_pi_node_create(doc, e->name ? e->name : "",
+                                      e->text ? e->text : "");
+    }
+    if (!node) {
+        leptris_document_free(doc);
+        sfail_status(S, LEPTRIS_ERROR_MEMORY, "out of memory");
+        return -1;
+    }
+    leptris_element_append_child_internal(parent, (LeptrisNode*)node);
+    LeptrisDocument saved = stream_doc_push(S, doc);
+    XsltSFrame cf;
+    cf.doc = doc;
+    cf.node = (LeptrisElement)node;
+    cf.captured = 1;
+    cf.live = 0;
+    cf.is_doc = 0;
+    cf.depth = 0;
+    int rc = 0;
+    if (fe) {
+        rc = stream_exec_instrs(S, fe->child, &cf, cur_mode, tmpl);
+    } else {
+        const XsltTemplate* t = xslt_select_template(S->ex, cf.node,
+                                                      target_mode, 0);
+        if (t) {
+            rc = stream_exec_instrs(S, t->body, &cf, target_mode, t);
+        } else if (e->type == LEPTRIS_PULL_TEXT ||
+                   e->type == LEPTRIS_PULL_CDATA) {
+            rc = stream_builtin_text(S, e->text, e->text_len, target_mode);
+        } else {
+            rc = stream_builtin_misc(S, e, target_mode);
+        }
+    }
+    S->ex->source = saved;
+    leptris_document_free(doc);
+    return rc;
+}
+
 /* Walk the children of the currently open element (or, when `is_doc`,
  * the top-level nodes of the document) selecting the streamed nodes
  * matching steps[idx..n-1]. At the last step each matching element is
@@ -1491,7 +3126,6 @@ static int stream_walk_path(XsltStream* S, const XsltSPathStep* steps,
                             const char* target_mode, const XsltInstr* fe,
                             const XsltTemplate* tmpl, int is_doc,
                             size_t base_open) {
-    (void)cur_mode;
     while (is_doc ? !S->at_end : (S->open_n > base_open)) {
         const LeptrisPullEvent* e = stream_next_event(S);
         if (!e) return -1;
@@ -1524,9 +3158,8 @@ static int stream_walk_path(XsltStream* S, const XsltSPathStep* steps,
             if (e->type == LEPTRIS_PULL_TEXT ||
                 e->type == LEPTRIS_PULL_CDATA) {
                 if (kind == XSTEP_NODE || kind == XSTEP_TEXT) {
-                    if (fe) continue;   /* for-each over text unsupported */
-                    if (stream_builtin_text(S, e->text, e->text_len,
-                                            target_mode) != 0)
+                    if (stream_dispatch_misc_event(
+                            S, e, cur_mode, target_mode, fe, tmpl) != 0)
                         return -1;
                 }
             } else if (e->type == LEPTRIS_PULL_COMMENT ||
@@ -1534,9 +3167,9 @@ static int stream_walk_path(XsltStream* S, const XsltSPathStep* steps,
                 int want = e->type == LEPTRIS_PULL_COMMENT
                                ? (kind == XSTEP_COMMENT)
                                : (kind == XSTEP_PI);
-                if (fe) continue;
                 if (kind == XSTEP_NODE || want) {
-                    if (stream_builtin_misc(S, e, target_mode) != 0)
+                    if (stream_dispatch_misc_event(
+                            S, e, cur_mode, target_mode, fe, tmpl) != 0)
                         return -1;
                 }
             }
@@ -1628,7 +3261,7 @@ static int stream_capture_frame(XsltStream* S, XsltSFrame* f) {
                 dstack = g;
             }
             dstack[dn++] = e2;
-            if (stream_open_push_dummy(S) != 0) { rc = -1; break; }
+            if (stream_open_push_real(S) != 0) { rc = -1; break; }
         } else if (e->type == LEPTRIS_PULL_END_ELEMENT) {
             if (dn > 0) dn--;
             stream_open_pop(S);
@@ -1732,6 +3365,12 @@ static int stream_process_live(XsltStream* S, const char* mode,
     fr.depth = d;
     S->ex->apply_depth++;
     LeptrisDocument saved = stream_doc_push(S, doc);
+    /* #2684 S4: the live frame's context node + depth for accumulator-
+     * before/after() lookups. */
+    const void* saved_anode = S->acc.cur_node;
+    size_t saved_adepth = S->acc.cur_depth;
+    S->acc.cur_node = elem;
+    S->acc.cur_depth = d;
     int rc;
     if (fe) {
         rc = stream_exec_instrs(S, fe->child, &fr, mode, tmpl);
@@ -1743,6 +3382,8 @@ static int stream_process_live(XsltStream* S, const char* mode,
             rc = stream_builtin_live_element(S, &fr, mode);
         }
     }
+    S->acc.cur_node = saved_anode;
+    S->acc.cur_depth = saved_adepth;
     S->ex->source = saved;
     S->ex->apply_depth--;
     if (rc == 0 && S->open_n >= d)
@@ -1917,7 +3558,7 @@ static int stream_capture_text(XsltStream* S, const XsltInstr* list,
 
 static int stream_emit_text_value(XsltStream* S, const char* text, int doe) {
     if (!text || !*text) return 0;
-    if (doe) sout_raw_str(S, text);
+    if (doe) sout_doe_text(S, text, strlen(text));
     else sout_text(S, text);
     return 0;
 }
@@ -1998,67 +3639,81 @@ static int stream_exec_lre(XsltStream* S, const XsltInstr* in, XsltSFrame* f,
         }
     }
     if (S->failed || S->out.failed) return -1;
-    sout_raw(S, "<", 1);
-    sout_raw_str(S, out_name);
-    /* namespace declarations */
-    {
-        const char* colon = strchr(out_name, ':');
-        if (in->ns_uri && *in->ns_uri) {
-            if (colon && colon != out_name) {
-                sout_raw(S, " xmlns:", 7);
-                sout_raw(S, out_name, (size_t)(colon - out_name));
-                sout_raw(S, "=\"", 2);
-                sout_attr_value(S, in->ns_uri);
-                sout_raw(S, "\"", 1);
-            } else {
-                sout_raw(S, " xmlns=\"", 8);
-                sout_attr_value(S, in->ns_uri);
-                sout_raw(S, "\"", 1);
-            }
-        }
-        if (in->ns_out_default) {
-            sout_raw(S, " xmlns=\"", 8);
-            sout_attr_value(S, in->ns_out_default);
-            sout_raw(S, "\"", 1);
-        }
-        for (size_t i = 0; i < in->ns_out_count; i++) {
-            const char* pfx = in->ns_out_pfx ? in->ns_out_pfx[i] : NULL;
-            const char* uri = in->ns_out_uri ? in->ns_out_uri[i] : NULL;
-            if (!uri) continue;
-            if (pfx && *pfx) {
-                sout_raw(S, " xmlns:", 7);
-                sout_raw_str(S, pfx);
-                sout_raw(S, "=\"", 2);
-            } else {
-                sout_raw(S, " xmlns=\"", 8);
-            }
-            sout_attr_value(S, uri);
-            sout_raw(S, "\"", 1);
-        }
+    /* Build the qualified attribute list: namespace declarations in
+     * the serializer's order, then the element's attributes with AVTs
+     * evaluated, and hand it to the streaming serializer. */
+    size_t cap = 4 + in->ns_out_count;
+    for (XsltLAttr* a = in->attrs; a; a = a->next)
+        if (a->name) cap++;
+    XsltSAttr* at = (XsltSAttr*)calloc(cap, sizeof(*at));
+    unsigned char* own = (unsigned char*)calloc(cap, sizeof(*own));
+    if (!at || !own) {
+        free(at);
+        free(own);
+        sfail_status(S, LEPTRIS_ERROR_MEMORY, "out of memory");
+        return -1;
     }
+    size_t nn = 0;
+    char nbuf[400];
+    const char* colon = strchr(out_name, ':');
+    if (in->ns_uri && *in->ns_uri) {
+        if (colon && colon != out_name)
+            snprintf(nbuf, sizeof(nbuf), "xmlns:%.*s",
+                     (int)(colon - out_name), out_name);
+        else
+            snprintf(nbuf, sizeof(nbuf), "xmlns");
+        at[nn].name = leptris_strdup(nbuf);
+        at[nn].value = (char*)in->ns_uri;
+        if (at[nn].name) nn++;
+    }
+    if (in->ns_out_default) {
+        at[nn].name = leptris_strdup("xmlns");
+        at[nn].value = (char*)in->ns_out_default;
+        if (at[nn].name) nn++;
+    }
+    for (size_t i = 0; i < in->ns_out_count; i++) {
+        const char* pfx = in->ns_out_pfx ? in->ns_out_pfx[i] : NULL;
+        const char* uri = in->ns_out_uri ? in->ns_out_uri[i] : NULL;
+        if (!uri) continue;
+        if (pfx && *pfx)
+            snprintf(nbuf, sizeof(nbuf), "xmlns:%s", pfx);
+        else
+            snprintf(nbuf, sizeof(nbuf), "xmlns");
+        at[nn].name = leptris_strdup(nbuf);
+        at[nn].value = (char*)uri;
+        if (at[nn].name) nn++;
+    }
+    int rc = 0;
     for (XsltLAttr* a = in->attrs; a; a = a->next) {
         if (!a->name) continue;
-        sout_raw(S, " ", 1);
-        sout_raw_str(S, a->name);
-        sout_raw(S, "=\"", 2);
+        at[nn].name = leptris_strdup(a->name);
+        if (!at[nn].name) { rc = -1; break; }
         if (!a->has_avt) {
-            sout_attr_value(S, a->value ? a->value : "");
+            at[nn].value = (char*)(a->value ? a->value : "");
         } else {
             char* v = xslt_eval_avt(S->ex, a->value, f->node);
             if (!v) {
                 sfail(S, "attribute value template failed: %s", S->ex->error);
-                return -1;
+                free(at[nn].name);
+                rc = -1;
+                break;
             }
-            sout_attr_value(S, v);
-            free(v);
+            at[nn].value = v;
+            own[nn] = 1;
         }
-        sout_raw(S, "\"", 1);
+        nn++;
     }
-    sout_raw(S, ">", 1);
-    S->pending_empty = 1;
-    int rc = stream_exec_instrs(S, in->child, f, mode, tmpl);
+    if (rc == 0) sout_elem_start(S, out_name, at, nn);
+    for (size_t i = 0; i < nn; i++) {
+        free(at[i].name);
+        if (own[i]) free((void*)at[i].value);
+    }
+    free(at);
+    free(own);
     if (rc != 0) return rc;
-    sout_raw_end_tag(S, out_name);
+    rc = stream_exec_instrs(S, in->child, f, mode, tmpl);
+    if (rc != 0) return rc;
+    sout_elem_end(S, out_name);
     return 0;
 }
 
@@ -2190,17 +3845,14 @@ static int stream_exec_comment(XsltStream* S, const XsltInstr* in,
                                XsltSFrame* f, const char* mode,
                                const XsltTemplate* tmpl) {
     if (!in->child) {
-        sout_raw(S, "<!--", 4);
-        sout_raw_str(S, in->text ? in->text : "");
-        sout_raw(S, "-->", 3);
+        const char* t = in->text ? in->text : "";
+        sout_comment(S, t, strlen(t));
         return 0;
     }
     char* txt = NULL;
     if (stream_capture_text(S, in->child, f, mode, tmpl, &txt) != 0)
         return -1;
-    sout_raw(S, "<!--", 4);
-    sout_raw_str(S, txt);
-    sout_raw(S, "-->", 3);
+    sout_comment(S, txt ? txt : "", txt ? strlen(txt) : 0);
     free(txt);
     return 0;
 }
@@ -2219,30 +3871,24 @@ static int stream_exec_pi(XsltStream* S, const XsltInstr* in, XsltSFrame* f,
         sfail_status(S, LEPTRIS_ERROR_MEMORY, "out of memory");
         return -1;
     }
-    sout_raw(S, "<?", 2);
-    sout_raw_str(S, nm);
-    free(nm);
+    char* txt = NULL;
     if (!in->child) {
-        if (in->text && *in->text) {
-            sout_raw(S, " ", 1);
-            sout_raw_str(S, in->text);
-        }
+        if (in->text && *in->text) txt = leptris_strdup(in->text);
     } else {
-        char* txt = NULL;
-        if (stream_capture_text(S, in->child, f, mode, tmpl, &txt) != 0)
+        if (stream_capture_text(S, in->child, f, mode, tmpl, &txt) != 0) {
+            free(nm);
             return -1;
-        if (txt && *txt) {
-            sout_raw(S, " ", 1);
-            sout_raw_str(S, txt);
         }
-        free(txt);
     }
-    sout_raw(S, "?>", 2);
+    sout_pi(S, nm, txt, txt ? strlen(txt) : 0);
+    free(nm);
+    free(txt);
     return 0;
 }
 
 static int stream_exec_message(XsltStream* S, const XsltInstr* in,
-                               XsltSFrame* f) {
+                               XsltSFrame* f, const char* mode,
+                               const XsltTemplate* tmpl) {
     if (!in->terminate) return 0;
     char* txt = NULL;
     if (in->select) {
@@ -2250,6 +3896,9 @@ static int stream_exec_message(XsltStream* S, const XsltInstr* in,
         if (!r) return -1;
         txt = stream_result_string(S, r);
         leptris_xpath_result_free(r);
+    } else if (in->child) {
+        if (stream_capture_text(S, in->child, f, mode, tmpl, &txt) != 0)
+            return -1;
     } else {
         txt = leptris_strdup(in->text ? in->text : "");
     }
@@ -2277,7 +3926,7 @@ static int stream_exec_one(XsltStream* S, const XsltInstr* in, XsltSFrame* f,
                 text = tvt;
             }
             if (text && *text) {
-                if (in->doe) sout_raw_str(S, text);
+                if (in->doe) sout_doe_text(S, text, strlen(text));
                 else sout_text(S, text);
             }
             free(tvt);
@@ -2344,7 +3993,7 @@ static int stream_exec_one(XsltStream* S, const XsltInstr* in, XsltSFrame* f,
             return stream_exec_instrs(S, t->body, f, mode, t);
         }
         case XSLT_INSTR_MESSAGE:
-            return stream_exec_message(S, in, f);
+            return stream_exec_message(S, in, f, mode, tmpl);
         case XSLT_INSTR_UNKNOWN_XSL:
             if (in->child)
                 return stream_exec_instrs(S, in->child, f, mode, tmpl);
@@ -2364,6 +4013,10 @@ static int stream_exec_instrs(XsltStream* S, const XsltInstr* list,
                               const XsltTemplate* tmpl) {
     if (S->failed || S->out.failed) return -1;
     XsltVar* scope_mark = S->ex->vars;
+    /* #2684 S4: the mode in force for accumulator applicability
+     * (§18.2.2 use-accumulators of the current mode). */
+    const char* saved_acc_mode = S->acc.cur_mode;
+    S->acc.cur_mode = mode;
     int rc = 0;
     for (const XsltInstr* in = list; in && rc == 0; in = in->next) {
         if (S->failed || S->out.failed || S->ex->eval_error ||
@@ -2376,6 +4029,7 @@ static int stream_exec_instrs(XsltStream* S, const XsltInstr* list,
         rc = stream_exec_one(S, in, f, mode, tmpl);
         S->ex->current_ns = saved_ns;
     }
+    S->acc.cur_mode = saved_acc_mode;
     xslt_pop_vars_to(S->ex, scope_mark);
     return rc;
 }
@@ -2400,6 +4054,10 @@ static int stream_run_document(XsltStream* S) {
     f.is_doc = 1;
     f.depth = 0;
     LeptrisDocument saved = stream_doc_push(S, root_doc);
+    const void* saved_anode = S->acc.cur_node;
+    size_t saved_adepth = S->acc.cur_depth;
+    S->acc.cur_node = doc_node;
+    S->acc.cur_depth = 0;
     const XsltTemplate* t = xslt_select_template(S->ex, doc_node, NULL, 0);
     int rc;
     if (t) {
@@ -2415,7 +4073,7 @@ static int stream_run_document(XsltStream* S) {
                 const LeptrisPullEvent* e = stream_next_event(S);
                 if (!e) break;
                 if (e->type == LEPTRIS_PULL_START_ELEMENT) {
-                    if (stream_open_push_dummy(S) != 0) break;
+                    if (stream_open_push_real(S) != 0) break;
                 } else if (e->type == LEPTRIS_PULL_END_ELEMENT) {
                     stream_open_pop(S);
                 }
@@ -2437,13 +4095,15 @@ static int stream_run_document(XsltStream* S) {
             const LeptrisPullEvent* e = stream_next_event(S);
             if (!e) break;
             if (e->type == LEPTRIS_PULL_START_ELEMENT) {
-                if (stream_open_push_dummy(S) != 0) break;
+                if (stream_open_push_real(S) != 0) break;
             } else if (e->type == LEPTRIS_PULL_END_ELEMENT) {
                 stream_open_pop(S);
             }
         }
         if (S->failed) rc = -1;
     }
+    S->acc.cur_node = saved_anode;
+    S->acc.cur_depth = saved_adepth;
     return rc;
 }
 
@@ -2495,6 +4155,26 @@ LEPTRIS_API LeptrisStatus xslt_stream_apply(
     S.out.sink = sink;
     S.out.ud = sink_ud;
     S.out.chunk = output_chunk ? output_chunk : XSTREAM_DEFAULT_CHUNK;
+    S.out.encoding = sheet->out_encoding;
+    if (sheet->out_method_text) {
+        S.out.method = XSTREAM_METHOD_TEXT;
+        S.out.method_known = 1;
+        S.out.started = 1;
+        S.out.indent = 0;
+    } else if (sheet->out_method_html) {
+        S.out.method = XSTREAM_METHOD_HTML;
+        S.out.method_known = 1;
+        S.out.indent = (sheet->out_indent >= 0) ? sheet->out_indent : 1;
+    } else if (sheet->out_method_set) {
+        S.out.method = XSTREAM_METHOD_XML;
+        S.out.method_known = 1;
+        S.out.indent = (sheet->out_indent == 1) ? 1 : 0;
+    } else {
+        /* method unset: the first result element may select html */
+        S.out.method = XSTREAM_METHOD_XML;
+        S.out.method_known = 0;
+        S.out.indent = 0;
+    }
     if (!S.out.buf) {
         leptris_pull_free(pull);
         if (errbuf && errcap) snprintf(errbuf, errcap, "out of memory");
@@ -2507,7 +4187,7 @@ LEPTRIS_API LeptrisStatus xslt_stream_apply(
         if (errbuf && errcap) snprintf(errbuf, errcap, "out of memory");
         return LEPTRIS_ERROR_MEMORY;
     }
-    S.ex = xslt_transform_doc(sheet, sheet_doc, S.root_doc);
+    S.ex = xslt_transform_doc_stream_init(sheet, sheet_doc, S.root_doc);
     if (!S.ex) {
         leptris_document_free(S.root_doc);
         buffer_free(S.out.buf);
@@ -2527,14 +4207,27 @@ LEPTRIS_API LeptrisStatus xslt_stream_apply(
         leptris_pull_free(pull);
         return LEPTRIS_ERROR_XPATH;
     }
-    /* Output declaration: the same prefix the tree path's serializer
-     * prepends (XML output, not omitted). */
-    if (!sheet->out_method_text && !sheet->out_method_html &&
-        !sheet->out_omit_decl)
-        buffer_append(S.out.buf, "<?xml version=\"1.0\"?>\n");
+    /* #2684 S4: streaming accumulators — initial values + the document
+     * node's start event, before any source event is pulled. */
+    if (sacc_begin(&S) != 0) {
+        LeptrisStatus ast = S.status;
+        if (errbuf && errcap)
+            snprintf(errbuf, errcap, "%s",
+                     S.err[0] ? S.err
+                              : (S.ex->error[0] ? S.ex->error
+                                                : "accumulator initialisation failed"));
+        sacc_cleanup(&S);
+        xslt_exec_free(S.ex);
+        leptris_document_free(S.root_doc);
+        buffer_free(S.out.buf);
+        leptris_pull_free(pull);
+        return ast != LEPTRIS_OK ? ast : LEPTRIS_ERROR_XPATH;
+    }
+    /* S5: declaration, doctype, output method and encoding are driven
+     * lazily by the streaming serializer on the first output token. */
     int rc = stream_run_document(&S);
-    /* flush the tail */
-    if (rc == 0 && !S.out.failed) sout_flush(&S, 1);
+    /* finish: trailing newline when indenting + transcode/flush tail */
+    if (rc == 0 && !S.out.failed) sout_finish(&S);
     if (S.out.failed) rc = -1;
     if (rc == 0 && (S.ex->eval_error || S.ex->terminated)) rc = -1;
     LeptrisStatus st = S.status;
@@ -2555,6 +4248,13 @@ LEPTRIS_API LeptrisStatus xslt_stream_apply(
     }
     free(S.ns);
     free(S.vcap);
+    for (size_t i = 0; i < S.out.nframes; i++)
+        sout_free_frame(&S.out.frames[i]);
+    free(S.out.frames);
+    for (size_t i = 0; i < S.cap_n; i++) free(S.cap_names[i]);
+    free(S.cap_names);
+    free(S.cap_empty);
+    sacc_cleanup(&S);
     buffer_free(S.out.buf);
     xslt_exec_free(S.ex);
     leptris_document_free(S.root_doc);

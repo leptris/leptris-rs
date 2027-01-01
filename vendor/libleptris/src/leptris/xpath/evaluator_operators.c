@@ -311,6 +311,30 @@ XPathTextNode* xpath_synth_text(const char* content, size_t len) {
 }
 #define synth_text xpath_synth_text
 
+/* Bind a FLWOR `count $c` clause variable (#2612 slice 24): the
+ * 1-based position as a numeric-marked synthetic item (the same
+ * carrier as the `at` positional variable). */
+static void xp40_bind_count_var(XPathContext* ctx, const char* name,
+                                size_t pos) {
+    char nb[24];
+    int nl = snprintf(nb, sizeof(nb), "\x03N%zu", pos);
+    XPathNodeSet* pone = xpath_nodeset_new_ctx(ctx);
+    if (!pone) return;
+    pone->owns_synthetic_text = 1;
+    XPathTextNode* ptn = synth_text(nb, (size_t)nl);
+    if (ptn) xpath_nodeset_add(pone, ptn);
+    XPathVariable* cvar = xpath_variable_set_add(
+        ctx->variable_set, name, XPATH_VAR_TYPE_NODE_SET);
+    if (cvar) xpath_variable_set_nodeset(cvar, pone);
+    else xpath_nodeset_free_ctx(ctx, pone);
+}
+
+static void xp40_unbind_count_vars(XPathContext* ctx,
+                                   const char* const* names, size_t n) {
+    for (size_t i = 0; i < n; i++)
+        xpath_variable_set_remove(ctx->variable_set, names[i]);
+}
+
 /* #2475: append one owned synthetic-text member to the sequence
  * under construction. When `out` is a copy-on-write tail (a shared
  * block that already owns synthetic text — the xsl:iterate carried
@@ -1380,15 +1404,20 @@ static int op_num40_cmp2(const char* a, const char* b) {
 
 /* Per-member SequenceType classification — shared by
  * `instance of` and XQuery typeswitch. */
-int xpath_result_matches_type(struct leptris_xpath_result* v,
+static int xp_schema_kind_instance(XPathContext* ctx, void* n,
+                                   const char* base);
+int xpath_result_matches_type(XPathContext* ctx,
+                              struct leptris_xpath_result* v,
                               const char* base) {
+    int is_schema_kind = strncmp(base, "schema-element(", 15) == 0 ||
+                          strncmp(base, "schema-attribute(", 17) == 0;
     int is_string_ty = strcmp(base, "xs:string") == 0 ||
                        strcmp(base, "xs:anyURI") == 0 ||
                        strncmp(base, "xs:date", 7) == 0 ||
                        strcmp(base, "xs:time") == 0 ||
                        strcmp(base, "xs:duration") == 0;
     int is_bool_ty = strcmp(base, "xs:boolean") == 0;
-    int is_num_ty = !is_string_ty && !is_bool_ty &&
+    int is_num_ty = !is_string_ty && !is_bool_ty && !is_schema_kind &&
                     strcmp(base, "node()") != 0 &&
                     strcmp(base, "item()") != 0 &&
                     strcmp(base, "element()") != 0 &&
@@ -1449,6 +1478,8 @@ int xpath_result_matches_type(struct leptris_xpath_result* v,
                 if (tag != 2) return 0;
             } else if (strcmp(base, "processing-instruction()") == 0) {
                 if (tag != 4) return 0;
+            } else if (is_schema_kind) {
+                if (!xp_schema_kind_instance(ctx, n, base)) return 0;
             } else if (is_string_ty) {
                 if (!(tag == (int)LEPTRIS_NODE_TEXT && !is_num_member))
                     return 0;
@@ -2661,6 +2692,43 @@ int xpath_result_matches_sequence_type(struct leptris_xpath_result* v,
     return xp40_result_matches_type(v, ty);
 }
 
+/* #2685 S5: schema-element(QName) / schema-attribute(QName) as an
+ * `instance of` sequence-type item test over one member node. The
+ * canonical `base` string comes from parse_sequence_type
+ * ("schema-element(ns:local)"); split the QName and reuse the
+ * node-test matcher so instance-of, step tests and patterns agree on
+ * the assessed-type annotation + substitution-group rules. An
+ * unannotated node (no schema-aware transform) never matches. */
+static int xp_schema_kind_instance(XPathContext* ctx, void* n,
+                                   const char* base) {
+    if (!ctx || !n || !base) return 0;
+    int is_attr = strncmp(base, "schema-attribute(", 17) == 0;
+    const char* open = strchr(base, '(');
+    size_t bl = strlen(base);
+    if (!open || bl < 4 || base[bl - 1] != ')') return 0;
+    const char* qn = open + 1;
+    size_t ql = (size_t)((base + bl - 1) - qn);
+    if (ql == 0 || ql >= 255) return 0;
+    char qname[256];
+    memcpy(qname, qn, ql);
+    qname[ql] = '\0';
+    char* colon = strchr(qname, ':');
+    const char* local = colon ? colon + 1 : qname;
+    if (!local[0] || strchr(local, ',') || strchr(local, ' ') ||
+        strchr(local, '*') || (colon && colon == qname))
+        return 0;
+    XPathASTNode test;
+    memset(&test, 0, sizeof(test));
+    test.type = XPATH_AST_NODE_TEST_TYPE;
+    test.value = (char*)(is_attr ? "schema-attribute" : "schema-element");
+    test.local_name = (char*)local;
+    if (colon) {
+        *colon = '\0';
+        test.prefix = qname;
+    }
+    return matches_node_test(ctx, (LeptrisNode*)n, &test);
+}
+
 /* cast/castable target forbidden by the spec (XPST0080): map(*),
  * array(*), function types — checked recursively over a choice. */
 static int xp40_cast_target_forbidden(const char* base) {
@@ -3139,18 +3207,44 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
             (domain->type == XPATH_RESULT_NODESET)
                 ? domain->value.nodeset_value : NULL;
         size_t n = ns ? ns->count : 1;
-        /* ->value may carry "var\x01pos" (XQuery `for $x at $p`). */
-        const char* pos_sep = strchr(for_hdr, '\x01');
+        /* ->value may carry "var\x01pos" (XQuery `for $x at $p`) and
+         * "\x06count..." segments (XQuery 3.0 `count $c` clauses,
+         * #2612 slice 24): each count variable binds like the
+         * positional variable (1-based domain index). */
         char var_buf[128];
-        if (pos_sep) {
-            size_t vl = (size_t)(pos_sep - for_hdr);
+        const char* hdr_end = for_hdr;
+        while (*hdr_end && *hdr_end != '\x01' && *hdr_end != '\x06')
+            hdr_end++;
+        {
+            size_t vl = (size_t)(hdr_end - for_hdr);
             if (vl >= sizeof(var_buf)) vl = sizeof(var_buf) - 1;
             memcpy(var_buf, for_hdr, vl);
             var_buf[vl] = 0;
         }
-        const char* loop_var =
-            pos_sep ? var_buf : for_hdr;
-        const char* pos_var = pos_sep ? pos_sep + 1 : NULL;
+        const char* loop_var = var_buf;
+        char pos_buf[128];
+        const char* pos_var = NULL;
+        char cnt_buf[4][128];
+        const char* cnt_vars[4];
+        size_t n_cnt = 0;
+        for (const char* seg = hdr_end; *seg;) {
+            char kind = *seg++;
+            const char* ss = seg;
+            while (*ss && *ss != '\x01' && *ss != '\x06') ss++;
+            size_t sl = (size_t)(ss - seg);
+            if (sl >= sizeof(pos_buf)) sl = sizeof(pos_buf) - 1;
+            if (kind == '\x01') {
+                memcpy(pos_buf, seg, sl);
+                pos_buf[sl] = 0;
+                pos_var = pos_buf;
+            } else if (kind == '\x06' && n_cnt < 4) {
+                memcpy(cnt_buf[n_cnt], seg, sl);
+                cnt_buf[n_cnt][sl] = 0;
+                cnt_vars[n_cnt] = cnt_buf[n_cnt];
+                n_cnt++;
+            }
+            seg = ss;
+        }
         /* Shadowed bindings (XQuery scoping): the loop var may
          * already be bound by an outer for/let or a function
          * parameter. Rebinding over the existing entry would
@@ -3318,6 +3412,8 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
                     else xpath_nodeset_free_ctx(ctx,pone);
                 }
             }
+            for (size_t ci = 0; ci < n_cnt; ci++)
+                xp40_bind_count_var(ctx, cnt_vars[ci], i + 1);
 
             struct leptris_xpath_result* item =
                 evaluate_expr(ctx, ast->children[1]);
@@ -3333,6 +3429,7 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
                     if (pos_var)
                         xpath_variable_set_remove(
                             ctx->variable_set, pos_var);
+                    xp40_unbind_count_vars(ctx, cnt_vars, n_cnt);
                     xpath_variable_set_remove(
                         ctx->variable_set, loop_var);
                     continue;
@@ -3404,6 +3501,7 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
                     if (pos_var)
                         xpath_variable_set_remove(
                             ctx->variable_set, pos_var);
+                    xp40_unbind_count_vars(ctx, cnt_vars, n_cnt);
                     xpath_variable_set_remove(
                         ctx->variable_set, loop_var);
                     continue;
@@ -3425,6 +3523,7 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
                     if (pos_var)
                         xpath_variable_set_remove(
                             ctx->variable_set, pos_var);
+                    xp40_unbind_count_vars(ctx, cnt_vars, n_cnt);
                     xpath_variable_set_remove(
                         ctx->variable_set, loop_var);
                     continue;
@@ -3486,6 +3585,7 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
              * remove frees it; do not double-free. */
             if (pos_var)
                 xpath_variable_set_remove(ctx->variable_set, pos_var);
+            xp40_unbind_count_vars(ctx, cnt_vars, n_cnt);
             xpath_variable_set_remove(ctx->variable_set, loop_var);
         }
         /* order-by: stable insertion sort over the collected
@@ -3999,6 +4099,232 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
         r->value.nodeset_value = out;
         return r;
     }
+    /* XPath 4.0 method call `E =?> name(args)` (MethodCall, #2612
+     * slice 23): for every map item $m of the receiver E the entry
+     * `name` is looked up. Absent entry -> no contribution; a
+     * present non-function entry, a non-map receiver item or an
+     * arity mismatch raises XPTY0004. Each function item f of the
+     * entry value (function items may be a sequence) is invoked as
+     * f($m, args...) — the receiver map is the implicit first
+     * argument — and the results concatenate in evaluation order.
+     * The empty receiver yields the empty sequence. */
+    if (op == XPATH_OP_METHOD_CALL) {
+        if (ast->child_count < 1 || !ast->value) return NULL;
+        size_t nargs = (size_t)(ast->child_count - 1);
+        struct leptris_xpath_result* recv =
+            evaluate_expr(ctx, ast->children[0]);
+        if (!recv) return NULL;
+        char** av = NULL;
+        if (nargs) {
+            av = (char**)calloc(nargs, sizeof(char*));
+            if (!av) { xpath_result_free_ctx(ctx, recv); return NULL; }
+        }
+        int failed = 0;
+        for (size_t i = 0; i < nargs && !failed; i++) {
+            struct leptris_xpath_result* ar =
+                evaluate_expr(ctx, ast->children[i + 1]);
+            if (!ar) { failed = 1; break; }
+            av[i] = xpath_item_arg_string(ar);
+            xpath_result_free_ctx(ctx, ar);
+            if (!av[i]) failed = 1;
+        }
+        if (failed) {
+            for (size_t i = 0; i < nargs; i++) free(av[i]);
+            free(av);
+            xpath_result_free_ctx(ctx, recv);
+            return NULL;
+        }
+        struct leptris_xpath_result** res = NULL;
+        size_t nres = 0, cap = 0;
+        XPathNodeSet* rns = NULL;
+        if (recv->type == XPATH_RESULT_NODESET) {
+            rns = recv->value.nodeset_value;
+        } else {
+            snprintf(ctx->error_code, sizeof(ctx->error_code),
+                     "XPTY0004");
+            snprintf(ctx->error_msg, sizeof(ctx->error_msg),
+                     "method call receiver item is not a map");
+            failed = 1;
+        }
+        const char* mname = ast->value;
+        size_t mlen = strlen(mname);
+        for (size_t i = 0; i < (rns ? rns->count : 0) && !failed; i++) {
+            void* nd = rns->nodes[i];
+            const char* mc = NULL;
+            if (nd && (int)XPATH_NODE_TYPE(nd) ==
+                           (int)LEPTRIS_NODE_TEXT)
+                mc = ((XPathTextNode*)nd)->content;
+            if (!mc || !xpath_carrier_is_map(mc)) {
+                snprintf(ctx->error_code, sizeof(ctx->error_code),
+                         "XPTY0004");
+                snprintf(ctx->error_msg, sizeof(ctx->error_msg),
+                         "method call receiver item is not a map");
+                failed = 1;
+                break;
+            }
+            /* Entry lookup in the map carrier. */
+            char* val = NULL;
+            const char* p = mc + 4;
+            while (*p == '\x02') {
+                const char* ke = strchr(p + 1, '\x01');
+                if (!ke) break;
+                const char* ve = ke + 1;
+                const char* en = ve;
+                while (*en && *en != '\x02') en++;
+                size_t kl = (size_t)(ke - (p + 1));
+                if (kl == mlen && memcmp(p + 1, mname, kl) == 0) {
+                    size_t vl = (size_t)(en - ve);
+                    val = (char*)malloc(vl + 1);
+                    if (val) {
+                        memcpy(val, ve, vl);
+                        val[vl] = '\0';
+                    }
+                    break;
+                }
+                p = en;
+            }
+            if (!val) continue;   /* absent entry -> no contribution */
+            /* Decode the entry value: a "\x05" sequence frame or one
+             * escaped single-item carrier. */
+            char** fcs = NULL;
+            size_t nfc = 0;
+            if (val[0] == '\x05') {
+                if (!xpath_map_seq_items(val, &fcs, &nfc)) {
+                    free(val);
+                    failed = 1;
+                    break;
+                }
+                free(val);
+            } else {
+                if (val[0] == '\x03' &&
+                    (xpath_carrier_is_fn(val) ||
+                     xpath_carrier_is_agg(val)))
+                    xpath_agg_unescape_inplace(val);
+                fcs = (char**)calloc(1, sizeof(char*));
+                if (!fcs) { free(val); failed = 1; break; }
+                fcs[0] = val;
+                nfc = 1;
+            }
+            for (size_t fi = 0; fi < nfc && !failed; fi++) {
+                char* fc = fcs[fi];
+                if (!xpath_carrier_is_fn(fc)) {
+                    snprintf(ctx->error_code, sizeof(ctx->error_code),
+                             "XPTY0004");
+                    snprintf(ctx->error_msg, sizeof(ctx->error_msg),
+                             "method entry is not a function item");
+                    failed = 1;
+                    break;
+                }
+                if (xpath_fn_carrier_arity(fc) != nargs + 1) {
+                    snprintf(ctx->error_code, sizeof(ctx->error_code),
+                             "XPTY0004");
+                    snprintf(ctx->error_msg, sizeof(ctx->error_msg),
+                             "method function arity mismatch");
+                    failed = 1;
+                    break;
+                }
+                char** argv = (char**)calloc(nargs + 1, sizeof(char*));
+                if (!argv) { failed = 1; break; }
+                argv[0] = leptris_strdup(mc);
+                for (size_t a = 0; a < nargs; a++)
+                    argv[a + 1] = av[a] ? leptris_strdup(av[a]) : NULL;
+                struct leptris_xpath_result* cr =
+                    argv[0] ? xpath_call_function_item(ctx, fc, argv,
+                                                       nargs + 1)
+                            : NULL;
+                for (size_t a = 0; a < nargs + 1; a++) free(argv[a]);
+                free(argv);
+                if (!cr) { failed = 1; break; }
+                if (nres == cap) {
+                    size_t nc = cap ? cap * 2 : 4;
+                    struct leptris_xpath_result** grown =
+                        (struct leptris_xpath_result**)realloc(
+                            res, nc * sizeof(*res));
+                    if (!grown) {
+                        xpath_result_free_ctx(ctx, cr);
+                        failed = 1;
+                        break;
+                    }
+                    res = grown;
+                    cap = nc;
+                }
+                res[nres++] = cr;
+            }
+            for (size_t fi = 0; fi < nfc; fi++) free(fcs[fi]);
+            free(fcs);
+        }
+        for (size_t i = 0; i < nargs; i++) free(av[i]);
+        free(av);
+        xpath_result_free_ctx(ctx, recv);
+        if (failed) {
+            for (size_t i = 0; i < nres; i++)
+                xpath_result_free_ctx(ctx, res[i]);
+            free(res);
+            return NULL;
+        }
+        if (nres == 0) {
+            free(res);
+            XPathNodeSet* out = xpath_nodeset_new_ctx(ctx);
+            if (!out) return NULL;
+            out->owns_synthetic_text = 1;
+            out->is_sequence = 1;
+            struct leptris_xpath_result* rr =
+                xpath_result_new_ctx(ctx, XPATH_RESULT_NODESET);
+            if (!rr) { xpath_nodeset_free_ctx(ctx, out); return NULL; }
+            rr->value.nodeset_value = out;
+            return rr;
+        }
+        if (nres == 1) {
+            struct leptris_xpath_result* rr = res[0];
+            free(res);
+            return rr;
+        }
+        /* Several call results concatenate in evaluation order. */
+        XPathNodeSet* out = xpath_nodeset_new_ctx(ctx);
+        if (!out) {
+            for (size_t i = 0; i < nres; i++)
+                xpath_result_free_ctx(ctx, res[i]);
+            free(res);
+            return NULL;
+        }
+        out->owns_synthetic_text = 1;
+        out->is_sequence = 1;
+        for (size_t i = 0; i < nres; i++) {
+            struct leptris_xpath_result* r = res[i];
+            if (r->type == XPATH_RESULT_NODESET &&
+                r->value.nodeset_value) {
+                XPathNodeSet* sq = r->value.nodeset_value;
+                for (size_t si = 0; si < sq->count; si++) {
+                    void* sn = sq->nodes[si];
+                    if (sn && (int)XPATH_NODE_TYPE(sn) ==
+                                  (int)LEPTRIS_NODE_TYPE_ELEMENT) {
+                        xpath_nodeset_add(out, sn);
+                        continue;
+                    }
+                    char* piece = get_node_text(sn);
+                    XPathTextNode* tn = synth_text(
+                        piece ? piece : "",
+                        piece ? strlen(piece) : 0);
+                    free(piece);
+                    if (tn) xpath_nodeset_add(out, tn);
+                }
+            } else {
+                char* piece = xpath_to_string(r);
+                XPathTextNode* tn = synth_text(
+                    piece ? piece : "",
+                    piece ? strlen(piece) : 0);
+                free(piece);
+                if (tn) xpath_nodeset_add(out, tn);
+            }
+            xpath_result_free_ctx(ctx, r);
+        }
+        free(res);
+        struct leptris_xpath_result* rr =
+            xpath_result_new_ctx(ctx, XPATH_RESULT_NODESET);
+        if (!rr) { xpath_nodeset_free_ctx(ctx, out); return NULL; }
+        rr->value.nodeset_value = out;
+        return rr;
+    }
     if (op == XPATH_OP_DYN_CALL) {
         struct leptris_xpath_result* callee =
             evaluate_expr(ctx, ast->children[0]);
@@ -4018,6 +4344,32 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
         if (!cc) {
             xpath_result_free_ctx(ctx,callee);
             return NULL;
+        }
+        if (xpath_carrier_is_array(cc)) {
+            /* A dense array as a function item: one integer argument
+             * selects the member at that position (method-call
+             * postfix `E =?> f()(2)`, #2612 slice 23). */
+            size_t na = ast->child_count > 1
+                            ? (size_t)(ast->child_count - 1) : 0;
+            char** av = na ? (char**)calloc(na, sizeof(char*)) : NULL;
+            int miss = 0;
+            for (size_t i = 0; i < na; i++) {
+                struct leptris_xpath_result* ar =
+                    evaluate_expr(ctx, ast->children[i + 1]);
+                if (!ar) { miss = 1; break; }
+                av[i] = xpath_item_arg_string(ar);
+                xpath_result_free_ctx(ctx, ar);
+                if (!av[i]) { miss = 1; break; }
+            }
+            struct leptris_xpath_result* aout = NULL;
+            if (!miss)
+                aout = xpath_call_function_item(ctx, cc, av, na);
+            if (av) {
+                for (size_t i = 0; i < na; i++) free(av[i]);
+                free(av);
+            }
+            xpath_result_free_ctx(ctx, callee);
+            return aout;
         }
         if (strncmp(cc, "\x03" "FP", 3) == 0) {
             /* partial-application carrier: evaluate the call's argument
@@ -4398,7 +4750,17 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
             if (tlen >= sizeof(base)) tlen = sizeof(base) - 1;
             memcpy(base, tstart, tlen);
             base[tlen] = 0;
-            if (xpath_result_matches_type(v, base)) {
+            int type_match = xpath_result_matches_type(ctx, v, base);
+            /* XQuery 3.0 §3.16: `case T` without an occurrence
+             * indicator matches exactly one item — an empty or
+             * multi-item sequence falls through to later arms (and
+             * the default). The parser keeps no occurrence modifier,
+             * so every case arm is exact-one here. */
+            if (type_match && v->type == XPATH_RESULT_NODESET &&
+                v->value.nodeset_value &&
+                v->value.nodeset_value->count != 1)
+                type_match = 0;
+            if (type_match) {
                 if (vlen && vlen < 96) {
                     char vn[96];
                     memcpy(vn, p, vlen);
@@ -5382,7 +5744,7 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
         /* A stored nested aggregate ("MAP...") returns as a
          * CARRIER nodeset member so the next lookup in a chain
          * decodes it (#692). */
-        if (xpath_carrier_is_agg(val)) {
+        if (xpath_carrier_is_agg(val) || xpath_carrier_is_fn(val)) {
             xpath_agg_unescape_inplace(val);
             XPathNodeSet* out = xpath_nodeset_new_ctx(ctx);
             if (out) {
@@ -6029,6 +6391,13 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
                         size_t bl = strlen(base);
                         m = tag == (int)LEPTRIS_NODE_ATTRIBUTE &&
                             bl >= 12 && base[bl - 1] == ')';
+                    } else if (strncmp(base, "schema-element(", 15) == 0 ||
+                               strncmp(base, "schema-attribute(", 17) == 0) {
+                        /* #2685 S5: schema-aware kind tests in
+                         * `instance of` — the member carries an
+                         * assessed type annotation and names the
+                         * declaration (or a substitution member). */
+                        m = xp_schema_kind_instance(ctx, n, base);
                     } else if (strcmp(base, "text()") == 0) {
                         /* real text/cdata; NOT synthetic carriers */
                         m = tag == 1 || tag == 3;
@@ -7907,7 +8276,55 @@ struct leptris_xpath_result* xpath_call_function_item(
                             (LeptrisElement)cn);
                         argn[i].value = (char*)(sv ? sv : "");
                     } else {
-                        argn[i].value = argv[i];
+                        int carrier_bound = 0;
+                        if (argv[i] && argv[i][0] == '\x03' &&
+                            (argv[i][1] == 'M' || argv[i][1] == 'L' ||
+                             (argv[i][1] == 'F' && argv[i][2] &&
+                              (argv[i][2] == 'N' || argv[i][2] == 'R' ||
+                               argv[i][2] == 'P'))) &&
+                            id_var_n < 16) {
+                            /* Aggregate / function-item carrier: bind a
+                             * synthetic carrier nodeset behind a temp
+                             * variable so the callee receives the
+                             * map/array/function item (fn:apply, method
+                             * calls through named references). */
+                            if (!ctx->variable_set) {
+                                id_scratch = xpath_variable_set_new();
+                                if (id_scratch)
+                                    ctx->variable_set = id_scratch;
+                            }
+                            if (ctx->variable_set) {
+                                snprintf(id_vars[id_var_n],
+                                         sizeof(id_vars[0]),
+                                         "\x01TCID%zu", i);
+                                XPathNodeSet* one =
+                                    xpath_nodeset_new_ctx(ctx);
+                                XPathTextNode* tn = synth_text(
+                                    argv[i], strlen(argv[i]));
+                                if (one && tn) {
+                                    xpath_nodeset_add(one, tn);
+                                    one->owns_synthetic_text = 1;
+                                    XPathVariable* var =
+                                        xpath_variable_set_add(
+                                            ctx->variable_set,
+                                            id_vars[id_var_n],
+                                            XPATH_VAR_TYPE_NODE_SET);
+                                    if (var) {
+                                        xpath_variable_set_nodeset(var, one);
+                                        argn[i].type =
+                                            XPATH_AST_VARIABLE_REFERENCE;
+                                        argn[i].value = id_vars[id_var_n];
+                                        id_var_n++;
+                                        carrier_bound = 1;
+                                    } else {
+                                        xpath_nodeset_free_ctx(ctx, one);
+                                    }
+                                } else if (one) {
+                                    xpath_nodeset_free_ctx(ctx, one);
+                                }
+                            }
+                        }
+                        if (!carrier_bound) argn[i].value = argv[i];
                     }
                 }
             }

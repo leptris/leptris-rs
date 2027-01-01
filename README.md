@@ -156,6 +156,52 @@ assert_eq!(doc.serialize().unwrap(),
     r#"<!--source--><r xmlns="urn:example">a &amp; b<![CDATA[<x>]]><?show yes?></r>"#);
 ```
 
+## Incremental SAX parsing
+
+`sax::parse` runs the one-shot engine entry (`leptris_sax_parse`) over a
+contiguous `&[u8]`. For streaming input, `sax::SaxParser` wraps the
+engine's chunk-feed state machine (`leptris_sax_parser_create` /
+`_feed` / `_free`, #218): feed arbitrary chunks, then finish with the
+final chunk or `finish()`. Events fire as soon as the bytes that
+complete them arrive; tokens split across chunk boundaries (names,
+attribute values, references, comments, CDATA, PIs, DOCTYPE and
+multi-byte UTF-8 sequences in text) are carried until complete.
+
+```rust
+use leptris::sax::{Handler, SaxParser};
+use std::cell::RefCell;
+use std::rc::Rc;
+
+let text = Rc::new(RefCell::new(String::new()));
+let t = Rc::clone(&text);
+let mut parser = SaxParser::new(Handler {
+    characters: Some(Box::new(move |chunk| t.borrow_mut().push_str(chunk))),
+    ..Default::default()
+}).unwrap();
+
+parser.feed(b"<root><it").unwrap();
+parser.feed(b"em>caf\xC3").unwrap();   // split inside a UTF-8 sequence
+parser.feed(b"\xA9</item></root>").unwrap();
+parser.finish().unwrap();
+assert_eq!(*text.borrow(), "café");
+```
+
+`feed_final(&[u8])` feeds the last chunk with the final flag directly;
+`feed_reader(reader, chunk_size)` drives the parser from any
+`std::io::Read` in bounded chunks. Dropping an unfinished parser
+cancels the parse. `characters` events may be split at chunk
+boundaries (the engine SAX contract): concatenate them per element.
+Namespace declarations arrive via `start_prefix_mapping` /
+`end_prefix_mapping` around `start_element` / `end_element`; names are
+delivered as QNames as written.
+
+Malformed input and handler-callback panics both return
+`Err(Error::Parse)`; a panic never unwinds across the C boundary,
+subsequent callbacks are suppressed, and `sax::last_error()` exposes
+the engine diagnostic (`message`, `line`, `column`) or the panic
+payload. Tests in `tests/sax_feed.rs` pin event parity with one-shot
+`sax::parse` at every byte split and at 1–7-byte chunk sizes.
+
 ## Serialization options
 
 `Document::serialize` uses the engine defaults. `serialize_with_options`

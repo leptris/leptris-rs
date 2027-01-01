@@ -341,6 +341,23 @@ extern "C" {
         handler: *mut LeptrisSAXHandler,
         user_data: *mut core::ffi::c_void,
     ) -> c_int;
+    pub fn leptris_sax_parser_create(
+        handler: *mut LeptrisSAXHandler,
+        user_data: *mut core::ffi::c_void,
+    ) -> *mut LeptrisSAXParser;
+    pub fn leptris_sax_parser_feed(
+        parser: *mut LeptrisSAXParser,
+        xml: *const c_char,
+        len: usize,
+        is_final: c_int,
+    ) -> c_int;
+    pub fn leptris_sax_parser_free(parser: *mut LeptrisSAXParser);
+    pub fn leptris_sax_parser_set_streaming(
+        parser: *mut LeptrisSAXParser,
+        streaming: c_int,
+    ) -> c_int;
+    pub fn leptris_sax_parser_set_one_shot(parser: *mut LeptrisSAXParser, one_shot: c_int);
+    pub fn leptris_sax_parser_set_skip_flags(parser: *mut LeptrisSAXParser, flags: c_uint);
 }
 
 /// Field order must match `struct LeptrisSAXHandler` in
@@ -390,6 +407,25 @@ pub struct LeptrisSAXHandler {
         ),
     >,
 }
+
+// The C ABI shape is pinned here: eleven pointer-sized callback slots
+// in the header's declaration order (`sax.h` `struct LeptrisSAXHandler`).
+const _: () = {
+    let ptr = std::mem::size_of::<usize>();
+    assert!(std::mem::size_of::<LeptrisSAXHandler>() == 11 * ptr);
+    assert!(std::mem::align_of::<LeptrisSAXHandler>() == std::mem::align_of::<usize>());
+    assert!(std::mem::offset_of!(LeptrisSAXHandler, start_document) == 0);
+    assert!(std::mem::offset_of!(LeptrisSAXHandler, end_document) == ptr);
+    assert!(std::mem::offset_of!(LeptrisSAXHandler, start_element) == 2 * ptr);
+    assert!(std::mem::offset_of!(LeptrisSAXHandler, end_element) == 3 * ptr);
+    assert!(std::mem::offset_of!(LeptrisSAXHandler, characters) == 4 * ptr);
+    assert!(std::mem::offset_of!(LeptrisSAXHandler, comment) == 5 * ptr);
+    assert!(std::mem::offset_of!(LeptrisSAXHandler, cdata) == 6 * ptr);
+    assert!(std::mem::offset_of!(LeptrisSAXHandler, processing_instruction) == 7 * ptr);
+    assert!(std::mem::offset_of!(LeptrisSAXHandler, start_prefix_mapping) == 8 * ptr);
+    assert!(std::mem::offset_of!(LeptrisSAXHandler, end_prefix_mapping) == 9 * ptr);
+    assert!(std::mem::offset_of!(LeptrisSAXHandler, error) == 10 * ptr);
+};
 pub type LeptrisNodeRef = *mut LeptrisNode;
 
 /* ---- node reads (#15 face 1) — the mirror already carries
@@ -1066,4 +1102,148 @@ pub struct LeptrisPlanSpec {
     pub abi_version: u32,
     pub plan_count: u32,
     pub plans: *const LeptrisElementPlan,
+}
+
+/* ---- Streaming XML writer (leptris-rs#215) — the streaming-sink
+ * face in `include/leptris/dom/serialize.h`. Engine v1.10.38+. ---- */
+#[repr(C)]
+pub struct LeptrisXmlWriter {
+    _private: [u8; 0],
+}
+
+/// Sink callback: returns the number of bytes consumed; a short return
+/// aborts the writer with LEPTRIS_ERROR_IO.
+pub type LeptrisXmlWriterSinkWrite = Option<
+    unsafe extern "C" fn(user_data: *mut c_void, data: *const c_char, len: usize) -> usize,
+>;
+
+/// `LeptrisXmlWriterOptions` (leptris/dom/serialize.h) — trailing-additive
+/// ABI: `struct_size` must equal `leptris_xml_writer_options_struct_size()`.
+#[repr(C)]
+pub struct LeptrisXmlWriterOptions {
+    pub struct_size: usize,
+    pub indent: c_int,
+    pub xml_declaration: c_int,
+    pub encoding: *const c_char,
+    pub xml_version: *const c_char,
+    pub standalone: c_int,
+    pub indent_unit: *const c_char,
+    pub expand_empty: c_int,
+    pub line_ending: *const c_char,
+    pub bom: c_int,
+    pub write: LeptrisXmlWriterSinkWrite,
+    pub user_data: *mut c_void,
+}
+
+pub const LEPTRIS_XML_WRITER_MIXED: c_uint = 1;
+
+extern "C" {
+    pub fn leptris_xml_writer_options_struct_size() -> usize;
+    pub fn leptris_xml_writer_new(
+        options: *const LeptrisXmlWriterOptions,
+        out: *mut *mut LeptrisXmlWriter,
+        errbuf: *mut c_char,
+        errcap: usize,
+    ) -> LeptrisStatus;
+    pub fn leptris_xml_writer_free(writer: *mut LeptrisXmlWriter);
+    pub fn leptris_xml_writer_start_document(
+        writer: *mut LeptrisXmlWriter,
+        errbuf: *mut c_char,
+        errcap: usize,
+    ) -> LeptrisStatus;
+    pub fn leptris_xml_writer_declaration(
+        writer: *mut LeptrisXmlWriter,
+        errbuf: *mut c_char,
+        errcap: usize,
+    ) -> LeptrisStatus;
+    pub fn leptris_xml_writer_doctype(
+        writer: *mut LeptrisXmlWriter,
+        name: *const c_char,
+        public_id: *const c_char,
+        system_id: *const c_char,
+        internal_subset: *const c_char,
+        errbuf: *mut c_char,
+        errcap: usize,
+    ) -> LeptrisStatus;
+    pub fn leptris_xml_writer_start_element(
+        writer: *mut LeptrisXmlWriter,
+        prefix: *const c_char,
+        local: *const c_char,
+        errbuf: *mut c_char,
+        errcap: usize,
+    ) -> LeptrisStatus;
+    pub fn leptris_xml_writer_start_element_flags(
+        writer: *mut LeptrisXmlWriter,
+        prefix: *const c_char,
+        local: *const c_char,
+        flags: c_uint,
+        errbuf: *mut c_char,
+        errcap: usize,
+    ) -> LeptrisStatus;
+    pub fn leptris_xml_writer_empty_element(
+        writer: *mut LeptrisXmlWriter,
+        prefix: *const c_char,
+        local: *const c_char,
+        errbuf: *mut c_char,
+        errcap: usize,
+    ) -> LeptrisStatus;
+    pub fn leptris_xml_writer_end_element(
+        writer: *mut LeptrisXmlWriter,
+        errbuf: *mut c_char,
+        errcap: usize,
+    ) -> LeptrisStatus;
+    pub fn leptris_xml_writer_ns_decl(
+        writer: *mut LeptrisXmlWriter,
+        prefix: *const c_char,
+        uri: *const c_char,
+        errbuf: *mut c_char,
+        errcap: usize,
+    ) -> LeptrisStatus;
+    pub fn leptris_xml_writer_attribute(
+        writer: *mut LeptrisXmlWriter,
+        name: *const c_char,
+        value: *const c_char,
+        errbuf: *mut c_char,
+        errcap: usize,
+    ) -> LeptrisStatus;
+    pub fn leptris_xml_writer_text(
+        writer: *mut LeptrisXmlWriter,
+        text: *const c_char,
+        len: usize,
+        errbuf: *mut c_char,
+        errcap: usize,
+    ) -> LeptrisStatus;
+    pub fn leptris_xml_writer_cdata(
+        writer: *mut LeptrisXmlWriter,
+        data: *const c_char,
+        len: usize,
+        errbuf: *mut c_char,
+        errcap: usize,
+    ) -> LeptrisStatus;
+    pub fn leptris_xml_writer_comment(
+        writer: *mut LeptrisXmlWriter,
+        data: *const c_char,
+        len: usize,
+        errbuf: *mut c_char,
+        errcap: usize,
+    ) -> LeptrisStatus;
+    pub fn leptris_xml_writer_pi(
+        writer: *mut LeptrisXmlWriter,
+        target: *const c_char,
+        data: *const c_char,
+        errbuf: *mut c_char,
+        errcap: usize,
+    ) -> LeptrisStatus;
+    pub fn leptris_xml_writer_raw(
+        writer: *mut LeptrisXmlWriter,
+        data: *const c_char,
+        len: usize,
+        errbuf: *mut c_char,
+        errcap: usize,
+    ) -> LeptrisStatus;
+    pub fn leptris_xml_writer_flush(
+        writer: *mut LeptrisXmlWriter,
+        errbuf: *mut c_char,
+        errcap: usize,
+    ) -> LeptrisStatus;
 }
