@@ -14,5 +14,8 @@ int pthread_setspecific(pthread_key_t, const void *);
 int pthread_mutex_lock(pthread_mutex_t *);
 int pthread_mutex_unlock(pthread_mutex_t *);
 int pthread_mutex_init(pthread_mutex_t *, const void *);
-void pthread_once(pthread_once_t *, void (*)(void));
+/* POSIX / Emscripten libc ABI both declare int pthread_once(...);
+ * a void shim declaration made wasm-ld link libc's int version
+ * through a signature-mismatch thunk that traps on first call. */
+int pthread_once(pthread_once_t *, void (*)(void));
 #endif

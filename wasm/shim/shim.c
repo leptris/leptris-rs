@@ -1203,11 +1203,12 @@ int pthread_mutex_init(pthread_mutex_t* m, const void* a) {
     return 0;
 }
 
-void pthread_once(pthread_once_t* once, void (*fn)(void)) {
+int pthread_once(pthread_once_t* once, void (*fn)(void)) {
     if (!*once) {
         *once = 1;
         fn();
     }
+    return 0;
 }
 
 
