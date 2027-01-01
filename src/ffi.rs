@@ -341,6 +341,23 @@ extern "C" {
         handler: *mut LeptrisSAXHandler,
         user_data: *mut core::ffi::c_void,
     ) -> c_int;
+    pub fn leptris_sax_parser_create(
+        handler: *mut LeptrisSAXHandler,
+        user_data: *mut core::ffi::c_void,
+    ) -> *mut LeptrisSAXParser;
+    pub fn leptris_sax_parser_feed(
+        parser: *mut LeptrisSAXParser,
+        xml: *const c_char,
+        len: usize,
+        is_final: c_int,
+    ) -> c_int;
+    pub fn leptris_sax_parser_free(parser: *mut LeptrisSAXParser);
+    pub fn leptris_sax_parser_set_streaming(
+        parser: *mut LeptrisSAXParser,
+        streaming: c_int,
+    ) -> c_int;
+    pub fn leptris_sax_parser_set_one_shot(parser: *mut LeptrisSAXParser, one_shot: c_int);
+    pub fn leptris_sax_parser_set_skip_flags(parser: *mut LeptrisSAXParser, flags: c_uint);
 }
 
 /// Field order must match `struct LeptrisSAXHandler` in
@@ -390,6 +407,25 @@ pub struct LeptrisSAXHandler {
         ),
     >,
 }
+
+// The C ABI shape is pinned here: eleven pointer-sized callback slots
+// in the header's declaration order (`sax.h` `struct LeptrisSAXHandler`).
+const _: () = {
+    let ptr = std::mem::size_of::<usize>();
+    assert!(std::mem::size_of::<LeptrisSAXHandler>() == 11 * ptr);
+    assert!(std::mem::align_of::<LeptrisSAXHandler>() == std::mem::align_of::<usize>());
+    assert!(std::mem::offset_of!(LeptrisSAXHandler, start_document) == 0);
+    assert!(std::mem::offset_of!(LeptrisSAXHandler, end_document) == ptr);
+    assert!(std::mem::offset_of!(LeptrisSAXHandler, start_element) == 2 * ptr);
+    assert!(std::mem::offset_of!(LeptrisSAXHandler, end_element) == 3 * ptr);
+    assert!(std::mem::offset_of!(LeptrisSAXHandler, characters) == 4 * ptr);
+    assert!(std::mem::offset_of!(LeptrisSAXHandler, comment) == 5 * ptr);
+    assert!(std::mem::offset_of!(LeptrisSAXHandler, cdata) == 6 * ptr);
+    assert!(std::mem::offset_of!(LeptrisSAXHandler, processing_instruction) == 7 * ptr);
+    assert!(std::mem::offset_of!(LeptrisSAXHandler, start_prefix_mapping) == 8 * ptr);
+    assert!(std::mem::offset_of!(LeptrisSAXHandler, end_prefix_mapping) == 9 * ptr);
+    assert!(std::mem::offset_of!(LeptrisSAXHandler, error) == 10 * ptr);
+};
 pub type LeptrisNodeRef = *mut LeptrisNode;
 
 /* ---- node reads (#15 face 1) — the mirror already carries
