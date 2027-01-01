@@ -650,6 +650,84 @@ pub struct LeptrisXsltFnHooks {
     pub flags: c_uint,
 }
 
+/* Streaming XSLT 3.0 (leptris.h, engine #2684): the grounded-expression
+ * static check and the streamed event walker with a chunked output
+ * sink. */
+
+/// Streaming output sink callback: called with consecutive chunks of the
+/// serialized result. Returns the number of bytes consumed; a short
+/// return aborts the transform with `LEPTRIS_ERROR_IO`.
+pub type LeptrisXsltSinkWrite =
+    Option<unsafe extern "C" fn(user_data: *mut c_void, data: *const c_char, len: usize) -> usize>;
+
+/// Mirror of `LeptrisXsltOutputStream` (leptris.h): `write` is required,
+/// `user_data` is passed through unchanged.
+#[repr(C)]
+pub struct LeptrisXsltOutputStream {
+    pub write: LeptrisXsltSinkWrite,
+    pub user_data: *mut c_void,
+}
+
+/// Mirror of `LeptrisXsltStreamOptions` (leptris.h): append-only ABI —
+/// pass `struct_size = size_of::<LeptrisXsltStreamOptions>()`.
+#[repr(C)]
+pub struct LeptrisXsltStreamOptions {
+    pub struct_size: usize,
+    pub flags: c_uint,
+    pub output_chunk: usize,
+    pub capture_limit: usize,
+}
+
+/// `LeptrisXsltStreamOptions.flags` bit0: fail with XTSE3430 unless some
+/// `xsl:mode` declares `streamable="yes"`.
+pub const LEPTRIS_XSLT_STREAM_REQUIRE_STREAMABLE: c_uint = 0x1;
+
+// The C ABI shape is pinned here: the sink is two pointer-sized fields,
+// and the options struct is size_t + unsigned (+ pad) + size_t + size_t.
+const _: () = {
+    assert!(std::mem::size_of::<LeptrisXsltOutputStream>() == 2 * std::mem::size_of::<usize>());
+    assert!(std::mem::align_of::<LeptrisXsltOutputStream>() == std::mem::align_of::<usize>());
+    assert!(std::mem::size_of::<LeptrisXsltStreamOptions>() == 4 * std::mem::size_of::<usize>());
+    assert!(std::mem::align_of::<LeptrisXsltStreamOptions>() == std::mem::align_of::<usize>());
+};
+#[cfg(target_pointer_width = "64")]
+const _: () = {
+    assert!(std::mem::offset_of!(LeptrisXsltStreamOptions, flags) == 8);
+    assert!(std::mem::offset_of!(LeptrisXsltStreamOptions, output_chunk) == 16);
+    assert!(std::mem::offset_of!(LeptrisXsltStreamOptions, capture_limit) == 24);
+};
+#[cfg(target_pointer_width = "32")]
+const _: () = {
+    assert!(std::mem::offset_of!(LeptrisXsltStreamOptions, flags) == 4);
+    assert!(std::mem::offset_of!(LeptrisXsltStreamOptions, output_chunk) == 8);
+    assert!(std::mem::offset_of!(LeptrisXsltStreamOptions, capture_limit) == 12);
+};
+
+extern "C" {
+    pub fn leptris_xslt_check_streamable(
+        xslt: *mut LeptrisXslt,
+        errbuf: *mut c_char,
+        errcap: usize,
+    ) -> LeptrisStatus;
+    pub fn leptris_xslt_apply_stream(
+        xslt: *mut LeptrisXslt,
+        xml: *const c_char,
+        len: usize,
+        out: *const LeptrisXsltOutputStream,
+        opts: *const LeptrisXsltStreamOptions,
+        errbuf: *mut c_char,
+        errcap: usize,
+    ) -> LeptrisStatus;
+    pub fn leptris_xslt_apply_stream_file(
+        xslt: *mut LeptrisXslt,
+        path: *const c_char,
+        out: *const LeptrisXsltOutputStream,
+        opts: *const LeptrisXsltStreamOptions,
+        errbuf: *mut c_char,
+        errcap: usize,
+    ) -> LeptrisStatus;
+}
+
 /* Diff op kinds and flags (leptris/types.h LeptrisDiffOpType /
  * LeptrisDiffFlags; both enums are int-sized in the C ABI). */
 pub const LEPTRIS_DIFF_DEFAULT: c_int = 0;

@@ -27,9 +27,11 @@
 //! assert_eq!(result.root().unwrap().text(), Some("2"));
 //! ```
 
+use std::cell::RefCell;
 use std::ffi::{CStr, CString};
 use std::marker::PhantomData;
 use std::os::raw::{c_char, c_int, c_uint, c_void};
+use std::path::Path;
 
 use crate::{ffi, Document, Error, NodeKind, Result};
 
@@ -229,6 +231,207 @@ impl Stylesheet {
         }
     }
 
+    /* ---- Streaming XSLT 3.0 (leptris#2684) ---- */
+
+    /// Static streamability check (XSLT 3.0 §19): run the engine's
+    /// grounded-expression checker over every template rule in a mode
+    /// declared `streamable="yes"` and over the global variables.
+    ///
+    /// `Ok(())` when the stylesheet is streamable. A stylesheet with no
+    /// `xsl:mode streamable="yes"` declaration always passes this check
+    /// (use [`StreamOptions::require_streamable`] to demand one). On a
+    /// violated expression the result is `Err(Error::Xpath)` with the
+    /// XTSE3430 diagnostic available from [`last_stream_error`].
+    ///
+    /// The engine runs the same check at compile time, so a stylesheet
+    /// [`Stylesheet::compile`] accepted normally passes here; this entry
+    /// serves callers that want the explicit verdict and diagnostic.
+    pub fn check_streamable(&self) -> Result<()> {
+        let mut errbuf = [0 as c_char; 512];
+        let st = unsafe {
+            ffi::leptris_xslt_check_streamable(self.raw, errbuf.as_mut_ptr(), errbuf.len())
+        };
+        if st == ffi::LEPTRIS_OK {
+            set_stream_error(None);
+            return Ok(());
+        }
+        let err = Error::from_status(st);
+        let msg = errbuf_message(&errbuf).unwrap_or_else(|| err.message().to_string());
+        set_stream_error(Some(msg));
+        Err(err)
+    }
+
+    /// Apply the stylesheet in streaming mode (XSLT 3.0 §19) to XML
+    /// held in memory and return the serialized result.
+    ///
+    /// The source is consumed as a pull-parser event stream and the
+    /// output is written to a buffered sink. For chunk-by-chunk delivery
+    /// use [`Stylesheet::apply_stream_with_sink`]; to stream into an
+    /// [`std::io::Write`] use [`Stylesheet::apply_stream_to`]. Only the
+    /// streamable instruction set is supported (literal result elements
+    /// with AVTs, `xsl:text`/`value-of`/`sequence`, `xsl:if`/`choose`,
+    /// grounded `xsl:variable`, `xsl:copy`/`copy-of`, comment/PI,
+    /// `xsl:apply-templates`/`xsl:for-each` on child-axis paths,
+    /// `xsl:call-template`, `xsl:message`).
+    ///
+    /// Error mapping: `Error::Parse` for malformed source XML,
+    /// `Error::Xpath` for streamability/evaluation errors (XTSE3430 /
+    /// XTDE0500), `Error::Io` for output-sink failures, and
+    /// `Error::Unknown(-9)` (`LEPTRIS_ERROR_NOT_SUPPORTED`) when the
+    /// capture limit is hit. The diagnostic is available from
+    /// [`last_stream_error`].
+    pub fn apply_stream(&self, xml: &[u8], opts: &StreamOptions) -> Result<Vec<u8>> {
+        let mut out = Vec::new();
+        self.apply_stream_to(xml, opts, &mut out)?;
+        Ok(out)
+    }
+
+    /// [`Stylesheet::apply_stream`] delivering the serialized result to
+    /// `sink` as consecutive chunks (sized by
+    /// [`StreamOptions::output_chunk`]).
+    ///
+    /// Returning `Err(e)` from `sink` aborts the transform: the engine
+    /// sees a short write and the call returns `e`. A panic in `sink` is
+    /// caught and reported as `Err(Error::Io)`.
+    pub fn apply_stream_with_sink<F>(&self, xml: &[u8], opts: &StreamOptions, sink: F) -> Result<()>
+    where
+        F: FnMut(&[u8]) -> Result<()>,
+    {
+        self.stream_source_with_sink(StreamSource::Memory(xml), opts, sink)
+    }
+
+    /// [`Stylesheet::apply_stream`] writing the serialized result to a
+    /// [`std::io::Write`] sink. A sink write failure surfaces as
+    /// `Err(Error::Io)` (the `io::Error` text is available from
+    /// [`last_stream_error`]).
+    pub fn apply_stream_to<W: std::io::Write>(
+        &self,
+        xml: &[u8],
+        opts: &StreamOptions,
+        w: &mut W,
+    ) -> Result<()> {
+        self.apply_stream_source_to_writer(StreamSource::Memory(xml), opts, w)
+    }
+
+    /// [`Stylesheet::apply_stream`] reading the source XML from `path`
+    /// in bounded parser slices.
+    pub fn apply_stream_file(&self, path: &Path, opts: &StreamOptions) -> Result<Vec<u8>> {
+        let mut out = Vec::new();
+        self.apply_stream_file_to(path, opts, &mut out)?;
+        Ok(out)
+    }
+
+    /// [`Stylesheet::apply_stream_file`] delivering chunked output to
+    /// `sink` (same contract as [`Stylesheet::apply_stream_with_sink`]).
+    pub fn apply_stream_file_with_sink<F>(
+        &self,
+        path: &Path,
+        opts: &StreamOptions,
+        sink: F,
+    ) -> Result<()>
+    where
+        F: FnMut(&[u8]) -> Result<()>,
+    {
+        let c_path = path_to_cstring(path)?;
+        self.stream_source_with_sink(StreamSource::File(&c_path), opts, sink)
+    }
+
+    /// [`Stylesheet::apply_stream_file`] writing the serialized result
+    /// to a [`std::io::Write`] sink.
+    pub fn apply_stream_file_to<W: std::io::Write>(
+        &self,
+        path: &Path,
+        opts: &StreamOptions,
+        w: &mut W,
+    ) -> Result<()> {
+        let c_path = path_to_cstring(path)?;
+        self.apply_stream_source_to_writer(StreamSource::File(&c_path), opts, w)
+    }
+
+    fn apply_stream_source_to_writer<W: std::io::Write>(
+        &self,
+        source: StreamSource<'_>,
+        opts: &StreamOptions,
+        w: &mut W,
+    ) -> Result<()> {
+        let mut io_error: Option<std::io::Error> = None;
+        let res = self.stream_source_with_sink(source, opts, |chunk| match w.write_all(chunk) {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                io_error = Some(e);
+                Err(Error::Io)
+            }
+        });
+        if res.is_err() {
+            if let Some(e) = io_error {
+                set_stream_error(Some(format!("output sink write failed: {e}")));
+            }
+        }
+        res
+    }
+
+    fn stream_source_with_sink<F>(
+        &self,
+        source: StreamSource<'_>,
+        opts: &StreamOptions,
+        mut sink: F,
+    ) -> Result<()>
+    where
+        F: FnMut(&[u8]) -> Result<()>,
+    {
+        let c_opts = opts.to_ffi();
+        let mut ctx = SinkCtx {
+            sink: &mut sink,
+            error: None,
+            message: None,
+        };
+        let out = ffi::LeptrisXsltOutputStream {
+            write: Some(sink_write_trampoline::<F>),
+            user_data: (&mut ctx as *mut SinkCtx<'_, F>) as *mut c_void,
+        };
+        let mut errbuf = [0 as c_char; 512];
+        let st = unsafe {
+            match source {
+                StreamSource::Memory(xml) => ffi::leptris_xslt_apply_stream(
+                    self.raw,
+                    xml.as_ptr() as *const c_char,
+                    xml.len(),
+                    &out,
+                    &c_opts,
+                    errbuf.as_mut_ptr(),
+                    errbuf.len(),
+                ),
+                StreamSource::File(path) => ffi::leptris_xslt_apply_stream_file(
+                    self.raw,
+                    path.as_ptr(),
+                    &out,
+                    &c_opts,
+                    errbuf.as_mut_ptr(),
+                    errbuf.len(),
+                ),
+            }
+        };
+        let engine_msg = errbuf_message(&errbuf);
+        if let Some(e) = ctx.error {
+            /* The sink aborted the transform: keep the sink's error
+             * class and message; fall back to the engine diagnostic. */
+            let msg = ctx
+                .message
+                .or(engine_msg)
+                .unwrap_or_else(|| e.message().to_string());
+            set_stream_error(Some(msg));
+            return Err(e);
+        }
+        if st == ffi::LEPTRIS_OK {
+            set_stream_error(None);
+            return Ok(());
+        }
+        let e = Error::from_status(st);
+        let msg = engine_msg.unwrap_or_else(|| e.message().to_string());
+        set_stream_error(Some(msg));
+        Err(e)
+    }
+
     /* ---- Transform-scoped extension functions (leptris#2693) ---- */
 
     /// Register a per-stylesheet extension function callable from
@@ -378,6 +581,165 @@ impl Stylesheet {
             Err(Error::from_status(st))
         }
     }
+}
+
+/* ===================================================================
+ * Streaming XSLT 3.0 (leptris#2684, engine v1.10.37)
+ * =================================================================== */
+
+/// Options for streaming XSLT transforms ([`Stylesheet::apply_stream`],
+/// [`Stylesheet::apply_stream_with_sink`], [`Stylesheet::apply_stream_to`],
+/// [`Stylesheet::apply_stream_file`], and their `_with_sink`/`_to`
+/// siblings).
+///
+/// Mirrors `LeptrisXsltStreamOptions` in `leptris.h` (leptris#2684).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct StreamOptions {
+    require_streamable: bool,
+    output_chunk: Option<usize>,
+    capture_limit: Option<usize>,
+}
+
+impl StreamOptions {
+    /// Default options: no streamable-mode requirement (the engine
+    /// decides per mode), engine-default output chunk (64 KiB) and
+    /// engine-default capture limit (1 MiB).
+    pub fn new() -> StreamOptions {
+        StreamOptions::default()
+    }
+
+    /// Fail with XTSE3430 (`Error::Xpath`) unless some `xsl:mode`
+    /// declares `streamable="yes"`.
+    pub fn require_streamable(mut self, require: bool) -> StreamOptions {
+        self.require_streamable = require;
+        self
+    }
+
+    /// Sink flush threshold in bytes; `0` (or unset) selects the engine
+    /// default of 64 KiB. Chunks delivered to a sink callback stay
+    /// bounded by this threshold plus the emission token that crossed it.
+    pub fn output_chunk(mut self, bytes: usize) -> StreamOptions {
+        self.output_chunk = if bytes == 0 { None } else { Some(bytes) };
+        self
+    }
+
+    /// Maximum materialized-subtree bytes for a grounded expression on
+    /// a streamed node; `0` (or unset) selects the engine default of
+    /// 1 MiB. A transform exceeding it fails with
+    /// `LEPTRIS_ERROR_NOT_SUPPORTED` (`Error::Unknown(-9)`).
+    pub fn capture_limit(mut self, bytes: usize) -> StreamOptions {
+        self.capture_limit = if bytes == 0 { None } else { Some(bytes) };
+        self
+    }
+
+    fn to_ffi(self) -> ffi::LeptrisXsltStreamOptions {
+        ffi::LeptrisXsltStreamOptions {
+            struct_size: std::mem::size_of::<ffi::LeptrisXsltStreamOptions>(),
+            flags: if self.require_streamable {
+                ffi::LEPTRIS_XSLT_STREAM_REQUIRE_STREAMABLE
+            } else {
+                0
+            },
+            output_chunk: self.output_chunk.unwrap_or(0),
+            capture_limit: self.capture_limit.unwrap_or(0),
+        }
+    }
+}
+
+thread_local! {
+    static LAST_STREAM_ERROR: RefCell<Option<String>> = const { RefCell::new(None) };
+}
+
+/// Diagnostic text from the most recent failed streaming-XSLT call on
+/// this thread — [`Stylesheet::check_streamable`],
+/// [`Stylesheet::apply_stream`], [`Stylesheet::apply_stream_with_sink`],
+/// [`Stylesheet::apply_stream_to`], [`Stylesheet::apply_stream_file`]
+/// and their `_with_sink`/`_to` variants. `None` when the last such call
+/// succeeded (or none has run).
+///
+/// The engine reports streaming diagnostics in a caller-supplied error
+/// buffer rather than the thread-local channel
+/// [`crate::last_parse_error`] reads, so the binding records them here.
+pub fn last_stream_error() -> Option<String> {
+    LAST_STREAM_ERROR.with(|slot| slot.borrow().clone())
+}
+
+fn set_stream_error(message: Option<String>) {
+    LAST_STREAM_ERROR.with(|slot| *slot.borrow_mut() = message);
+}
+
+enum StreamSource<'a> {
+    Memory(&'a [u8]),
+    File(&'a CString),
+}
+
+struct SinkCtx<'a, F> {
+    sink: &'a mut F,
+    error: Option<Error>,
+    message: Option<String>,
+}
+
+unsafe extern "C" fn sink_write_trampoline<F>(
+    user_data: *mut c_void,
+    data: *const c_char,
+    len: usize,
+) -> usize
+where
+    F: FnMut(&[u8]) -> Result<()>,
+{
+    if user_data.is_null() {
+        return 0;
+    }
+    let ctx = &mut *(user_data as *mut SinkCtx<'_, F>);
+    let bytes: &[u8] = if len == 0 || data.is_null() {
+        &[]
+    } else {
+        std::slice::from_raw_parts(data as *const u8, len)
+    };
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (ctx.sink)(bytes))) {
+        Ok(Ok(())) => len,
+        Ok(Err(e)) => {
+            if ctx.error.is_none() {
+                ctx.error = Some(e);
+            }
+            0
+        }
+        Err(_) => {
+            if ctx.error.is_none() {
+                ctx.error = Some(Error::Io);
+                ctx.message = Some("output sink callback panicked".to_string());
+            }
+            0
+        }
+    }
+}
+
+fn errbuf_message(buf: &[c_char]) -> Option<String> {
+    if buf.is_empty() || buf[0] == 0 {
+        return None;
+    }
+    let s = unsafe { CStr::from_ptr(buf.as_ptr()) }
+        .to_string_lossy()
+        .into_owned();
+    if s.is_empty() {
+        None
+    } else {
+        Some(s)
+    }
+}
+
+fn path_to_cstring(path: &Path) -> Result<CString> {
+    let s = match path.to_str() {
+        Some(s) => s,
+        None => {
+            set_stream_error(Some("path is not valid UTF-8".to_string()));
+            return Err(Error::InvalidArg);
+        }
+    };
+    CString::new(s).map_err(|_| {
+        set_stream_error(Some("path contains an interior NUL byte".to_string()));
+        Error::InvalidArg
+    })
 }
 
 /* ===================================================================
