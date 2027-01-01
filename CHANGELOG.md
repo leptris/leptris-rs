@@ -364,6 +364,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Rust bindings for schema-aware compile options and extension functions ([#212](https://github.com/leptris/leptris-rs/pull/212)) by @[object]
 
+### Added
+
+- Streaming XSLT 3.0 wrappers (check_streamable, apply_stream, apply_stream_file) ([#219](https://github.com/leptris/leptris-rs/pull/219)) by @[object]
+
+### Fixed
+
+- Pthread_once shim returns int to match Emscripten libc ABI ([#216](https://github.com/leptris/leptris-rs/pull/216)) ([#217](https://github.com/leptris/leptris-rs/pull/217)) by @[object]
+
 ## [1.6.2] - 2026-11-02
 
 ### Added
