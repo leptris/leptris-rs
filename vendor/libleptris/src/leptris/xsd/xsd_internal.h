@@ -6,6 +6,7 @@
 #include <stddef.h>
 
 #include "../../include/leptris/xquery/xquery.h"
+#include "../../include/leptris.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -14,6 +15,23 @@ extern "C" {
 /* Opaque here: compile.c owns the definition; prototypes below
  * take it by pointer only. */
 struct leptris_xsd_schema;
+
+/* #2692: compile a schema document with schemaLocation resolution
+ * through a caller-supplied resolver (the XSLT xsl:import-schema
+ * path, #2685). When `resolve` is non-NULL, `base` is the schema
+ * document's own URI — passed as the callback's base_uri for nested
+ * xs:include/xs:import documents — and sub-documents come from the
+ * callback; when NULL, `base` is a filesystem directory relative
+ * schemaLocations resolve against (NULL = the plain
+ * leptris_xsd_compile contract: includes/imports skipped).
+ * `self_path` is the document's location for override-cycle checks
+ * (NULL when none). */
+LeptrisXsdSchema xsd_compile_with_resolver(const char* xsd_text, size_t len,
+                                           const char* base,
+                                           const char* self_path,
+                                           LeptrisSchemaResolver resolve,
+                                           void* resolve_ud,
+                                           LeptrisStatus* status);
 
 /* One xs:enumeration / facet value, schema-owned. */
 typedef struct xsd_facet_value {
@@ -688,28 +706,51 @@ int xsd_facet_value_compare(const char* type, const char* a,
                             const char* b);
 
 /* #2685: schema-aware XSLT — run the instance validator and report
- * every resolved element's assessed type name to `fn` (is_attr=0 for
- * elements; attributes are not reported yet). Returns the normal
- * validate result (1 valid, 0 invalid). */
+ * every resolved element's assessed type name to `fn`. Returns the
+ * normal validate result (1 valid, 0 invalid). */
 typedef void (*XsdAnnotateFn)(void* ud, const void* node,
                               const char* type_name, int is_attr);
+/* #2685 S4: assessed attribute types — `owner` is the owning element,
+ * `local` the attribute local name, `ns_uri` its namespace URI ("" for
+ * none, NULL treated as ""), `type_name` the assessed type ("xs:…"
+ * spelling, NULL when untyped → xs:anySimpleType). May be NULL. */
+typedef void (*XsdAnnotateAttrFn)(void* ud, const void* owner,
+                                  const char* local, const char* ns_uri,
+                                  const char* type_name);
 int xsd_validate_annotate(struct leptris_xsd_schema* s, LeptrisDocument doc,
-                          XsdAnnotateFn fn, void* ud);
+                          XsdAnnotateFn fn, void* ud,
+                          XsdAnnotateAttrFn attr_fn, void* attr_ud);
 
 /* #2685 S3: validate ONE element subtree in place (constructed result
  * nodes) against the schema's declaration for the element's name,
- * reporting assessed element types to `fn` (may be NULL). Returns 1
+ * reporting assessed element types to `fn` (may be NULL) and assessed
+ * attribute types to `attr_fn` (may be NULL). Returns 1
  * valid, 0 invalid (first validator message copied to errbuf), -1 bad
  * args. Identity constraints are checked within the subtree. */
 int xsd_validate_annotate_element(struct leptris_xsd_schema* s,
                                   LeptrisDocument doc, LeptrisElement elem,
                                   XsdAnnotateFn fn, void* ud,
+                                  XsdAnnotateAttrFn attr_fn, void* attr_ud,
                                   char* errbuf, size_t errcap);
 
 /* Top-level element declaration lookup by local name + namespace URI
  * (compile.c; NULL when the schema does not declare it). */
 const XsdElementDecl* xsd_find_element_ns(struct leptris_xsd_schema* s,
                                           const char* name, const char* uri);
+
+/* #2685 S5: complex-type attribute-use rows and complex-type lookup
+ * by (name, namespace URI) / name (compile.c) — the schema-aware
+ * XSLT layer uses them to resolve an element-type-scoped attribute
+ * declaration for constructed xsl:attribute nodes. */
+const XsdTypeAttrs* xsd_find_type_attrs_ns(struct leptris_xsd_schema* s,
+                                           const char* type_name,
+                                           const char* uri);
+const XsdTypeAttrs* xsd_find_type_attrs(struct leptris_xsd_schema* s,
+                                        const char* type_name);
+XsdCm* xsd_find_complex_ns(struct leptris_xsd_schema* s,
+                           const char* type_name, const char* uri);
+XsdCm* xsd_find_complex(struct leptris_xsd_schema* s,
+                        const char* type_name);
 
 /* Schema-defined simple type lookup by local name (+ namespace URI);
  * compile.c owns both. */

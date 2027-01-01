@@ -197,7 +197,21 @@ static unsigned char avg_kind_of(const char* content, int is_text) {
  * schema-aware transforms are unchanged (doc_types NULL). */
 static char* typed_node_atom(XPathContext* ctx, void* nd, char* plain) {
     if (!ctx || !ctx->doc_types || !nd || !plain) return plain;
-    const char* ty = xslt_type_map_lookup(ctx->doc_types, nd);
+    const char* ty = NULL;
+    if (XPATH_NODE_TYPE(nd) == LEPTRIS_NODE_ATTRIBUTE) {
+        /* #2685 S4: attribute nodes are synthetic per-access wrappers
+         * — the assessed type is keyed by (owner element, local
+         * name), not by the wrapper pointer. */
+        LeptrisAttributeNode* an = (LeptrisAttributeNode*)nd;
+        if (an->owner && an->name) {
+            const char* colon = strchr(an->name, ':');
+            const char* local = colon ? colon + 1 : an->name;
+            ty = xslt_type_map_lookup_attr(ctx->doc_types, an->owner,
+                                           local);
+        }
+    } else {
+        ty = xslt_type_map_lookup(ctx->doc_types, nd);
+    }
     if (!ty) return plain;
     char mark = xpath_atomic_mark_for_type(ty);
     if (!mark) return plain;
@@ -4785,10 +4799,13 @@ char* xpath_map_encode_value(struct leptris_xpath_result* vr) {
             int mt = nd ? (int)XPATH_NODE_TYPE(nd) : -1;
             if (mt == (int)LEPTRIS_NODE_TEXT) {
                 const char* mc = ((XPathTextNode*)nd)->content;
-                if (mc && xpath_carrier_is_agg(mc)) {
-                    /* Nested map/array: escaped carrier so the outer
-                     * entry scan cannot stop inside it; lookups
-                     * un-escape on carrier wrap (#692). */
+                if (mc && (xpath_carrier_is_agg(mc) ||
+                           xpath_carrier_is_fn(mc))) {
+                    /* Nested map/array or function item: escaped
+                     * carrier so the outer entry scan cannot stop
+                     * inside it (a closure carrier embeds \x02/\x01
+                     * separators); lookups un-escape on carrier wrap
+                     * (#692, #2612 slice 23). */
                     char* buf = NULL;
                     size_t len = 0, cap = 0;
                     map_seq_append_escaped(&buf, &len, &cap, mc,
@@ -5025,10 +5042,11 @@ static struct leptris_xpath_result* fn_map_get(XPathContext* ctx,
         if (seqr) return seqr;
         val = NULL;
     }
-    /* A nested aggregate ("\x03MAP…") returns as a carrier nodeset
-     * member (same as the `?` lookup operator) so chained map:get /
-     * lookup calls decode the inner map (#692, #2612 slice 13). */
-    if (val && xpath_carrier_is_agg(val)) {
+    /* A nested aggregate ("\x03MAP…") or function item ("\x03FN…")
+     * returns as a carrier nodeset member (same as the `?` lookup
+     * operator) so chained map:get / lookup / call paths decode it
+     * (#692, #2612 slice 13/23). */
+    if (val && (xpath_carrier_is_agg(val) || xpath_carrier_is_fn(val))) {
         xpath_agg_unescape_inplace(val);
         XPathNodeSet* ns = xpath_nodeset_new();
         if (ns) {

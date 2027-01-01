@@ -90,17 +90,68 @@ static struct leptris_document* xpath_context_document(
         XPathContext* ctx) {
     if (!ctx || !ctx->context_node) return ctx ? ctx->document : NULL;
     LeptrisNode* cn = (LeptrisNode*)ctx->context_node;
+    /* A DOCUMENT-node context (exsl:node-set(RTF) / copy-of fragment,
+     * document() output) is the root of ITS OWN tree: absolute paths
+     * must root at the fragment document, not at the principal source
+     * document ctx->document points at. */
+    if (cn->type == LEPTRIS_NODE_TYPE_DOCUMENT) {
+        struct leptris_document* dd = ((LeptrisDocumentNode*)cn)->doc;
+        return dd ? dd : ctx->document;
+    }
     /* Non-element contexts (pattern matching on text()/comment()/PI)
      * walk any-kind parent links up to the nearest ELEMENT first -
      * leptris_element_get_document would misread their layout. */
     if (cn->type != LEPTRIS_NODE_TYPE_ELEMENT) {
         LeptrisElement e = leptris_node_parent((LeptrisNodeRef)cn);
-        if (!e) return ctx->document;
+        if (!e) {
+            /* Top-level leaf of a fragment document (parent NULL) or a
+             * detached synthetic node: the stamped owner document wins
+             * over the principal-document fallback. */
+            struct leptris_document* od =
+                leptris_element_get_document((LeptrisElement)cn);
+            return od ? od : ctx->document;
+        }
         cn = (LeptrisNode*)e;
     }
     struct leptris_document* nd =
         leptris_element_get_document((LeptrisElement)cn);
     return nd ? nd : ctx->document;
+}
+
+/* #2685 S4: schema-attribute(QName) against a synthetic attribute
+ * node. The attribute's expanded name must match the test's QName and
+ * the node must carry an assessed attribute type in the schema-aware
+ * type map (owner element + local name, the synthetic wrapper pointer
+ * is not a stable key). Without a schema-aware transform no attribute
+ * is annotated, so the test matches nothing. */
+int xpath_schema_attr_matches(XPathContext* ctx, void* node,
+                              XPathASTNode* test) {
+    if (!ctx || !ctx->doc_types || !node || !test || !test->local_name)
+        return 0;
+    if (XPATH_NODE_TYPE(node) != LEPTRIS_NODE_ATTRIBUTE) return 0;
+    LeptrisAttributeNode* an = (LeptrisAttributeNode*)node;
+    if (!an->owner || !an->name) return 0;
+    const char* colon = strchr(an->name, ':');
+    const char* local = colon ? colon + 1 : an->name;
+    if (strcmp(local, test->local_name) != 0) return 0;
+    const char* ns = an->namespace_uri ? an->namespace_uri : "";
+    if (test->prefix && test->prefix[0]) {
+        const char* test_uri = xpath_expr_prefix_uri(
+            ctx, test->prefix, strlen(test->prefix));
+        if (test_uri) {
+            if (strcmp(ns, test_uri) != 0) return 0;
+        } else {
+            /* unbound prefix: literal prefix compare */
+            size_t pl = strlen(test->prefix);
+            if (!colon || (size_t)(colon - an->name) != pl ||
+                strncmp(an->name, test->prefix, pl) != 0)
+                return 0;
+        }
+    } else if (ns[0]) {
+        return 0;   /* unprefixed schema-attribute test = no namespace */
+    }
+    return xslt_type_map_lookup_attr(ctx->doc_types, an->owner,
+                                     test->local_name) != NULL;
 }
 
 int LEPTRIS_CACHELINE_ALIGNED matches_node_test(XPathContext* ctx, LeptrisNode* node, XPathASTNode* test) {
@@ -132,6 +183,8 @@ int LEPTRIS_CACHELINE_ALIGNED matches_node_test(XPathContext* ctx, LeptrisNode* 
                 }
                 return 1;
             }
+            if (strcmp(test->value, "schema-attribute") == 0)
+                return xpath_schema_attr_matches(ctx, (void*)node, test);
         }
         return 0;
     }
@@ -298,39 +351,44 @@ int LEPTRIS_CACHELINE_ALIGNED matches_node_test(XPathContext* ctx, LeptrisNode* 
             if (test->value) {
                 if (strcmp(test->value, "schema-element") == 0) {
                     /* #2685: schema-element(QName) — the element must
-                     * match the declaration name and carry an assessed
-                     * type annotation from the imported schema (a
-                     * schema-aware transform's type map). Without a
-                     * schema-aware transform no node is annotated, so
-                     * the test matches nothing. */
+                     * carry an assessed type annotation from the
+                     * imported schema (a schema-aware transform's type
+                     * map) and its name must be the declaration or a
+                     * substitution-group member of it (#2685 S5:
+                     * xsd_substitute_member_ns on the stylesheet's
+                     * imported schemas). Without a schema-aware
+                     * transform no node is annotated, so the test
+                     * matches nothing. */
                     if (!test->local_name) return 0;
-                    const char* sname = leptris_element_get_name(elem);
-                    if (!sname || strcmp(sname, test->local_name) != 0)
+                    if (!ctx || !ctx->doc_types) return 0;
+                    if (!xslt_type_map_lookup(ctx->doc_types, elem))
                         return 0;
+                    const char* sname = leptris_element_get_name(elem);
+                    if (!sname) return 0;
+                    const char* nuri =
+                        leptris_element_get_namespace_uri(elem);
+                    if (!nuri) nuri = "";
+                    const char* turi = "";
                     if (test->prefix) {
                         const char* test_uri = xpath_expr_prefix_uri(
                             ctx, test->prefix, strlen(test->prefix));
                         if (test_uri) {
-                            const char* nuri =
-                                leptris_element_get_namespace_uri(elem);
-                            if (!nuri || strcmp(nuri, test_uri) != 0)
-                                return 0;
+                            turi = test_uri;
                         } else {
+                            /* unbound prefix: literal prefix compare */
                             const char* npfx =
                                 leptris_element_get_prefix(elem);
                             if (!npfx || strcmp(npfx, test->prefix) != 0)
                                 return 0;
+                            return strcmp(sname, test->local_name) == 0;
                         }
-                    } else {
-                        const char* nuri =
-                            leptris_element_get_namespace_uri(elem);
-                        if (nuri && nuri[0]) return 0;
                     }
-                    if (!ctx || !ctx->doc_types) return 0;
-                    return xslt_type_map_lookup(ctx->doc_types, elem) != NULL;
+                    return xslt_schema_element_substitutes(
+                        ctx->doc_types, sname, nuri, test->local_name,
+                        turi);
                 }
                 if (strcmp(test->value, "schema-attribute") == 0)
-                    return 0;   /* attributes are not annotated yet */
+                    return 0;   /* attributes: see the non-element branch */
                 if (strcmp(test->value, "node") == 0) return 1;
                 /* text()/comment()/processing-instruction() never
                  * match elements — the non-element branch above tests
@@ -790,15 +848,51 @@ int xpath_doc_order_offset_key(void* node, uint64_t* out) {
     return 1;
 }
 
+/* The document a node belongs to (any kind): real DOM nodes resolve
+ * through their owning document; synthetic attribute/namespace/text
+ * nodes through their owner. NULL when detached/unknown. */
+static struct leptris_document* node_owner_document(void* node) {
+    if (!node) return NULL;
+    int tag = (int)XPATH_NODE_TYPE(node);
+    if (tag == (int)LEPTRIS_NODE_TYPE_DOCUMENT)
+        return ((LeptrisDocumentNode*)node)->doc;
+    if (tag == LEPTRIS_NODE_ATTRIBUTE) {
+        LeptrisElement o = (LeptrisElement)
+            ((LeptrisAttributeNode*)node)->owner;
+        return o ? leptris_element_get_document(o) : NULL;
+    }
+    if (tag == LEPTRIS_NODE_NAMESPACE) {
+        LeptrisElement o = (LeptrisElement)
+            ((LeptrisNamespaceNode*)node)->owner;
+        return o ? leptris_element_get_document(o) : NULL;
+    }
+    if (tag == LEPTRIS_NODE_TEXT) {
+        void* o = ((XPathTextNode*)node)->owner;
+        return o ? node_owner_document(o) : NULL;
+    }
+    return leptris_element_get_document((LeptrisElement)node);
+}
+
 int xpath_nodeset_sort_doc_order(XPathContext* ctx, XPathNodeSet* ns,
                                  int reverse) {
     if (!ns || ns->count < 2) return 0;
-    if (!ctx || !ctx->document || !ctx->document->new_dom_root) return 0;
+    if (!ctx || !ctx->document) return 0;
+    /* Sort within the tree the NODES belong to: a nodeset drawn from
+     * an RTF fragment / document() tree sorts by ITS document order,
+     * not the principal source document's (fragment nodes are absent
+     * from that rank table and fell back to pointer order, scrambling
+     * mixed-content results such as exsl:node-set($m)//node()). */
+    struct leptris_document* sort_doc = ctx->document;
+    if (ns->nodes[0]) {
+        struct leptris_document* nd = node_owner_document(ns->nodes[0]);
+        if (nd) sort_doc = nd;
+    }
+    if (!sort_doc->new_dom_root && !sort_doc->doc_children_head) return 0;
     /* #2475: the sort permutes the item array in place — detach from
      * a shared copy-on-write array first. */
     if (ns->share && !xpath_nodeset_unshare(ns)) return -1;
 
-    if (ctx->document->mutation_version == 0 &&
+    if (sort_doc == ctx->document && sort_doc->mutation_version == 0 &&
         !getenv("LEPTRIS_SORT_SLOW")) {
         size_t n = ns->count;
         uint64_t* keys = (uint64_t*)malloc(n * sizeof(uint64_t));
@@ -880,11 +974,11 @@ int xpath_nodeset_sort_doc_order(XPathContext* ctx, XPathNodeSet* ns,
         /* fall through to the walked-table path */
     }
 
-    DocOrderRankTable* t = (DocOrderRankTable*)ctx->document->doc_order_index;
-    if (t && t->built_version != ctx->document->mutation_version) {
+    DocOrderRankTable* t = (DocOrderRankTable*)sort_doc->doc_order_index;
+    if (t && t->built_version != sort_doc->mutation_version) {
         leptris_doc_order_index_free(t);
         t = NULL;
-        ctx->document->doc_order_index = NULL;
+        sort_doc->doc_order_index = NULL;
     }
     if (!t) {
         t = (DocOrderRankTable*)malloc(sizeof(DocOrderRankTable));
@@ -894,25 +988,29 @@ int xpath_nodeset_sort_doc_order(XPathContext* ctx, XPathNodeSet* ns,
             return -1;
         }
         int64_t seq = 0;
-        /* #580: rank the document child chain in order — prolog
-         * nodes rank before the root subtree, epilog nodes after —
-         * so mixed nodesets (//comment() unions) sort in true
+        /* Rank the document child chain in order: element subtrees
+         * recursively and text/comment/PI nodes inline, so a mixed
+         * RTF fragment chain [text, element, text, element, ...]
+         * (and parsed prolog/root/epilog chains) sorts in true
          * document order. */
-        for (LeptrisNode* c =
-                 (LeptrisNode*)ctx->document->doc_children_head;
-             c; c = leptris_node_get_next_sibling(c)) {
-            if (c->type == LEPTRIS_NODE_TYPE_ELEMENT) break;
-            doc_rank_table_put(t, c, seq++);
+        LeptrisNode* chain = (LeptrisNode*)sort_doc->doc_children_head;
+        if (chain) {
+            for (LeptrisNode* c = chain; c;
+                 c = leptris_node_get_next_sibling(c)) {
+                if (c->type == LEPTRIS_NODE_TYPE_ELEMENT)
+                    doc_rank_walk(t, (LeptrisElement)c, &seq);
+                else
+                    doc_rank_table_put(t, c, seq++ * 4);
+            }
+        } else if (sort_doc->new_dom_root) {
+            doc_rank_walk(t, (LeptrisElement)sort_doc->new_dom_root, &seq);
+            for (LeptrisNode* c = leptris_node_get_next_sibling(
+                     (LeptrisNode*)sort_doc->new_dom_root);
+                 c; c = leptris_node_get_next_sibling(c))
+                doc_rank_table_put(t, c, seq++ * 4);
         }
-        doc_rank_walk(t, (LeptrisElement)ctx->document->new_dom_root, &seq);
-        for (LeptrisNode* c =
-                 leptris_node_get_next_sibling(
-                     (LeptrisNode*)ctx->document->new_dom_root);
-             c; c = leptris_node_get_next_sibling(c)) {
-            doc_rank_table_put(t, c, seq++);
-        }
-        t->built_version = ctx->document->mutation_version;
-        ctx->document->doc_order_index = t;
+        t->built_version = sort_doc->mutation_version;
+        sort_doc->doc_order_index = t;
     }
     const DocOrderRankTable ct = *t;
 
@@ -1198,8 +1296,15 @@ LEPTRIS_CACHELINE_ALIGNED struct leptris_xpath_result* evaluate_step(
 
                 /* Special case: parent axis from attribute should return owner directly */
                 if (axis_id == XPATH_AXIS_PARENT) {
-                    if (attr_node->owner && matches_node_test(ctx, (LeptrisNode*)attr_node->owner, node_test)) {
-                        xpath_nodeset_add(result, (LeptrisNode*)attr_node->owner);
+                    XPathNodeSet* axis_result = xpath_nodeset_new_ctx(ctx);
+                    if (axis_result) {
+                        if (attr_node->owner && matches_node_test(ctx, (LeptrisNode*)attr_node->owner, node_test)) {
+                            xpath_nodeset_add(axis_result, (LeptrisNode*)attr_node->owner);
+                        }
+                        /* The step's predicates run in merge_step_axis_result
+                         * — adding straight to `result` skipped them
+                         * (parent::*[false()] on an @attr context). */
+                        merge_step_axis_result(ctx, result, axis_result, axis_id, step);
                     }
                     continue;  /* Skip normal axis processing */
                 }
@@ -1209,9 +1314,13 @@ LEPTRIS_CACHELINE_ALIGNED struct leptris_xpath_result* evaluate_step(
                  * ATTRIBUTE itself (XPath §2.2 — attributes are
                  * nodes in their own right). */
                 if (axis_id == XPATH_AXIS_SELF) {
-                    if (matches_node_test(ctx, (LeptrisNode*)node_ptr,
-                                          node_test))
-                        xpath_nodeset_add(result, node_ptr);
+                    XPathNodeSet* axis_result = xpath_nodeset_new_ctx(ctx);
+                    if (axis_result) {
+                        if (matches_node_test(ctx, (LeptrisNode*)node_ptr,
+                                              node_test))
+                            xpath_nodeset_add(axis_result, node_ptr);
+                        merge_step_axis_result(ctx, result, axis_result, axis_id, step);
+                    }
                     continue;
                 }
                 if (axis_id == XPATH_AXIS_ANCESTOR ||
@@ -1233,14 +1342,23 @@ LEPTRIS_CACHELINE_ALIGNED struct leptris_xpath_result* evaluate_step(
                 LeptrisElement owner =
                     ((LeptrisNamespaceNode*)node_ptr)->owner;
                 if (axis_id == XPATH_AXIS_SELF) {
-                    if (matches_node_test(ctx, (LeptrisNode*)node_ptr,
-                                          node_test))
-                        xpath_nodeset_add(result, node_ptr);
+                    XPathNodeSet* axis_result = xpath_nodeset_new_ctx(ctx);
+                    if (axis_result) {
+                        if (matches_node_test(ctx, (LeptrisNode*)node_ptr,
+                                              node_test))
+                            xpath_nodeset_add(axis_result, node_ptr);
+                        merge_step_axis_result(ctx, result, axis_result, axis_id, step);
+                    }
                 } else if (axis_id == XPATH_AXIS_PARENT) {
-                    if (owner &&
-                        matches_node_test(ctx, (LeptrisNode*)owner,
-                                          node_test))
-                        xpath_nodeset_add(result, (LeptrisNode*)owner);
+                    XPathNodeSet* axis_result = xpath_nodeset_new_ctx(ctx);
+                    if (axis_result) {
+                        if (owner &&
+                            matches_node_test(ctx, (LeptrisNode*)owner,
+                                              node_test))
+                            xpath_nodeset_add(axis_result, (LeptrisNode*)owner);
+                        merge_step_axis_result(ctx, result, axis_result, axis_id, step);
+                    }
+                    continue;
                 } else if (owner &&
                            (axis_id == XPATH_AXIS_ANCESTOR ||
                             axis_id == XPATH_AXIS_ANCESTOR_OR_SELF)) {
@@ -1257,17 +1375,25 @@ LEPTRIS_CACHELINE_ALIGNED struct leptris_xpath_result* evaluate_step(
                  * contexts, bug-133); child/descendant axes are
                  * empty from these nodes. */
                 if (axis_id == XPATH_AXIS_SELF) {
-                    if (matches_node_test(ctx, (LeptrisNode*)node_ptr,
-                                          node_test))
-                        xpath_nodeset_add(result, (LeptrisNode*)node_ptr);
+                    XPathNodeSet* axis_result = xpath_nodeset_new_ctx(ctx);
+                    if (axis_result) {
+                        if (matches_node_test(ctx, (LeptrisNode*)node_ptr,
+                                              node_test))
+                            xpath_nodeset_add(axis_result, node_ptr);
+                        merge_step_axis_result(ctx, result, axis_result, axis_id, step);
+                    }
                 } else if (axis_id == XPATH_AXIS_PARENT) {
                     /* leptris_node_parent returns LeptrisElement —
                      * musl GCC rejects the mismatched store (#582). */
                     LeptrisElement up = leptris_node_parent(
                         (LeptrisNodeRef)node_ptr);
-                    if (up &&
-                        matches_node_test(ctx, (LeptrisNode*)up, node_test))
-                        xpath_nodeset_add(result, (LeptrisNode*)up);
+                    XPathNodeSet* axis_result = xpath_nodeset_new_ctx(ctx);
+                    if (axis_result) {
+                        if (up &&
+                            matches_node_test(ctx, (LeptrisNode*)up, node_test))
+                            xpath_nodeset_add(axis_result, (LeptrisNode*)up);
+                        merge_step_axis_result(ctx, result, axis_result, axis_id, step);
+                    }
                     continue;
                 } else if (axis_id == XPATH_AXIS_ANCESTOR ||
                            axis_id == XPATH_AXIS_ANCESTOR_OR_SELF ||
@@ -1668,7 +1794,7 @@ normal_absolute_path:
                                  * slash-star sequence doesn't look like a nested comment). */
                                 DEBUG_LOG("  Special case: /* returns document root element");
                                 xpath_nodeset_add(current,
-                                    (LeptrisElement)ctx->document->new_dom_root);
+                                    (LeptrisElement)ctx_doc->new_dom_root);
                                 goto done_evaluating;
                             }
                         }
