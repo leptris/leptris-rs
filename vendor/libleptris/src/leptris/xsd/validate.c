@@ -135,13 +135,20 @@ struct ic_type_rec {
  * its first use at the record sites). */
 static char* xsd_dup_str(const char* s);
 
-/* The bucket for one element pointer (allocation alignment dropped;
- * the multiplicative constant spreads the rest). */
+/* The bucket for one element pointer. #2604: the old hash folded
+ * the pointer with a single xor-shift before a multiply modulo a
+ * power of two, so it only ever read the low 9 bits of the product
+ * — and the DOM's element stride (96 B) leaves just 16 distinct
+ * values there, collapsing ~130k elements into 16 buckets (a
+ * quadratic chain walk, ~590 ms on the serialbench large fixture).
+ * Fold the high pointer bits down, multiply, then xor-shift the
+ * product so every bucket sees the full pointer. */
 static size_t xsd_type_rec_bucket(LeptrisElement e) {
-    uintptr_t p = (uintptr_t)e;
-    p ^= p >> 9;
-    return (size_t)((p * (uintptr_t)2654435761u) %
-                    XSD_TYPE_REC_BUCKETS);
+    uintptr_t q = (uintptr_t)e;
+    uint32_t h = (uint32_t)((q >> 4) ^ (q >> 36));
+    h *= 2654435761u;
+    h ^= h >> 16;
+    return (size_t)(h % XSD_TYPE_REC_BUCKETS);
 }
 
 /* #2184: record the assessed type of one element (last write
@@ -406,22 +413,54 @@ static int token_family_builtin(const char* t) {
 /* XSD §4.3.6: whiteSpace=collapse is FIXED on every builtin
  * EXCEPT string (preserve) and normalizedString (replace) — the
  * numerics, the temporal family, boolean, the binaries, QName all
- * collapse (leptris-rs#29, elemZ002). */
-static int builtin_collapses(const char* t) {
-    return strcmp(t, "xs:string") != 0 &&
-           strcmp(t, "xs:normalizedString") != 0;
-}
+ * collapse (leptris-rs#29, elemZ002). #2604: folded inline into
+ * type_collapses_ws (the xs: prefix probe and the two preserve
+ * spellings are tested without libc calls). */
 static int type_collapses_ws(struct leptris_xsd_schema* s,
                              const char* type, const char* ns) {
     if (!type) return 0;
-    if (strncmp(type, "xs:", 3) == 0) return builtin_collapses(type);
+    /* #2604: only xs:string and xs:normalizedString keep whitespace —
+     * every other builtin collapses. Inline the "xs:" prefix probe and
+     * the two preserve spellings (the libc strncmp/strcmp pair ran
+     * per simple value, ~100k times on a large document). */
+    if (type[0] == 'x' && type[1] == 's' && type[2] == ':') {
+        const char* t = type + 3;
+        if (t[0] == 's' && strcmp(t, "string") == 0) return 0;
+        if (t[0] == 'n' && strcmp(t, "normalizedString") == 0) return 0;
+        return 1;
+    }
     const XsdSimple* st = xsd_find_simple_ns_pub(s, type, ns);
     int depth = 0;
     while (st && depth++ < 32) {
         if (!st->base) return 0;
-        if (strncmp(st->base, "xs:", 3) == 0)
-            return builtin_collapses(st->base);
+        if (st->base[0] == 'x' && st->base[1] == 's' &&
+            st->base[2] == ':') {
+            const char* t = st->base + 3;
+            if (t[0] == 's' && strcmp(t, "string") == 0) return 0;
+            if (t[0] == 'n' && strcmp(t, "normalizedString") == 0)
+                return 0;
+            return 1;
+        }
         st = xsd_find_simple_pub(s, st->base);
+    }
+    return 0;
+}
+
+static int xsd_type_is_qname_lexical(struct leptris_xsd_schema* s,
+                                     const char* type, const char* ns) {
+    if (!type) return 0;
+    if (strcmp(type, "xs:QName") == 0 || strcmp(type, "xs:NOTATION") == 0)
+        return 1;
+    if (strncmp(type, "xs:", 3) == 0) return 0;
+    const XsdSimple* st = s ? xsd_find_simple_ns_pub(s, type, ns) : NULL;
+    if (!st && s) st = xsd_find_simple_pub(s, type);
+    for (int hops = 0; st && hops < 32; hops++) {
+        if (!st->base) break;
+        if (strcmp(st->base, "xs:QName") == 0 ||
+            strcmp(st->base, "xs:NOTATION") == 0)
+            return 1;
+        if (strncmp(st->base, "xs:", 3) == 0) return 0;
+        st = s ? xsd_find_simple_pub(s, st->base) : NULL;
     }
     return 0;
 }
@@ -434,7 +473,10 @@ static int text_valid(struct xsd_validator* v,
     if (!type) return 1;
     int r;
     const XsdSimple* st = NULL;
-    /* token-family collapse: validate the collapsed copy */
+    /* token-family collapse: validate the collapsed copy — #2604:
+     * a lexical containing no whitespace at all is its own collapsed
+     * value, so skip the strdup/normalize/free round-trip (every
+     * xs:int, xs:dateTime, xs:boolean and token lexical lands here). */
     char* collapsed = NULL;
     const char* value = lexical;
     if (type_collapses_ws(s, type, ns) && lexical) {
@@ -442,27 +484,44 @@ static int text_valid(struct xsd_validator* v,
         if (collapsed) {
             char* out = collapsed;
             const char* p = lexical;
-            while (*p && isspace((unsigned char)*p)) p++;
+            while (*p && (*p == ' ' || *p == '\t' || *p == '\n' ||
+                          *p == '\r'))
+                p++;
             int spaced = 0;
             while (*p) {
-                if (isspace((unsigned char)*p)) {
+                if (*p == ' ' || *p == '\t' || *p == '\n' ||
+                    *p == '\r') {
                     spaced = 1;
                     p++;
                     continue;
                 }
-                if (spaced) { *out++ = ' '; spaced = 0; }
-                *out++ = *p++;
+                *out = 0;
+                value = collapsed;
             }
-            *out = 0;
-            value = collapsed;
         }
     }
-    if (strncmp(type, "xs:", 3) == 0)
+    if (type[0] == 'x' && type[1] == 's' && type[2] == ':')
         r = xsd_builtin_valid(type, value);
     else {
         st = xsd_find_simple_ns_pub(s, type, ns);
         if (!st) { free(collapsed); return 1; /* unresolved: accept */ }
         r = xsd_simple_valid_chain(s, st, value);
+    }
+    /* QName/NOTATION (§3.2.18/§3.2.19): a prefixed lexical QName's
+     * prefix must be bound in the instance's in-scope namespaces
+     * (cta0006.n02's undeclared saxon:assign). */
+    if (r == 1 && elem && s && xsd_type_is_qname_lexical(s, type, ns)) {
+        const char* colon = value ? strchr(value, ':') : NULL;
+        if (colon && colon != value) {
+            size_t pl = (size_t)(colon - value);
+            if (pl < 128) {
+                char pfx[128];
+                memcpy(pfx, value, pl);
+                pfx[pl] = 0;
+                const char* uri = leptris_element_namespace_for_prefix(elem, pfx);
+                if (!uri || !uri[0]) r = 0;
+            }
+        }
     }
     if (r == 0) {
         /* collapsed stays alive: value may alias it */
@@ -515,6 +574,33 @@ static int text_valid(struct xsd_validator* v,
  * the VALIDATED ELEMENT's subtree (§3.13.4 — d4_3_15ii14/15). A
  * compiled query that evaluates FALSE still fails the element.
  * Returns the number of FAILED asserts. */
+/* XSD 1.1 §3.13.4.1: the assertion XPath subset forbids doc() (and
+ * the other external-document accessors); an instance assessed by an
+ * assertion using it is invalid (assert011). */
+static int xsd_assert_test_uses_doc(const char* test) {
+    if (!test) return 0;
+    for (const char* p = test; *p; p++) {
+        if (*p == '\'' || *p == '"') {
+            char q = *p++;
+            while (*p && *p != q) p++;
+            if (!*p) break;
+            continue;
+        }
+        if (strncmp(p, "doc", 3) == 0) {
+            const char* q = p + 3;
+            while (*q == ' ' || *q == '\t' || *q == '\n' ||
+                   *q == '\r')
+                q++;
+            if (*q == '(' && (p == test ||
+                              (!isalnum((unsigned char)p[-1]) &&
+                               p[-1] != '_' && p[-1] != '-' &&
+                               p[-1] != '.')))
+                return 1;
+        }
+    }
+    return 0;
+}
+
 static int xsd_eval_assert_list(struct xsd_validator* v,
                                 struct leptris_xsd_schema* s,
                                 const XsdCm* ct, LeptrisElement elem,
@@ -522,6 +608,12 @@ static int xsd_eval_assert_list(struct xsd_validator* v,
     int failed = 0;
     for (XsdAssert* a = ct->asserts; a; a = a->next) {
         if (!a->compiled || !v->doc) continue;
+        if (xsd_assert_test_uses_doc(a->test)) {
+            failed++;
+            verrfk(v, "assertion", "assertion", local,
+                   a->test ? a->test : "(invalid)");
+            continue;
+        }
         int evaluated = 0;
         int ebv = 0;
         if (ct->text_type) {
@@ -1760,10 +1852,8 @@ static void validate_children(struct xsd_validator* v,
         return;
     }
     if (ok) {
-        if (heap_arrays) {
-            free(names);
-            free(uris);
-        }
+        /* names/uris stay alive for the typing loop below (they are
+         * freed with the rest of the heap arrays at function end). */
     } else {
         /* Name the culprit: libxml2 names the offending child once
          * and recovers; the unnamed form cascaded ambiguously
@@ -1810,10 +1900,6 @@ static void validate_children(struct xsd_validator* v,
                  culprit ? culprit : "");
         verrf_atk(v, elem, "content-model", local, "element", local,
                   msg);
-        if (heap_arrays) {
-            free(names);
-            free(uris);
-        }
     }
     /* recurse: the parent's matched particle declaration governs its
      * instance element — Element Locally Valid (Complex Type), XSD 1.0
@@ -1830,9 +1916,13 @@ static void validate_children(struct xsd_validator* v,
         if (leptris_node_get_type(c) != LEPTRIS_NODE_TYPE_ELEMENT)
             continue;
         LeptrisElement ce = (LeptrisElement)c;
-        const char* cl = NULL, *cp = NULL, *cu = NULL;
-        leptris_element_expanded_name(ce, &cl, &cp, &cu);
-        if (!cl) continue;
+        /* #2604: the child's local name and namespace URI were
+         * already resolved when the content-model arrays were built
+         * (names[child_i] / uris[child_i]) — reuse them instead of
+         * re-running the expanded-name ancestor walk per child. */
+        const char* cl = names[child_i];
+        const char* cu = uris[child_i];
+        if (!cl || !cl[0]) continue;
         /* #2151: children attributed to the open content (the
          * trace's per-child walk — §3.4.4.3 cl. 3.3) type by the
          * wildcard's processContents, and the name-matched particle
@@ -2039,10 +2129,10 @@ static void validate_children(struct xsd_validator* v,
                     validate_element_decl(v, s, ce, 0,
                                           (XsdElementDecl*)wcd);
                 } else if (ltype) {
-                    validate_local(v, s, ce, cl, ltype, lfill,
-                                   ct ? ct->ns : NULL,
-                                   lmatch ? &lmatch->type_cache
-                                          : NULL);
+                    validate_local_uri(v, s, ce, cl, ltype, cu, NULL,
+                                       lfill, ct ? ct->ns : NULL,
+                                       lmatch ? &lmatch->type_cache
+                                              : NULL);
                 }
                 /* no declaration claims the name: tier-1 lax (the
                  * pinned moxml#460 posture) */
@@ -2070,11 +2160,12 @@ static void validate_children(struct xsd_validator* v,
                         cta_alt ? cta_alt->test_attrs : NULL;
                     v->cta_exempt_n =
                         cta_alt ? cta_alt->test_attr_n : 0;
-                    validate_local(v, s, ce, cl, eff ? eff : ptype,
-                                   pfill, ct ? ct->ns : NULL,
-                                   (!eff && pmatch)
-                                       ? &pmatch->type_cache
-                                       : NULL);
+                    validate_local_uri(v, s, ce, cl,
+                                       eff ? eff : ptype, cu, NULL,
+                                       pfill, ct ? ct->ns : NULL,
+                                       (!eff && pmatch)
+                                           ? &pmatch->type_cache
+                                           : NULL);
                     v->cta_exempt = prev_exempt;
                     v->cta_exempt_n = prev_n;
                 }
@@ -2198,10 +2289,10 @@ static void validate_children(struct xsd_validator* v,
                 /* nothing global claims the namespaced child —
                  * the unqualified particle's type governs
                  * (wp.xsd corpus posture) */
-                validate_local(v, s, ce, cl, ltype, lfill,
-                               ct ? ct->ns : NULL,
-                               lmatch ? &lmatch->type_cache
-                                      : NULL);
+                validate_local_uri(v, s, ce, cl, ltype, cu, NULL,
+                                   lfill, ct ? ct->ns : NULL,
+                                   lmatch ? &lmatch->type_cache
+                                          : NULL);
             }
             }
         }
@@ -2210,6 +2301,8 @@ static void validate_children(struct xsd_validator* v,
          * moxml#460 notQName semantics — tier-1 lax direction) */
     }
     if (heap_arrays) {
+        free(names);
+        free(uris);
         free(oc_attr);
         free(wc_attr);
         free(hit);
@@ -3634,8 +3727,10 @@ static void validate_element_decl(struct xsd_validator* v,
     const char* local = NULL, *prefix = NULL, *uri = NULL;
     leptris_element_expanded_name(elem, &local, &prefix, &uri);
     if (!local) return;
-    const char* guri = NULL;
-    leptris_element_expanded_name(elem, NULL, NULL, &guri);
+    /* #2604: the expanded name's namespace URI IS the element's
+     * namespace URI — the second expanded_name call here recomputed
+     * the same ancestor-walk lookup for nothing. */
+    const char* guri = uri;
     /* #2256: mutable — the walk writes the decl's type-cache slot
      * (the accessor's const return is cast at the two feeds). */
     XsdElementDecl* d =
@@ -3819,8 +3914,12 @@ static void validate_local_uri(struct xsd_validator* v,
     static const XsdTypeAttrs k_no_attrs;
     /* #2184 §3.11.4: the assessed type rides the element for the
      * identity-constraint value-space comparison (the keyref field
-     * terminal looks it up). */
-    xsd_record_element_type(v, elem, type);
+     * terminal looks it up). #2604: only identity constraints read
+     * this map (xsd_recorded_type's one caller is validate_ics) —
+     * an unconstrained schema skips the per-element record (one
+     * hash insert + malloc'd type copy each) entirely. */
+    if (xsd_schema_has_ics(s))
+        xsd_record_element_type(v, elem, type);
     /* #2256: the compiled resolution for THIS schema position
      * (declaration or particle) under THIS instance namespace — the
      * ladder runs once per (slot, uri), occurrences read the entry.
@@ -3940,6 +4039,11 @@ static void validate_local_uri(struct xsd_validator* v,
         } else {
             validate_attributes(v, s, elem, &k_no_attrs, NULL);
         }
+        return;
+    }
+    if (tr_class == XSD_TR_COMPLEX && ct && ct->abstract_type) {
+        verrfk(v, "type-resolution", "element", local,
+               "the type is abstract");
         return;
     }
     if (tr_class == XSD_TR_COMPLEX) {
@@ -4296,6 +4400,10 @@ static char* ic_field_value(LeptrisElement node, const XsdIcPath* p,
  * engine (whose prefix context is the INSTANCE's) is no longer
  * consulted, which is what silently skipped every namespaced
  * constraint before. */
+static int ic_value_space_equal(struct leptris_xsd_schema* s,
+                                const char* ta, const char* tb,
+                                const char* a, const char* b);
+
 static void validate_ics(struct xsd_validator* v,
                          struct leptris_xsd_schema* s,
                          LeptrisElement elem, const char* elem_name,
@@ -4368,7 +4476,10 @@ static void validate_ics(struct xsd_validator* v,
                          tup = tup->next) {
                         int eq = tup->count == nv;
                         for (size_t k = 0; eq && k < nv; k++)
-                            if (strcmp(tup->values[k], vals[k]) != 0)
+                            if (strcmp(tup->values[k], vals[k]) != 0 &&
+                                !ic_value_space_equal(
+                                    s, tup->types[k], vtyp[k],
+                                    tup->values[k], vals[k]))
                                 eq = 0;
                         if (eq) {
                             dup = 1;

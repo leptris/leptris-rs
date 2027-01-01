@@ -199,6 +199,18 @@ int LEPTRIS_CACHELINE_ALIGNED matches_node_test(XPathContext* ctx, LeptrisNode* 
             /* Has prefix - need namespace-aware matching */
             size_t prefix_len = strlen(test_prefix);
 
+            /* XPath 4.0 EQName test `Q{uri}local`: the parser stores
+             * the literal URI behind a "\x01" sentinel in prefix
+             * (no prefix binding is consulted). Q{}local is the
+             * no-namespace test. */
+            if (test_prefix[0] == '\x01') {
+                const char* want = test_prefix + 1;
+                if (strcmp(node_name, test_local) != 0) return 0;
+                const char* node_uri = leptris_element_get_namespace_uri(elem);
+                if (!want[0]) return !node_uri || !node_uri[0];
+                return node_uri && strcmp(node_uri, want) == 0;
+            }
+
             /* URI-aware matching when the external bindings carry
              * the test prefix (XPointer xmlns()): p:e matches any e
              * in the bound namespace, including elements carrying
@@ -227,6 +239,16 @@ int LEPTRIS_CACHELINE_ALIGNED matches_node_test(XPathContext* ctx, LeptrisNode* 
         }
 
         case XPATH_AST_NODE_TEST_ALL: {
+            /* XPath 4.0 wildcard `*:local` (any namespace, given local
+             * name): the parser stores local_name on a NODE_TEST_ALL
+             * with prefix NULL. Only the local name is matched. */
+            if (test->local_name) {
+                const char* node_name = leptris_element_get_name(elem);
+                if (!node_name) return 0;
+                if (test->local_hash_set &&
+                    elem_name_hash(elem) != test->local_hash) return 0;
+                return strcmp(node_name, test->local_name) == 0;
+            }
             /* prefix:* — namespace-scoped wildcard (the parser stores
              * the prefix in test->prefix with value "*"). This was
              * previously ignored: //t:* matched EVERY element. */
@@ -347,6 +369,7 @@ static int evaluate_predicate_for_node(XPathContext* ctx,
     size_t old_pos = ctx->context_position;
     size_t old_size = ctx->context_size;
     void* old_predicate_node = ctx->current_predicate_node;
+    void* old_cv = ctx->context_value;
 
     /* #617 scalar profile: a bare NUMBER literal predicate ([1],
      * [2], ...) is the hottest shape in select-heavy documents — it
@@ -363,6 +386,9 @@ static int evaluate_predicate_for_node(XPathContext* ctx,
     ctx->context_position = proximity_position;  /* 1-based position in candidate set */
     ctx->context_size = context_size;
     ctx->current_predicate_node = node;  /* The actual node (can be attribute) */
+    /* 4.0: the predicate's own focus is the candidate item — an outer
+     * sequence context value must not leak into `.`. */
+    ctx->context_value = NULL;
 
     /* Evaluate predicate. A NULL result with an error set (e.g. an
      * undefined variable) counts as a NON-MATCH — the filter keeps
@@ -374,7 +400,10 @@ static int evaluate_predicate_for_node(XPathContext* ctx,
     int matches = 0;
 
     pred_result = leptris_pred_scalar_convert(pred_result);
-    if (!pred_result) return 0;
+    if (!pred_result) {
+        ctx->context_value = old_cv;
+        return 0;
+    }
 
     if (pred_result) {
         /* Numeric predicate: matches position */
@@ -395,6 +424,7 @@ static int evaluate_predicate_for_node(XPathContext* ctx,
     ctx->context_position = old_pos;
     ctx->context_size = old_size;
     ctx->current_predicate_node = old_predicate_node;
+    ctx->context_value = old_cv;
 
     return matches;
 }
@@ -1268,7 +1298,10 @@ struct leptris_xpath_result* evaluate_location_path(XPathContext* ctx,
                        child->child_count >= 2) {
                 /* fn-step continuation (`E/…/fn()`): the MAP's
                  * left-relative steps apply to `current`, then the
-                 * fn maps per member. */
+                 * fn maps per member. A general parenthesized step
+                 * (`//(A|B)[pred]`, `A/(expr)`: rhs is not a
+                 * function call) keeps NODE identity — xpath_map_items_over
+                 * instead of the stringifying fn-step mapper. */
                 XPathASTNode* rel = child->children[0];
                 if (rel->type == XPATH_AST_RELATIVE_PATH) {
                     for (size_t j = 0; j < rel->child_count; j++) {
@@ -1285,8 +1318,12 @@ struct leptris_xpath_result* evaluate_location_path(XPathContext* ctx,
                         xpath_result_free_ctx(ctx, step_result);
                     }
                 }
-                XPathNodeSet* mapped = xpath_map_fn_over(
-                    ctx, current, child->children[1]);
+                XPathASTNode* rhs_node = child->children[1];
+                XPathNodeSet* mapped =
+                    (rhs_node &&
+                     rhs_node->type == XPATH_AST_FUNCTION_CALL)
+                        ? xpath_map_fn_over(ctx, current, rhs_node)
+                        : xpath_map_items_over(ctx, current, rhs_node);
                 if (!mapped) {
                     xpath_nodeset_free_ctx(ctx, current);
                     return NULL;
@@ -1505,7 +1542,8 @@ normal_absolute_path:
                         const char* axis = step->value ? step->value : "child";
                         if (strcmp(axis, "child") == 0 && step->child_count > 0) {
                             XPathASTNode* node_test =step->children[0];
-                            if (node_test->type == XPATH_AST_NODE_TEST_ALL) {
+                            if (node_test->type == XPATH_AST_NODE_TEST_ALL &&
+                                !node_test->prefix && !node_test->local_name) {
                                 /* This is / * - just return root element (space so the
                                  * slash-star sequence doesn't look like a nested comment). */
                                 DEBUG_LOG("  Special case: /* returns document root element");
@@ -1586,8 +1624,17 @@ normal_absolute_path:
             xpath_nodeset_free_ctx(ctx, current);
             return NULL;
         }
-        /* Relative path - start from context node */
-        xpath_nodeset_add(current, ctx->context_node);
+        /* Relative path - start from the context value (XPath 4.0:
+         * the context value may be a sequence set by the pipeline
+         * operator `->` or a focus function `fn { … }`) or the
+         * classic single context node. */
+        if (ctx->context_value) {
+            XPathNodeSet* cv = (XPathNodeSet*)ctx->context_value;
+            for (size_t k = 0; k < cv->count; k++)
+                xpath_nodeset_add(current, cv->nodes[k]);
+        } else {
+            xpath_nodeset_add(current, ctx->context_node);
+        }
 
         /* Process steps - handle both direct steps and those in RELATIVE_PATH */
         for (size_t i = 0; i < path->child_count; i++) {

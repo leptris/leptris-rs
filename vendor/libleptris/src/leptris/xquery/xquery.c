@@ -28,10 +28,21 @@ extern struct leptris_xpath_result* xpath_call_function_item(
     XPathContext* ctx, const char* cc, char** argv, size_t argc);
 extern XPathNodeSet* xpath_nodeset_deep_copy(const XPathNodeSet* src);
 
+/* Declared-function recursion depth (XPDY0130): each nested declared
+ * call adds ~6 KiB of C stack (evaluate_expr + evaluate_operator +
+ * xpath_call_function_item frames), so runaway recursion overflows
+ * an 8 MiB main stack around 1200-1400 frames (measured: depth 1000
+ * completes, 1400 segfaults). The limit turns that into a clean
+ * err:XPDY0130 dynamic error before the stack guard page is hit
+ * (XPath 4.0 §2.5.1: an implementation-dependent limit exceeded
+ * MUST raise XPDY0130). */
+#define LEPTRIS_XQ_FN_DEPTH_LIMIT 500
+
 /* ---- query model ---- */
 
 typedef enum { XQ_DECL_VAR, XQ_DECL_NS, XQ_DECL_FN, XQ_DECL_DEFAULT_NS,
-                 XQ_DECL_BASE_URI, XQ_DECL_SKIP } XqDeclKind;
+                 XQ_DECL_BASE_URI, XQ_DECL_DEFAULT_COLLATION,
+                 XQ_DECL_SKIP } XqDeclKind;
 
 typedef struct {
     XqDeclKind kind;
@@ -246,7 +257,6 @@ static void scan_expr_segment(Scan* s, int stop_at_comma,
 
 typedef struct { char* s; size_t len, cap; } Buf;
 static void buf_put(Buf* b, const char* s, size_t n);
-static void xq_expand_span(const char* a, const char* b, Buf* out);
 static const char* xq_expr_close(const char* p, const char* cb);
 static const char* xq_ctor_end(const char* ca, const char* cb);
 static const char* xq_enclosed_end(const char* p, const char* end);
@@ -328,6 +338,16 @@ static char* xq_splice_ctors(const char* a, const char* b) {
     const char* p = a;
     int prev_ctor = 0;
     while (p < b) {
+        if (*p == '`') {
+            /* String template: copied verbatim; the XPath 4.0 parser
+             * compiles and evaluates it natively. */
+            const char* e = xq_ctor_end(p + 1, b);
+            const char* q = e ? e + 1 : b;
+            buf_put(&tb, p, (size_t)(q - p));
+            p = q;
+            prev_ctor = 0;
+            continue;
+        }
         if (*p == '\'' || *p == '"') {
             const char* q = p + 1;
             while (q < b && *q != *p) q++;
@@ -371,12 +391,12 @@ static char* xq_splice_ctors(const char* a, const char* b) {
     return tb.s;
 }
 
-/* String-constructor rewriter (#692 tail, XQuery 3.1):
- * `lit {expr} lit` expands to concat("lit", string(EXPR), "lit").
- * Doubled braces are literal braces; enclosed expressions are
- * brace-matched with quote and nested-ctor awareness. Expansion MUST
- * run before the direct-constructor splice — `<a/>` inside backticks
- * is a STRING, and once quoted the splice pass skips it. */
+/* Scan helpers shared by the direct-constructor splice and the
+ * order-mode stripper: back-tick string templates (XPath 4.0 /
+ * XQuery 4.0) and quoted strings are copied verbatim — a `<a/>` or a
+ * brace inside one is literal text, not a constructor. The template
+ * itself is parsed and evaluated natively by the XPath 4.0 parser, so
+ * no rewrite pass is needed. */
 static const char* xq_skip_quoted(const char* q, const char* b) {
     char qt = *q;
     q++;
@@ -388,11 +408,17 @@ static const char* xq_skip_quoted(const char* q, const char* b) {
     return b;
 }
 
-/* Closing backtick of a ctor whose content starts at ca, or NULL. */
+/* Closing backtick of a ctor whose content starts at ca, or NULL.
+ * A doubled back-tick inside the content is the escaped literal
+ * back-tick (XQuery 3.1 string constructors / XPath 4.0 string
+ * templates). */
 static const char* xq_ctor_end(const char* ca, const char* cb) {
     const char* p = ca;
     while (p < cb) {
-        if (*p == '`') return p;
+        if (*p == '`') {
+            if (p + 1 < cb && p[1] == '`') { p += 2; continue; }
+            return p;
+        }
         if (*p == '{' && p + 1 < cb && p[1] == '{') { p += 2; continue; }
         if (*p == '}' && p + 1 < cb && p[1] == '}') { p += 2; continue; }
         if (*p == '{') {
@@ -427,124 +453,6 @@ static const char* xq_expr_close(const char* p, const char* cb) {
     return depth == 0 ? q - 1 : NULL;
 }
 
-/* Append a literal chunk as one or more quoted XPath string args.
- * The XPath 1.0 lexer has NO escape: a literal ends at the first
- * matching quote. So runs go out double-quoted (split at "), and a
- * lone " goes out as the one-char literal '"'. Segments rejoin via
- * concat(), which the caller wraps once chunks >= 2. */
-static void xq_emit_quoted(Buf* args, const char* s, size_t n, int* nch) {
-    size_t i = 0;
-    while (i < n) {
-        size_t j = i;
-        if (s[j] != '"') {
-            while (j < n && s[j] != '"') j++;
-            if (*nch) buf_str(args, ", ");
-            buf_put(args, "\"", 1);
-            buf_put(args, s + i, j - i);
-            buf_put(args, "\"", 1);
-        } else {
-            if (*nch) buf_str(args, ", ");
-            buf_str(args, "'\"'");
-            j++;
-        }
-        (*nch)++;
-        i = j;
-    }
-}
-
-/* Expand ctor content [ca,cb) into out as ONE expression. */
-static void xq_emit_str_ctor(const char* ca, const char* cb, Buf* out) {
-    Buf args = {0}, lit = {0};
-    int nch = 0;
-    const char* p = ca;
-    while (p < cb) {
-        if (*p == '{' && p + 1 < cb && p[1] == '{') {
-            buf_put(&lit, "{", 1);
-            p += 2;
-            continue;
-        }
-        if (*p == '}' && p + 1 < cb && p[1] == '}') {
-            buf_put(&lit, "}", 1);
-            p += 2;
-            continue;
-        }
-        if (*p == '{') {
-            const char* e = xq_expr_close(p, cb);
-            if (!e) break;
-            xq_emit_quoted(&args, lit.s, lit.len, &nch);
-            lit.len = 0;
-            if (e > p + 1) {  /* empty {} contributes nothing */
-                if (nch) buf_str(&args, ", ");
-                buf_str(&args, "string(");
-                Buf inner = {0};
-                xq_expand_span(p + 1, e, &inner);
-                buf_put(&args, inner.s ? inner.s : "",
-                        inner.s ? inner.len : 0);
-                free(inner.s);
-                buf_str(&args, ")");
-                nch++;
-            }
-            p = e + 1;
-            continue;
-        }
-        buf_put(&lit, p, 1);
-        p++;
-    }
-    xq_emit_quoted(&args, lit.s, lit.len, &nch);
-    free(lit.s);
-    if (nch == 0) {
-        buf_str(out, "\"\"");
-    } else if (nch == 1) {
-        buf_put(out, args.s, args.len);
-    } else {
-        buf_str(out, "concat(");
-        buf_put(out, args.s, args.len);
-        buf_str(out, ")");
-    }
-    free(args.s);
-}
-
-/* Copy span verbatim, expanding every string constructor in it. */
-static void xq_expand_span(const char* a, const char* b, Buf* out) {
-    const char* p = a;
-    while (p < b) {
-        if (*p == '\'' || *p == '"') {
-            const char* q = xq_skip_quoted(p, b);
-            buf_put(out, p, (size_t)(q - p));
-            p = q;
-            continue;
-        }
-        if (*p == '`') {
-            const char* e = xq_ctor_end(p + 1, b);
-            if (!e) {
-                buf_put(out, p, (size_t)(b - p));
-                return;
-            }
-            xq_emit_str_ctor(p + 1, e, out);
-            p = e + 1;
-            continue;
-        }
-        buf_put(out, p, 1);
-        p++;
-    }
-}
-
-/* Whole-span entry: NULL when no backtick (caller keeps the text). */
-static char* xq_rewrite_str_ctors(const char* a, const char* b) {
-    int has = 0;
-    for (const char* q = a; q < b && !has; q++)
-        if (*q == '`') has = 1;
-    if (!has) return NULL;
-    Buf tb = {0};
-    xq_expand_span(a, b, &tb);
-    if (!tb.s) {
-        tb.s = (char*)calloc(1, 1);
-        return tb.s;
-    }
-    tb.s[tb.len] = 0;
-    return tb.s;
-}
-
 /* unordered{E} / ordered{E} are order-irrelevant in this engine's
  * sequence model: strip to (E) (K2-SeqReverseFunc-2). Keywords are
  * recognized at name boundaries with a brace-enclosed body; nested
@@ -564,6 +472,13 @@ static char* xq_strip_order_modes(const char* a, const char* b) {
     if (!stk) return NULL;
     const char* p = a;
     while (p < b) {
+        if (*p == '`') {
+            const char* e = xq_ctor_end(p + 1, b);
+            const char* q = e ? e + 1 : b;
+            buf_put(&ob, p, (size_t)(q - p));
+            p = q;
+            continue;
+        }
         if (*p == '\'' || *p == '"') {
             const char* q = p + 1;
             while (q < b && *q != *p) q++;
@@ -621,27 +536,33 @@ static char* xq_strip_order_modes(const char* a, const char* b) {
 
 static XPathASTNode* parse_expr_span(const char* a, const char* b) {
     if (a >= b) return NULL;
-    char* rewritten = xq_rewrite_str_ctors(a, b);
-    if (rewritten) {
-        a = rewritten;
-        b = rewritten + strlen(rewritten);
-    }
     char* stripped = xq_strip_order_modes(a, b);
     if (stripped) {
         a = stripped;
         b = stripped + strlen(stripped);
     }
     int has_ctor = 0;
-    for (const char* q = a; q + 1 < b && !has_ctor; q++)
-        if (*q == '<' &&
+    for (const char* q = a; q < b && !has_ctor; ) {
+        if (*q == '\'' || *q == '"') {
+            q = xq_skip_quoted(q, b);
+            continue;
+        }
+        if (*q == '`') {
+            const char* e = xq_ctor_end(q + 1, b);
+            q = e ? e + 1 : b;
+            continue;
+        }
+        if (*q == '<' && q + 1 < b &&
             (xq_is_name_start(q[1]) ||
              ((q[1] == '!' || q[1] == '?') &&
               q + 3 < b && xq_pi_comment_end(q, b))))
             has_ctor = 1;
+        q++;
+    }
     char* translated = NULL;
     if (has_ctor) {
         translated = xq_splice_ctors(a, b);
-        if (!translated) { free(stripped); free(rewritten); return NULL; }
+        if (!translated) { free(stripped); return NULL; }
         a = translated;
         b = translated + strlen(translated);
     }
@@ -649,14 +570,12 @@ static XPathASTNode* parse_expr_span(const char* a, const char* b) {
     if (!parser) {
         free(translated);
         free(stripped);
-        free(rewritten);
         return NULL;
     }
     XPathASTNode* ast = xpath_parse(parser);
     xpath_parser_free(parser);
     free(translated);
     free(stripped);
-    free(rewritten);
     return ast;
 }
 
@@ -746,10 +665,141 @@ static char* parse_dollar_name(Scan* s) {
     return span_dup(w, s->p);
 }
 
+/* Emit one `let $v := E` / `for $v [at $p] in E` binding as a nested
+ * single-clause expression prefix; advances s past the binding.
+ * Returns 1 on success, 0 when the span is not a rewriteable
+ * binding. */
+static int xq_fn_emit_binding(Buf* out, Scan* s, int is_for) {
+    char* vn = parse_dollar_name(s);
+    if (!vn) return 0;
+    char* atn = NULL;
+    const char* kw = NULL;
+    size_t kwl = 0;
+    scan_ws(s);
+    if (is_for) {
+        Scan t = *s;
+        kw = NULL;
+        kwl = scan_word(&t, &kw);
+        if (kwl && word_is(kw, kwl, "at")) {
+            s->p = kw + kwl;
+            atn = parse_dollar_name(s);
+            if (!atn) { free(vn); return 0; }
+            scan_ws(s);
+        }
+        kwl = scan_word(s, &kw);
+        if (!kwl || !word_is(kw, kwl, "in")) {
+            free(vn); free(atn);
+            return 0;
+        }
+        s->p = kw + kwl;
+    } else {
+        if (s->p + 1 >= s->end || s->p[0] != ':' || s->p[1] != '=') {
+            free(vn);
+            return 0;
+        }
+        s->p += 2;
+    }
+    Scan e = *s;
+    scan_expr_segment(&e, 1, 1);
+    buf_str(out, is_for ? "for $" : "let $");
+    buf_str(out, vn);
+    if (atn) {
+        buf_str(out, " at $");
+        buf_str(out, atn);
+    }
+    buf_str(out, is_for ? " in (" : " := (");
+    buf_put(out, s->p, (size_t)(e.p - s->p));
+    buf_str(out, ") return ");
+    free(vn);
+    free(atn);
+    *s = e;
+    return 1;
+}
+
+/* Declared-function bodies are parsed by the XPath parser (the
+ * closure thunk evaluates an XPathASTNode). XQuery allows repeated
+ * FLWOR clauses (`let $a := E1 let $b := E2 return B`, or comma
+ * bindings `let $a := E1, $b := E2 return B`) that the XPath
+ * parser's single-clause `let`/`for` expressions reject — rewrite a
+ * clause chain into nested single-clause expressions (each later
+ * binding still sees the earlier ones: nesting is semantically
+ * identical to the sequential clause chain). Returns a malloc'd
+ * XPath-parseable rewrite, or NULL when the span is not a
+ * rewriteable clause chain. */
+static char* xq_fn_body_to_xpath(const char* a, const char* b) {
+    Buf out;
+    memset(&out, 0, sizeof(out));
+    Scan s = { a, b };
+    int clauses = 0;
+    for (;;) {
+        scan_ws(&s);
+        const char* w;
+        size_t wl = scan_word(&s, &w);
+        if (!wl) { free(out.s); return NULL; }
+        if (word_is(w, wl, "let") || word_is(w, wl, "for")) {
+            int is_for = word_is(w, wl, "for");
+            s.p = w + wl;
+            if (!xq_fn_emit_binding(&out, &s, is_for)) {
+                free(out.s);
+                return NULL;
+            }
+            clauses++;
+            /* same-clause comma bindings: `let $a := E1, $b := E2`
+             * rewrite to nested single-binding expressions. */
+            for (;;) {
+                scan_ws(&s);
+                if (s.p >= s.end || *s.p != ',') break;
+                s.p++;
+                if (!xq_fn_emit_binding(&out, &s, is_for)) {
+                    free(out.s);
+                    return NULL;
+                }
+                clauses++;
+            }
+            continue;
+        }
+        if (word_is(w, wl, "return")) {
+            if (!clauses) { free(out.s); return NULL; }
+            buf_put(&out, w + wl, (size_t)(s.end - (w + wl)));
+            break;
+        }
+        free(out.s);
+        return NULL;
+    }
+    return out.s;
+}
+
 static int parse_decl(struct LeptrisXQueryInternal* q, Scan* s,
                       XqDecl* out) {
     memset(out, 0, sizeof(*out));
     scan_ws(s);
+    /* XQuery annotations `declare %private function …` /
+     * `%public` / `%updating`: skip any `%QName[(args)]` prefixes
+     * (trans-closure-003a/004a declare %private functions). */
+    for (;;) {
+        scan_ws(s);
+        if (s->p >= s->end || *s->p != '%') break;
+        s->p++;
+        while (s->p < s->end &&
+               (isalnum((unsigned char)*s->p) || *s->p == '_' ||
+                *s->p == '-' || *s->p == '.' || *s->p == ':'))
+            s->p++;
+        scan_ws(s);
+        if (s->p < s->end && *s->p == '(') {
+            int adepth = 1;
+            s->p++;
+            while (s->p < s->end && adepth > 0) {
+                char ac = *s->p;
+                if (ac == '\'' || ac == '"') {
+                    scan_string(s);
+                    continue;
+                }
+                if (ac == '(') adepth++;
+                else if (ac == ')') adepth--;
+                s->p++;
+            }
+        }
+    }
     const char* w;
     size_t wl = scan_word(s, &w);
     s->p = w + wl;
@@ -905,6 +955,7 @@ static int parse_decl(struct LeptrisXQueryInternal* q, Scan* s,
         if (word_is(w, wl, "function") || word_is(w, wl, "element") ||
             word_is(w, wl, "collation") || word_is(w, wl, "order")) {
             int is_elem = word_is(w, wl, "element");
+            int is_coll = word_is(w, wl, "collation");
             /* optional "empty" / "namespace" filler words */
             scan_ws(s);
             Scan t2 = *s;
@@ -915,7 +966,13 @@ static int parse_decl(struct LeptrisXQueryInternal* q, Scan* s,
                 scan_ws(s);
             }
             if (s->p >= s->end || (*s->p != '"' && *s->p != '\'')) return 0;
-            if (is_elem && w2l && word_is(w, w2l, "namespace")) {
+            if ((is_elem && w2l && word_is(w, w2l, "namespace")) ||
+                is_coll) {
+                /* `declare default element namespace "URI"` and
+                 * `declare default collation "URI"` are CAPTURED
+                 * (#2612): the element namespace anchors unprefixed
+                 * names; the collation URI becomes the static
+                 * default collation the F&O 4.0 functions read. */
                 const char* lit = s->p;
                 scan_string(s);
                 size_t ll = (size_t)(s->p - lit);
@@ -928,7 +985,9 @@ static int parse_decl(struct LeptrisXQueryInternal* q, Scan* s,
             }
             scan_ws(s);
             if (s->p < s->end && *s->p == ';') s->p++;
-            out->kind = is_elem ? XQ_DECL_DEFAULT_NS : XQ_DECL_SKIP;
+            out->kind = is_elem ? XQ_DECL_DEFAULT_NS
+                                : (is_coll ? XQ_DECL_DEFAULT_COLLATION
+                                           : XQ_DECL_SKIP);
             return 1;
         }
         return 0;
@@ -1060,6 +1119,16 @@ static int parse_decl(struct LeptrisXQueryInternal* q, Scan* s,
         out->params = span_dup(params, params + plen);
         out->arity = arity;
         out->ast = parse_expr_span(body, s->p);
+        if (!out->ast) {
+            /* XQuery-style repeated FLWOR clauses (let ... let ...
+             * return) — rewrite the clause chain into nested
+             * single-clause expressions the XPath parser takes. */
+            char* rw = xq_fn_body_to_xpath(body, s->p);
+            if (rw) {
+                out->ast = parse_expr_span(rw, rw + strlen(rw));
+                free(rw);
+            }
+        }
         if (s->p < s->end) s->p++;   /* '}' */
         scan_ws(s);
         if (s->p < s->end && *s->p == ';') s->p++;
@@ -2285,7 +2354,20 @@ static struct leptris_xpath_result* xq_fn_thunk(XPathContext* ctx,
         argv[i] = v ? v : strdup("");
         if (!argv[i]) ok = 0;
     }
-    if (ok) out = xpath_call_function_item(ctx, cc, argv, arg_count);
+    if (ok) {
+        if (ctx->xquery_fn_depth >= LEPTRIS_XQ_FN_DEPTH_LIMIT) {
+            snprintf(ctx->error_code, sizeof(ctx->error_code),
+                     "XPDY0130");
+            snprintf(ctx->error_msg, sizeof(ctx->error_msg),
+                     "Too many nested function calls (implementation "
+                     "limit %d)", LEPTRIS_XQ_FN_DEPTH_LIMIT);
+            ok = 0;
+        } else {
+            ctx->xquery_fn_depth++;
+            out = xpath_call_function_item(ctx, cc, argv, arg_count);
+            ctx->xquery_fn_depth--;
+        }
+    }
     for (size_t i = 0; i < arg_count; i++) free(argv[i]);
     free(argv);
     return out;
@@ -2621,6 +2703,7 @@ static int xq_rebind(XPathContext* ctx, const XqTuple* t) {
     for (size_t i = 0; i < t->n; i++) {
         XPathNodeSet* one = xpath_nodeset_new();
         if (!one) return 0;
+        int made_synth = 0;
         for (size_t j = 0; j < t->counts[i]; j++) {
             if (t->nodes[i][j]) {
                 void* nd = t->nodes[i][j];
@@ -2649,10 +2732,18 @@ static int xq_rebind(XPathContext* ctx, const XqTuple* t) {
             } else if (t->contents[i][j]) {
                 XPathTextNode* tn = xpath_synth_text(
                     t->contents[i][j], strlen(t->contents[i][j]));
-                if (tn) xpath_nodeset_add(one, tn);
+                if (tn) {
+                    xpath_nodeset_add(one, tn);
+                    made_synth = 1;
+                }
             }
         }
-        one->owns_synthetic_text = 1;
+        /* Ownership is per-member: a tuple whose members are all real
+         * DOM nodes must NOT carry the synthetic-text flag — fn:root
+         * (and other consumers) read owns_synthetic_text as "this set
+         * is only engine-made carrier nodes" and rejected `root($x)`
+         * after a FLWOR rebind (trans-closure-003/004). */
+        one->owns_synthetic_text = made_synth;
         XPathVariable* var = xpath_variable_set_add(
             (XPathVariableSet*)ctx->variable_set, t->names[i],
             XPATH_VAR_TYPE_NODE_SET);
@@ -3170,6 +3261,11 @@ static LeptrisXPathResult xq_eval_impl(
              * relative URIs resolve against it (the XSD lane
              * anchors the schema document's directory) */
             ctx->xquery_base_uri = d->uri;
+        } else if (d->kind == XQ_DECL_DEFAULT_COLLATION) {
+            /* #2612: the query's default collation — the F&O 4.0
+             * collation-aware functions read it when no explicit
+             * collation argument is supplied. */
+            ctx->xquery_default_collation = d->uri;
         } else if (d->kind == XQ_DECL_VAR) {
             struct leptris_xpath_result* v = NULL;
             if (d->external) {
@@ -3934,10 +4030,12 @@ static const char* xq_translate_element(const char* p, const char* e,
         while (ap < attr_end && xq_is_name_char(*ap)) ap++;
         size_t anlen = (size_t)(ap - an);
         while (ap < attr_end && isspace((unsigned char)*ap)) ap++;
-        if (ap >= attr_end || *ap != '=' || anlen == 0) continue;
+        if (ap >= attr_end) break;
+        if (*ap != '=' || anlen == 0) { ap++; continue; }
         ap++;
         while (ap < attr_end && isspace((unsigned char)*ap)) ap++;
-        if (ap >= attr_end || (*ap != '"' && *ap != '\'')) continue;
+        if (ap >= attr_end) break;
+        if (*ap != '"' && *ap != '\'') { ap++; continue; }
         char qc = *ap++;
         const char* av = ap;
         while (ap < attr_end && *ap != qc) ap++;
