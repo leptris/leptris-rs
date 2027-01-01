@@ -180,6 +180,65 @@ static void xslt_scratch_unbind(XsltExec* ex, const char* name) {
     }
 }
 
+/* The scratch varset mirrors the frame chain. #2475: push/pop
+ * maintain the mirror incrementally (see xslt_scratch_bind /
+ * xslt_scratch_unbind), so a clean varset is a faithful mirror and
+ * the eval-heavy loops with stable bindings pay nothing per
+ * expression. The full rebuild runs only when a direct ex->vars
+ * reassignment marked vars_dirty. */
+static void xslt_varset_sync(XsltExec* ex) {
+    if (!ex->varset) {
+        ex->varset = xpath_variable_set_new();
+        if (!ex->varset) return;
+    }
+    if (!ex->vars_dirty) return;
+    ex->vars_dirty = 0;
+    while (ex->varset->count > 0) {
+        xpath_variable_set_remove(ex->varset,
+                                  ex->varset->variables[0]->name);
+    }
+    /* Shadowing (§11): the scratch set keeps the FIRST binding of a
+     * name (xpath_variable_set_add returns existing), so materialize
+     * OLDEST→NEWEST — later writes win and inner scopes shadow. */
+    size_t nframes = 0;
+    for (XsltVar* v = ex->vars; v; v = v->prev) nframes++;
+    XsltVar** frames = (XsltVar**)malloc(
+        (nframes ? nframes : 1) * sizeof(XsltVar*));
+    if (frames) {
+        size_t i = nframes;
+        for (XsltVar* v = ex->vars; v; v = v->prev) frames[--i] = v;
+    }
+    for (size_t fi = 0; frames && fi < nframes; fi++) {
+        XsltVar* v = frames[fi];
+        if (!v->name) continue;
+        xslt_scratch_bind(ex, v->name, v->value);
+    }
+    free(frames);
+}
+
+/* Record an evaluation failure: the generic "returned no result"
+ * message plus the XPath engine's own diagnostic when it left one on
+ * the source document (unknown function, XPTY0004 arity, XPDY0002
+ * absent focus, ...). */
+static void xslt_record_eval_failure(XsltExec* ex,
+                                     LeptrisXPathCompiled c) {
+    ex->eval_error = 1;
+    const char* expr = leptris_xpath_compiled_text(c);
+    const char* detail = NULL;
+    if (ex->source) {
+        struct leptris_document* sd = (struct leptris_document*)ex->source;
+        if (sd->last_error_message[0]) detail = sd->last_error_message;
+    }
+    if (detail && detail[0])
+        snprintf(ex->error, sizeof(ex->error),
+                 "XPath evaluation returned no result%s%s: %s",
+                 expr ? ": " : "", expr ? expr : "", detail);
+    else
+        snprintf(ex->error, sizeof(ex->error),
+                 "XPath evaluation returned no result%s%s",
+                 expr ? ": " : "", expr ? expr : "");
+}
+
 /* ---- Evaluation with the variable frame chain ----
  *
  * Variable-aware path uses leptris_xpath_compiled_eval_vars (the
@@ -211,52 +270,16 @@ struct leptris_xpath_result* xslt_eval(XsltExec* ex,
             c, ex->source, node,
             (struct leptris_xpath_ns_map*)ex->current_ns,
             NULL, ex->current_pos, ex->current_size);
-        if (!r && !ex->eval_error) {
-            ex->eval_error = 1;
-            const char* expr = leptris_xpath_compiled_text(c);
-            snprintf(ex->error, sizeof(ex->error),
-                     "XPath evaluation returned no result%s%s",
-                     expr ? ": " : "", expr ? expr : "");
-        }
+        if (!r && !ex->eval_error)
+            xslt_record_eval_failure(ex, c);
         ex->current_node = saved_cur;
         return r;
     }
 
-    if (!ex->varset) {
-        ex->varset = xpath_variable_set_new();
-        if (!ex->varset) { ex->current_node = saved_cur; return NULL; }
-    }
-    /* The scratch varset mirrors the frame chain. #2475: push/pop
-     * maintain the mirror incrementally (see xslt_scratch_bind /
-     * xslt_scratch_unbind), so a clean varset is a faithful mirror
-     * and the eval-heavy loops with stable bindings pay nothing per
-     * expression. The full rebuild runs only when a direct ex->vars
-     * reassignment marked vars_dirty. */
-    if (ex->vars_dirty) {
-        ex->vars_dirty = 0;
-        while (ex->varset->count > 0) {
-            xpath_variable_set_remove(ex->varset,
-                                      ex->varset->variables[0]->name);
-        }
-        /* Shadowing (§11): the scratch set keeps the FIRST binding of
-         * a name (xpath_variable_set_add returns existing), so
-         * materialize OLDEST→NEWEST — later writes win and inner
-         * scopes shadow. */
-        size_t nframes = 0;
-        for (XsltVar* v = ex->vars; v; v = v->prev) nframes++;
-        XsltVar** frames = (XsltVar**)malloc(
-            (nframes ? nframes : 1) * sizeof(XsltVar*));
-        if (frames) {
-            size_t i = nframes;
-            for (XsltVar* v = ex->vars; v; v = v->prev) frames[--i] = v;
-        }
-        for (size_t fi = 0; frames && fi < nframes; fi++) {
-            XsltVar* v = frames[fi];
-            if (!v->name) continue;
-            xslt_scratch_bind(ex, v->name, v->value);
-        }
-        free(frames);
-    }   /* vars_dirty rebuild */
+    /* The scratch varset mirrors the frame chain (incremental mirror
+     * maintenance on push/pop; full rebuild only when vars_dirty). */
+    xslt_varset_sync(ex);
+    if (!ex->varset) { ex->current_node = saved_cur; return NULL; }
 
     struct leptris_xpath_result* r = leptris_xpath_compiled_eval_ctx(
         c, ex->source, node,
@@ -267,15 +290,60 @@ struct leptris_xpath_result* xslt_eval(XsltExec* ex,
      * unbound variable, arity mismatch) — record it; the dispatcher
      * unwinds and the public entry returns no result, matching
      * libxslt's runtime abort instead of a silent empty value. */
-    if (!r && !ex->eval_error) {
-        ex->eval_error = 1;
-        const char* expr = leptris_xpath_compiled_text(c);
-        snprintf(ex->error, sizeof(ex->error),
-                 "XPath evaluation returned no result%s%s",
-                 expr ? ": " : "", expr ? expr : "");
-    }
+    if (!r && !ex->eval_error)
+        xslt_record_eval_failure(ex, c);
 
     ex->current_node = saved_cur;
+    return r;
+}
+
+/* #2703: evaluate a compiled expression with the focus ABSENT (XSLT
+ * 2.0 §10.3: inside an xsl:function body the context item, position()
+ * and last() are undefined; relative paths and position()/last() raise
+ * XPDY0002). Builds the XPathContext explicitly with the absent-focus
+ * sentinel (#2183: context_node NULL, context_size 0) while keeping the
+ * variable mirror and namespace bindings of an ordinary xslt_eval. On
+ * failure the XPath diagnostic (code + message) lands in ex->error and
+ * ex->eval_error is set. */
+static struct leptris_xpath_result* xslt_eval_absent_focus(
+        XsltExec* ex, LeptrisXPathCompiled c) {
+    if (!c || !ex || !ex->source) return NULL;
+    LeptrisElement anchor = leptris_document_root(ex->source);
+    if (!anchor)
+        anchor = (LeptrisElement)leptris_document_get_node(ex->source);
+    if (!anchor) return NULL;
+    xslt_varset_sync(ex);
+    if (!ex->varset) return NULL;
+    XPathContext ctx_storage;
+    XPathContext* ctx = &ctx_storage;
+    xpath_context_init(ctx, (struct leptris_document*)ex->source, anchor);
+    if (!ctx->document) return NULL;
+    ctx->ns_set = (struct leptris_xpath_ns_map*)ex->current_ns;
+    ctx->variable_set = ex->varset;
+    /* §10.3 absent focus: the anchor element above only satisfies
+     * context init — the sentinel clears the context item. */
+    ctx->context_node = NULL;
+    ctx->context_position = 0;
+    ctx->context_size = 0;
+    /* AST interpreter only: the VM fast path does not check the
+     * absent-focus sentinel (position() answered 0 there). */
+    struct leptris_xpath_result* r =
+        leptris_xpath_compiled_eval_ast_in(c, ctx);
+    if (!r) {
+        ex->eval_error = 1;
+        if (ctx->error_code[0] && ctx->error_msg[0])
+            snprintf(ex->error, sizeof(ex->error), "%s: %s",
+                     ctx->error_code, ctx->error_msg);
+        else if (ctx->error_msg[0])
+            snprintf(ex->error, sizeof(ex->error), "%s", ctx->error_msg);
+        else {
+            const char* expr = leptris_xpath_compiled_text(c);
+            snprintf(ex->error, sizeof(ex->error),
+                     "XPath evaluation returned no result%s%s",
+                     expr ? ": " : "", expr ? expr : "");
+        }
+    }
+    xpath_context_cleanup(ctx);
     return r;
 }
 
@@ -401,7 +469,15 @@ static LeptrisElement out_copy_elem(XsltExec* ex, LeptrisElement parent,
     if (pfx && *pfx) leptris_element_set_prefix(e, pfx);
     const char* uri = leptris_element_get_namespace_uri(src);
     if (uri && *uri) leptris_element_set_namespace_uri(e, uri);
-    return out_place_elem(ex, parent, e);
+    LeptrisElement placed = out_place_elem(ex, parent, e);
+    /* #2685 S3: validation="preserve" (the xsl:copy / xsl:copy-of
+     * default) carries the source element's schema-type annotation
+     * onto the copy. */
+    if (placed && ex->copy_preserve && ex->types) {
+        const char* ty = xslt_type_map_lookup(ex->types, src);
+        if (ty) xslt_type_map_set(ex->types, placed, ty);
+    }
+    return placed;
 }
 
 static void xslt_append_fragment_node(XsltExec* ex, LeptrisNodeRef n);
@@ -982,6 +1058,105 @@ static const char* apply_ns_alias(const XsltStylesheet* sheet,
     return qname;
 }
 
+/* #2685 S3: validate a constructed result element per the
+ * instruction's validation / type attributes (XSLT 3.0 §3.12).
+ * Returns 0 when no validation is requested or it passes; on failure
+ * records ex->eval_error + ex->error and returns 1. `lax_undeclared`
+ * is set by xslt_validate_result_element itself (1 = valid). */
+static int xslt_apply_result_validation(XsltExec* ex, const XsltInstr* in,
+                                        LeptrisElement e) {
+    if (!ex || !in || !e) return 0;
+    if (!in->validation && !in->type_name) return 0;
+    char verr[220];
+    verr[0] = '\0';
+    const char* ename = leptris_element_get_name(e);
+    if (in->type_name) {
+        int vr = xslt_validate_result_type(ex->sheet, e, in->type_name,
+                                           ex->types, verr, sizeof(verr));
+        if (vr == 1) return 0;
+        ex->eval_error = 1;
+        snprintf(ex->error, sizeof(ex->error),
+                 "XTTE1540: element %s: type %s: %s",
+                 ename ? ename : "(unnamed)", in->type_name,
+                 verr[0] ? verr : "value is not valid for the type");
+        return 1;
+    }
+    if (in->validation == XSLT_VALID_STRICT ||
+        in->validation == XSLT_VALID_LAX) {
+        int lax = in->validation == XSLT_VALID_LAX;
+        int vr = xslt_validate_result_element(ex->sheet, e, ex->types, lax,
+                                              verr, sizeof(verr));
+        if (vr == 1) return 0;
+        if (vr == -1 && lax) return 0;   /* no schema: untyped in lax */
+        ex->eval_error = 1;
+        snprintf(ex->error, sizeof(ex->error),
+                 "XTTE1510: validation of element %s failed: %s",
+                 ename ? ename : "(unnamed)",
+                 verr[0] ? verr : "not valid against the imported schema");
+        return 1;
+    }
+    return 0;
+}
+
+/* #2685 S3: validate a constructed attribute (xsl:attribute) per its
+ * validation / type attributes and annotate it (owner element +
+ * local name) when valid. Returns 0 ok, 1 on failure (eval_error set). */
+static int xslt_apply_attribute_validation(XsltExec* ex,
+                                           const XsltInstr* in,
+                                           LeptrisElement parent,
+                                           const char* qname,
+                                           const char* value) {
+    if (!ex || !in || !parent || !qname) return 0;
+    if (!in->validation && !in->type_name) return 0;
+    const char* colon = strchr(qname, ':');
+    const char* local = colon ? colon + 1 : qname;
+    char verr[220];
+    verr[0] = '\0';
+    if (in->type_name) {
+        int vr = xslt_validate_attr_type(ex->sheet, in->type_name,
+                                         value ? value : "", verr,
+                                         sizeof(verr));
+        if (vr == 1) {
+            if (ex->types)
+                xslt_type_map_set_attr(ex->types, parent, local,
+                                       in->type_name);
+            return 0;
+        }
+        ex->eval_error = 1;
+        snprintf(ex->error, sizeof(ex->error),
+                 "XTTE1540: attribute %s: type %s: %s", qname,
+                 in->type_name,
+                 verr[0] ? verr : "value is not valid for the type");
+        return 1;
+    }
+    if (in->validation == XSLT_VALID_STRICT ||
+        in->validation == XSLT_VALID_LAX) {
+        int lax = in->validation == XSLT_VALID_LAX;
+        const char* auri = NULL;
+        if (colon) {
+            char pfx[128];
+            size_t pl = (size_t)(colon - qname);
+            if (pl < sizeof(pfx)) {
+                memcpy(pfx, qname, pl);
+                pfx[pl] = '\0';
+                auri = leptris_element_namespace_for_prefix(parent, pfx);
+            }
+        }
+        int vr = xslt_validate_result_attr(ex->sheet, local, auri,
+                                           value ? value : "", verr,
+                                           sizeof(verr));
+        if (vr == 1) return 0;
+        if (lax && vr <= 0 && !verr[0]) return 0;   /* undeclared: untyped */
+        if (vr < 0 && lax) return 0;
+        ex->eval_error = 1;
+        snprintf(ex->error, sizeof(ex->error),
+                 "XTTE1510: validation of attribute %s failed: %s", qname,
+                 verr[0] ? verr : "not valid against the imported schema");
+        return 1;
+    }
+    return 0;
+}
+
 static int op_result_elem(XsltExec* ex, const XsltInstr* in,
                           LeptrisElement node) {
     /* libxslt's own test extension element (bug-100): <test/> in
@@ -1186,6 +1361,9 @@ static int op_result_elem(XsltExec* ex, const XsltInstr* in,
         ex->last_append_parent = parent;
         ex->last_append_child = (LeptrisNodeRef)e;
     }
+    /* #2685 S3: xsl:validation / xsl:type on the literal result
+     * element (whole subtree validated now that its content ran). */
+    if (rc == 0 && xslt_apply_result_validation(ex, in, e)) return 1;
     return rc;
 }
 
@@ -1331,7 +1509,7 @@ static char* value_of_string(XsltExec* ex,
 static void xslt_sort_items(XsltExec* ex, const XsltInstr* in,
                             LeptrisElement* items, size_t n);
 static int copy_node_deep(XsltExec* ex, LeptrisElement node,
-                          LeptrisElement parent);
+                          LeptrisElement parent, LeptrisElement* out_e);
 
 /* xsl:sequence / xsl:perform-sort (3.0): atomic items serialize
  * space-joined into the output; node items are copied in order
@@ -1374,7 +1552,7 @@ static int op_sequence(XsltExec* ex, const XsltInstr* in,
             ty == LEPTRIS_NODE_TYPE_COMMENT ||
             ty == LEPTRIS_NODE_TYPE_PI ||
             ty == LEPTRIS_NODE_TYPE_CDATA) {
-            copy_node_deep(ex, (LeptrisElement)it, ex->pending_parent);
+            copy_node_deep(ex, (LeptrisElement)it, ex->pending_parent, NULL);
             (void)0;
         } else {
             /* Atomic/textual item: space-joined text. */
@@ -2698,12 +2876,15 @@ static int op_if(XsltExec* ex, const XsltInstr* in, LeptrisElement node) {
 }
 
 static int copy_node_deep(XsltExec* ex, LeptrisElement node,
-                          LeptrisElement parent);
+                          LeptrisElement parent, LeptrisElement* out_e);
 
 static int op_copy_of(XsltExec* ex, const XsltInstr* in,
                       LeptrisElement node) {
     struct leptris_xpath_result* r = xslt_eval(ex, in->select, node);
     if (!r) return 0;
+    int vrc = 0;
+    int saved_preserve = ex->copy_preserve;
+    ex->copy_preserve = in->validation != XSLT_VALID_STRIP;
     if (leptris_xpath_result_count(r) > 0) {
         size_t n = leptris_xpath_result_count(r);
         for (size_t i = 0; i < n; i++) {
@@ -2719,13 +2900,24 @@ static int op_copy_of(XsltExec* ex, const XsltInstr* in,
                               ? fd->new_dom_root : fd->root);
                      c; c = leptris_node_next_sibling(c)) {
                     if (leptris_node_get_type(c) ==
-                        LEPTRIS_NODE_TYPE_ELEMENT)
+                        LEPTRIS_NODE_TYPE_ELEMENT) {
+                        LeptrisElement ce = NULL;
                         copy_node_deep(ex, (LeptrisElement)c,
-                                       ex->pending_parent);
+                                       ex->pending_parent, &ce);
+                        /* #2685 S3: xsl:copy-of validation / type on
+                         * each copied top-level element. */
+                        if (ce && xslt_apply_result_validation(ex, in,
+                                                               ce))
+                            vrc = 1;
+                    }
                 }
             } else if (cn && leptris_node_get_type(cn) ==
                                  LEPTRIS_NODE_TYPE_ELEMENT) {
-                copy_node_deep(ex, (LeptrisElement)cn, ex->pending_parent);
+                LeptrisElement ce = NULL;
+                copy_node_deep(ex, (LeptrisElement)cn, ex->pending_parent,
+                               &ce);
+                if (ce && xslt_apply_result_validation(ex, in, ce))
+                    vrc = 1;
             } else if (cn) {
                 int cty = leptris_node_get_type(cn);
                 if (cty == LEPTRIS_NODE_TYPE_COMMENT) {
@@ -2774,10 +2966,27 @@ static int op_copy_of(XsltExec* ex, const XsltInstr* in,
                      * previously masked by the copy auto-adding
                      * attributes). */
                     LeptrisAttributeNode* an = (LeptrisAttributeNode*)cn;
-                    if (ex->pending_parent && an->name)
+                    if (ex->pending_parent && an->name) {
                         leptris_element_set_attribute(
                             ex->pending_parent, an->name,
                             an->value ? an->value : "");
+                        /* #2685 S3/S4: validation / type on a copied
+                         * attribute + annotation transfer under
+                         * preserve. */
+                        if (xslt_apply_attribute_validation(
+                                ex, in, ex->pending_parent, an->name,
+                                an->value))
+                            vrc = 1;
+                        if (ex->copy_preserve && ex->types && an->owner) {
+                            const char* ac = strchr(an->name, ':');
+                            const char* al = ac ? ac + 1 : an->name;
+                            const char* at = xslt_type_map_lookup_attr(
+                                ex->types, an->owner, al);
+                            if (at)
+                                xslt_type_map_set_attr(
+                                    ex->types, ex->pending_parent, al, at);
+                        }
+                    }
                 } else if (cty == LEPTRIS_NODE_NAMESPACE) {
                     /* §7.5/§12.1: copying a namespace node adds the
                      * declaration onto the pending parent element
@@ -2807,8 +3016,9 @@ static int op_copy_of(XsltExec* ex, const XsltInstr* in,
         char* sv = leptris_xpath_result_string(r);
         if (sv) { out_append_text(ex, ex->pending_parent, sv); free(sv); }
     }
+    ex->copy_preserve = saved_preserve;
     leptris_xpath_result_free(r);
-    return 0;
+    return vrc;
 }
 
 static int op_copy(XsltExec* ex, const XsltInstr* in, LeptrisElement node) {
@@ -2893,7 +3103,12 @@ static int op_copy(XsltExec* ex, const XsltInstr* in, LeptrisElement node) {
         }
     }
     if (!leptris_element_get_name(node)) return 0;
+    /* #2685 S3: xsl:copy keeps the source element's schema-type
+     * annotation unless validation="strip". */
+    int saved_preserve = ex->copy_preserve;
+    ex->copy_preserve = in->validation != XSLT_VALID_STRIP;
     LeptrisElement e = out_copy_elem(ex, ex->pending_parent, node);
+    ex->copy_preserve = saved_preserve;
     if (!e) return -1;
     /* §7.5: copying an element copies its namespace nodes too —
      * the in-scope declarations travel with the copy (bug-122/124:
@@ -2939,15 +3154,18 @@ static int op_copy(XsltExec* ex, const XsltInstr* in, LeptrisElement node) {
         ex->last_append_parent = saved;
         ex->last_append_child = (LeptrisNodeRef)e;
     }
+    /* #2685 S3: validation / type on xsl:copy. */
+    if (rc == 0 && xslt_apply_result_validation(ex, in, e)) return 1;
     return rc;
 }
 
 static int copy_node_deep(XsltExec* ex, LeptrisElement node,
-                          LeptrisElement parent) {
+                          LeptrisElement parent, LeptrisElement* out_e) {
     const char* name = leptris_element_get_name(node);
     if (!name) return -1;
     LeptrisElement e = out_copy_elem(ex, parent, node);
     if (!e) return -1;
+    if (out_e) *out_e = e;
     /* Namespace fidelity (§7.5 + Names Rec): copy the element's
      * in-scope DECLARATIONS verbatim — a copy of <foo xmlns="u">
      * keeps xmlns="u" — and when the copy lands under a parent with
@@ -2989,7 +3207,17 @@ static int copy_node_deep(XsltExec* ex, LeptrisElement node,
     for (size_t i = 0; i < na; i++) {
         const char* an = leptris_element_attribute_name_at(node, i);
         const char* av = leptris_element_attribute_value_at(node, i);
-        if (an && av) leptris_element_set_attribute(e, an, av);
+        if (an && av) {
+            leptris_element_set_attribute(e, an, av);
+            /* #2685 S4: preserve the attribute's schema type. */
+            if (ex->copy_preserve && ex->types) {
+                const char* ac = strchr(an, ':');
+                const char* al = ac ? ac + 1 : an;
+                const char* at = xslt_type_map_lookup_attr(ex->types, node,
+                                                           al);
+                if (at) xslt_type_map_set_attr(ex->types, e, al, at);
+            }
+        }
     }
     /* §11.3 verbatim deep copy: every child kind in document order —
      * text/CDATA/comment/PI/element — not the concatenated
@@ -3000,7 +3228,7 @@ static int copy_node_deep(XsltExec* ex, LeptrisElement node,
          c; c = leptris_node_next_sibling(c)) {
         int ty = leptris_node_get_type(c);
         if (ty == LEPTRIS_NODE_TYPE_ELEMENT) {
-            copy_node_deep(ex, (LeptrisElement)c, e);
+            copy_node_deep(ex, (LeptrisElement)c, e, NULL);
         } else if (ty == LEPTRIS_NODE_TYPE_CDATA) {
             /* #1285 slice 4b: text and CDATA structs no longer
              * share `content`'s offset — use the CDATA accessor on
@@ -3421,7 +3649,7 @@ static int pattern_matches_nodekind(const XsltPattern* p,
 /* §5.2: every node kind matches through the FULL pattern ladder —
  * position predicates included. The old kind-only shortcut made
  * match="text()[2]" fire for every text node (libxslt bug-182). */
-static const XsltTemplate* xslt_select_template(
+const XsltTemplate* xslt_select_template(
         XsltExec* ex, LeptrisElement node, const char* mode,
         int min_rank) {
     const XsltTemplate* best = NULL;
@@ -3757,6 +3985,394 @@ static int xslt_invoke_template(XsltExec* ex, const XsltTemplate* t,
     return rc;
 }
 
+/* ============================================================
+ * XSLT 2.0 §10.3 xsl:function — stylesheet-defined functions (#2703)
+ *
+ * Call path: evaluate_function_call_impl resolves (namespace URI,
+ * local name, arity) through xslt_host_function_lookup, which consults
+ * the sheet's xsl_funcs before the host extension registry; the
+ * handler (xslt_xslfn_thunk, xslt_functions.c) evaluates the arguments
+ * in the CALLER's context and calls xslt_call_xsl_function below. The
+ * body runs on globals + its parameters — never the caller's local
+ * frames — with the focus ABSENT (§10.3): context item, position() and
+ * last() are undefined in the body.
+ * ============================================================ */
+
+/* Append one evaluation result's items to the function-result sequence
+ * under construction: nodes stay nodes (document nodes borrowed;
+ * synthetic text carriers copied), atomic scalars ride their typed
+ * \x03-marked carriers. Returns 1 ok, 0 out of memory. */
+static int xslfn_seq_append(XPathNodeSet* out,
+                            struct leptris_xpath_result* r) {
+    if (!r) return 0;
+    if (r->type == XPATH_RESULT_NODESET && r->value.nodeset_value) {
+        XPathNodeSet* ns = r->value.nodeset_value;
+        for (size_t i = 0; i < ns->count; i++) {
+            void* nd = ns->nodes[i];
+            if (!nd) continue;
+            int ty = (int)XPATH_NODE_TYPE(nd);
+            if (ty == (int)LEPTRIS_NODE_TEXT) {
+                /* synthetic carrier: copy the RAW content so a typed
+                 * mark ("\x03N5") survives the copy */
+                const char* c = ((XPathTextNode*)nd)->content;
+                XPathTextNode* tn = xpath_synth_text(c ? c : "",
+                                                     c ? strlen(c) : 0);
+                if (!tn) return 0;
+                xpath_nodeset_add(out, tn);
+            } else if (ty == (int)LEPTRIS_NODE_TYPE_TEXT ||
+                       ty == (int)LEPTRIS_NODE_TYPE_CDATA) {
+                char* t = get_node_text(nd);
+                XPathTextNode* tn = xpath_synth_text(t ? t : "",
+                                                     t ? strlen(t) : 0);
+                free(t);
+                if (!tn) return 0;
+                xpath_nodeset_add(out, tn);
+            } else {
+                xpath_nodeset_add(out, nd);
+            }
+        }
+        return 1;
+    }
+    XPathTextNode* tn = xpath_atomic_carrier(NULL, r);
+    if (!tn) {
+        char* s = leptris_xpath_result_string(r);
+        tn = xpath_synth_text(s ? s : "", s ? strlen(s) : 0);
+        free(s);
+        if (!tn) return 0;
+    }
+    xpath_nodeset_add(out, tn);
+    return 1;
+}
+
+static int xslfn_seq_append_string(XPathNodeSet* out, const char* s) {
+    XPathTextNode* tn = xpath_synth_text(s ? s : "", s ? strlen(s) : 0);
+    if (!tn) return 0;
+    xpath_nodeset_add(out, tn);
+    return 1;
+}
+
+/* Evaluate a compiled expression in a function body: `node` is the
+ * for-each item focus when set; NULL = absent focus (§10.3). */
+static struct leptris_xpath_result* xslfn_eval_c(XsltExec* ex,
+        LeptrisXPathCompiled c, LeptrisXPathNsSet ns, LeptrisElement node) {
+    if (!c) return NULL;
+    LeptrisXPathNsSet saved_ns = ex->current_ns;
+    if (ns) ex->current_ns = ns;
+    struct leptris_xpath_result* r = node
+        ? xslt_eval(ex, c, node)
+        : xslt_eval_absent_focus(ex, c);
+    ex->current_ns = saved_ns;
+    return r;
+}
+
+static int xslfn_eval_seq_body(XsltExec* ex, const XsltInstr* body,
+                               LeptrisElement node, XPathNodeSet* out);
+
+/* 1 when every instruction in the body is value-producing (so the
+ * sequence collector can evaluate it), 0 when the body builds result
+ * nodes (falls back to the RTF capture used by xsl:variable content). */
+static int xslfn_body_value_only(const XsltInstr* body) {
+    for (const XsltInstr* in = body; in; in = in->next) {
+        if (in->kind == XSLT_INSTR_VARIABLE && in->is_param) continue;
+        switch (in->kind) {
+        case XSLT_INSTR_SEQUENCE:
+        case XSLT_INSTR_VALUE_OF:
+        case XSLT_INSTR_TEXT:
+        case XSLT_INSTR_IF:
+        case XSLT_INSTR_CHOOSE:
+        case XSLT_INSTR_WHEN:
+        case XSLT_INSTR_OTHERWISE:
+        case XSLT_INSTR_VARIABLE:
+        case XSLT_INSTR_FOR_EACH:
+            if (in->child && !xslfn_body_value_only(in->child)) return 0;
+            break;
+        default:
+            return 0;
+        }
+    }
+    return 1;
+}
+
+/* Evaluate a value-only sequence-constructor body (§10.3), appending
+ * the produced items to `out`. Returns 0 ok, -1 on evaluation error
+ * (ex->eval_error + ex->error already set). */
+static int xslfn_eval_seq_body(XsltExec* ex, const XsltInstr* body,
+                               LeptrisElement node, XPathNodeSet* out) {
+    XsltVar* mark = ex->vars;
+    int rc = 0;
+    for (const XsltInstr* in = body; in && rc == 0; in = in->next) {
+        if (in->kind == XSLT_INSTR_VARIABLE && in->is_param) continue;
+        switch (in->kind) {
+        case XSLT_INSTR_VARIABLE: {
+            struct leptris_xpath_result* v = NULL;
+            if (in->select) {
+                v = xslfn_eval_c(ex, in->select, in->ns, node);
+                if (!v) { rc = -1; break; }
+            } else if (in->child) {
+                v = xslt_capture_content(ex, in->child, node);
+            }
+            if (in->name) xslt_push_var(ex, in->name, v);
+            else if (v) leptris_xpath_result_free(v);
+            break;
+        }
+        case XSLT_INSTR_SEQUENCE: {
+            if (!in->select) break;
+            struct leptris_xpath_result* r =
+                xslfn_eval_c(ex, in->select, in->ns, node);
+            if (!r) { rc = -1; break; }
+            if (!xslfn_seq_append(out, r)) rc = -1;
+            leptris_xpath_result_free(r);
+            break;
+        }
+        case XSLT_INSTR_VALUE_OF: {
+            char* s = NULL;
+            if (in->select) {
+                struct leptris_xpath_result* r =
+                    xslfn_eval_c(ex, in->select, in->ns, node);
+                if (!r) { rc = -1; break; }
+                s = leptris_xpath_result_string(r);
+                leptris_xpath_result_free(r);
+            } else if (in->child) {
+                s = xslt_capture_children_text(ex, in->child, node);
+            }
+            if (!xslfn_seq_append_string(out, s ? s : "")) rc = -1;
+            free(s);
+            break;
+        }
+        case XSLT_INSTR_TEXT:
+            if (!xslfn_seq_append_string(out, in->text ? in->text : ""))
+                rc = -1;
+            break;
+        case XSLT_INSTR_IF: {
+            if (!in->test) break;
+            struct leptris_xpath_result* r =
+                xslfn_eval_c(ex, in->test, in->ns, node);
+            if (!r) { rc = -1; break; }
+            int b = xpath_to_boolean(r);
+            leptris_xpath_result_free(r);
+            if (b) rc = xslfn_eval_seq_body(ex, in->child, node, out);
+            break;
+        }
+        case XSLT_INSTR_CHOOSE: {
+            int done = 0;
+            for (const XsltInstr* arm = in->child; arm && !done;
+                 arm = arm->next) {
+                if (arm->kind == XSLT_INSTR_WHEN && arm->test) {
+                    struct leptris_xpath_result* r =
+                        xslfn_eval_c(ex, arm->test, arm->ns, node);
+                    if (!r) { rc = -1; done = 1; break; }
+                    int b = xpath_to_boolean(r);
+                    leptris_xpath_result_free(r);
+                    if (b) {
+                        rc = xslfn_eval_seq_body(ex, arm->child, node, out);
+                        done = 1;
+                    }
+                } else if (arm->kind == XSLT_INSTR_OTHERWISE) {
+                    rc = xslfn_eval_seq_body(ex, arm->child, node, out);
+                    done = 1;
+                }
+            }
+            break;
+        }
+        case XSLT_INSTR_FOR_EACH: {
+            if (!in->select) break;
+            struct leptris_xpath_result* r =
+                xslfn_eval_c(ex, in->select, in->ns, node);
+            if (!r) { rc = -1; break; }
+            size_t saved_pos = ex->current_pos;
+            size_t saved_size = ex->current_size;
+            if (r->type == XPATH_RESULT_NODESET && r->value.nodeset_value) {
+                size_t n = r->value.nodeset_value->count;
+                ex->current_size = n;
+                for (size_t i = 0; i < n && rc == 0; i++) {
+                    LeptrisElement item = (LeptrisElement)
+                        leptris_xpath_result_get_node(r, i);
+                    ex->current_pos = i + 1;
+                    rc = xslfn_eval_seq_body(ex, in->child,
+                                             item ? item : node, out);
+                }
+            } else {
+                /* An atomic select yields a single-item sequence: the
+                 * body runs with that item as its focus. */
+                XPathNodeSet* one = xpath_nodeset_new();
+                if (one) {
+                    one->owns_synthetic_text = 1;
+                    XPathTextNode* tn = xpath_atomic_carrier(NULL, r);
+                    if (tn) xpath_nodeset_add(one, tn);
+                    size_t n = one->count;
+                    ex->current_size = n;
+                    for (size_t i = 0; i < n && rc == 0; i++) {
+                        ex->current_pos = i + 1;
+                        rc = xslfn_eval_seq_body(
+                            ex, in->child, (LeptrisElement)one->nodes[i],
+                            out);
+                    }
+                    xpath_nodeset_free(one);
+                } else {
+                    rc = -1;
+                }
+            }
+            ex->current_pos = saved_pos;
+            ex->current_size = saved_size;
+            leptris_xpath_result_free(r);
+            break;
+        }
+        case XSLT_INSTR_WHEN:
+        case XSLT_INSTR_OTHERWISE:
+            break;   /* consumed by CHOOSE */
+        default:
+            break;
+        }
+    }
+    xslt_pop_vars_to(ex, mark);
+    return rc;
+}
+
+struct leptris_xpath_result* xslt_call_xsl_function(
+        XsltExec* ex, const XsltXslFunc* fn,
+        struct leptris_xpath_result* const* argv, size_t argc) {
+    if (!ex || !fn) return NULL;
+    /* Recursion fence (§10.3 recursion): a runaway function fails
+     * cleanly with XPDY0130 instead of dying on the C stack. 100 sits
+     * below the template-recursion fence's headroom (each nested call
+     * here carries a full XPath evaluation frame, so the same depth as
+     * the template fence is conservative under ASan). */
+    if (ex->fn_depth >= 100) {
+        ex->eval_error = 1;
+        snprintf(ex->error, sizeof(ex->error),
+                 "XPDY0130: function %s#%zu recursion exceeded 100 calls",
+                 fn->qname ? fn->qname : "(unnamed)", fn->param_count);
+        return NULL;
+    }
+    ex->fn_depth++;
+    XsltVar* caller = ex->vars;
+    LeptrisElement saved_cur = ex->current_node;
+    size_t saved_pos = ex->current_pos;
+    size_t saved_size = ex->current_size;
+    XsltVar* mark = ex->global_vars;
+    ex->vars = mark;
+    ex->vars_dirty = 1;   /* direct chain swap — mirror stale */
+    /* §10.3: the focus is absent inside the body. */
+    ex->current_node = NULL;
+    ex->current_pos = 1;
+    ex->current_size = 1;
+
+    /* Bind the parameters (leading is_param VARIABLEs) in order. */
+    size_t ai = 0;
+    int bad_arg = 0;
+    for (const XsltInstr* p = fn->body; p; p = p->next) {
+        if (p->kind != XSLT_INSTR_VARIABLE || !p->is_param) break;
+        struct leptris_xpath_result* v = NULL;
+        if (ai < argc && argv && argv[ai]) {
+            v = tunnel_result_copy(argv[ai]);
+            /* Parameter type declaration (@as): best-effort check. */
+            if (v && p->type_name &&
+                !xpath_result_matches_sequence_type(v, p->type_name)) {
+                ex->eval_error = 1;
+                bad_arg = 1;
+                snprintf(ex->error, sizeof(ex->error),
+                         "XPTY0004: argument $%s of function %s does not "
+                         "match the declared type %s",
+                         p->name ? p->name : "(unnamed)",
+                         fn->qname ? fn->qname : "(unnamed)",
+                         p->type_name);
+                leptris_xpath_result_free(v);
+                v = NULL;
+            }
+        } else if (p->select) {
+            v = xslfn_eval_c(ex, p->select, p->ns, NULL);
+        } else if (p->child) {
+            v = xslt_eval_constructor(ex, p->child, NULL);
+        } else {
+            /* An omitted parameter with no default value (§10.3). */
+            ex->eval_error = 1;
+            bad_arg = 1;
+            snprintf(ex->error, sizeof(ex->error),
+                     "XTTE0790: not enough arguments for function %s: "
+                     "parameter $%s has no default value",
+                     fn->qname ? fn->qname : "(unnamed)",
+                     p->name ? p->name : "(unnamed)");
+        }
+        ai++;
+        if (p->name) xslt_push_var(ex, p->name, v);
+        else if (v) leptris_xpath_result_free(v);
+        if (bad_arg) break;
+    }
+
+    struct leptris_xpath_result* result = NULL;
+    if (!bad_arg && !ex->eval_error) {
+        /* The body: a value-only sequence constructor yields a
+         * sequence; a node-constructing body (literal result
+         * elements, xsl:element, call-template, ...) is captured as
+         * an RTF like xsl:variable content. */
+        const XsltInstr* content = fn->body;
+        while (content && content->kind == XSLT_INSTR_VARIABLE &&
+               content->is_param)
+            content = content->next;
+        if (!content) {
+            result = xpath_result_new(XPATH_RESULT_NODESET);
+            if (result) {
+                result->value.nodeset_value = xpath_nodeset_new();
+                if (result->value.nodeset_value) {
+                    result->value.nodeset_value->is_sequence = 1;
+                    result->value.nodeset_value->owns_synthetic_text = 1;
+                } else {
+                    leptris_xpath_result_free(result);
+                    result = NULL;
+                }
+            }
+        } else if (xslfn_body_value_only(content)) {
+            result = xpath_result_new(XPATH_RESULT_NODESET);
+            if (result) {
+                result->value.nodeset_value = xpath_nodeset_new();
+                if (!result->value.nodeset_value) {
+                    leptris_xpath_result_free(result);
+                    result = NULL;
+                } else {
+                    XPathNodeSet* out = result->value.nodeset_value;
+                    out->is_sequence = 1;
+                    out->owns_synthetic_text = 1;
+                    if (xslfn_eval_seq_body(ex, content, NULL, out) != 0) {
+                        leptris_xpath_result_free(result);
+                        result = NULL;
+                    }
+                }
+            }
+        } else {
+            result = xslt_capture_content(ex, content, NULL);
+        }
+    } else if (ex->eval_error) {
+        bad_arg = 1;
+    }
+
+    xslt_pop_vars_to(ex, mark);
+    ex->vars = caller;
+    ex->vars_dirty = 1;   /* direct chain restore — mirror stale */
+    /* Re-sync the shared scratch varset to the CALLER's frames: an
+     * outer evaluation in flight keeps using ex->varset through its
+     * XPathContext, and the inner body's push/pop just removed the
+     * caller's bindings from it (a recursive call's $n vanished from
+     * the outer expression otherwise). */
+    xslt_varset_sync(ex);
+    ex->current_node = saved_cur;
+    ex->current_pos = saved_pos;
+    ex->current_size = saved_size;
+    ex->fn_depth--;
+
+    /* Return type declaration (@as): XTTE0780 on mismatch. */
+    if (result && !bad_arg && fn->as_type &&
+        !xpath_result_matches_sequence_type(result, fn->as_type)) {
+        ex->eval_error = 1;
+        snprintf(ex->error, sizeof(ex->error),
+                 "XTTE0780: function %s: the result does not match the "
+                 "declared return type %s",
+                 fn->qname ? fn->qname : "(unnamed)", fn->as_type);
+        leptris_xpath_result_free(result);
+        result = NULL;
+    }
+    return result;
+}
+
 /* §5.6 xsl:apply-imports: select the best matching rule from the
  * stylesheets IMPORTED by (i.e. lower precedence than) the one
  * containing the currently executing rule. */
@@ -3798,7 +4414,12 @@ static int builtin_no_match(XsltExec* ex, const char* mode,
         LEPTRIS_NODE_TYPE_ELEMENT)
         return -1;
     if (v == 2) {                          /* deep-copy: verbatim */
-        copy_node_deep(ex, node, ex->pending_parent);
+        /* #2685 S3: the deep-copy built-in template keeps source
+         * schema-type annotations (preserve semantics). */
+        int saved_preserve = ex->copy_preserve;
+        ex->copy_preserve = 1;
+        copy_node_deep(ex, node, ex->pending_parent, NULL);
+        ex->copy_preserve = saved_preserve;
         return 0;
     }
     /* shallow-copy: copy the element, dispatch attributes (they
@@ -4261,6 +4882,8 @@ static int op_element(XsltExec* ex, const XsltInstr* in,
         ex->last_append_parent = saved;
         ex->last_append_child = (LeptrisNodeRef)e;
     }
+    /* #2685 S3: validation / type on xsl:element. */
+    if (rc == 0 && xslt_apply_result_validation(ex, in, e)) return 1;
     return rc;
 }
 
@@ -4324,14 +4947,19 @@ static int op_attribute(XsltExec* ex, const XsltInstr* in,
         }
     }
     char* acc = xslt_capture_children_text(ex, in->child, node);
-    if (final_nm && acc)
+    int vrc = 0;
+    if (final_nm && acc) {
         leptris_element_set_attribute(ex->pending_parent, final_nm,
                                       acc);
+        /* #2685 S3: validation / type on xsl:attribute. */
+        vrc = xslt_apply_attribute_validation(ex, in, ex->pending_parent,
+                                              final_nm, acc);
+    }
     if (final_nm != nm) free(final_nm);
     free(ans_uri);
     free(nm);
     free(acc);
-    return 0;
+    return vrc;
 }
 
 /* Run instruction children capturing their string-value (the
@@ -5204,6 +5832,19 @@ static void register_ops(void) {
     LEPTRIS_MUTEX_UNLOCK(&g_ops_mutex);
 }
 
+/* ---- xslt_stream.c hooks (#2684): share the result-side stream
+ * emitters, the AVT evaluator and the template selector with the
+ * streamed walker. ---- */
+char* xslt_eval_avt(XsltExec* ex, const char* tmpl, LeptrisElement node) {
+    return eval_avt(ex, tmpl, node);
+}
+void xslt_stream_emit_text(struct SerializeBuffer* b, const char* t) {
+    stream_emit_text(b, t);
+}
+void xslt_stream_emit_attr_value(struct SerializeBuffer* b, const char* t) {
+    stream_emit_attr_value(b, t);
+}
+
 /* ---- Public transform ---- */
 
 void xslt_exec_free(XsltExec* ex) {
@@ -5302,13 +5943,35 @@ static XsltExec* transform_doc_ex(const XsltStylesheet* sheet,
 
     strip_source_whitespace(ex);
 
-    /* #2685: schema-aware processing — validate the source against
-     * the imported schema and record element-type annotations for
-     * typed atomization (fn:data / instance of). Annotations live on
-     * the exec; untyped nodes stay untyped when validation misses. */
+    /* #2685: schema-aware processing — honour xsl:mode/@typed:
+     * typed="no" leaves the source untyped even with imported schemas;
+     * typed="strict" fails the transform when the source is not valid;
+     * yes/lax/unspecified validate the source and record element-type
+     * annotations for typed atomization (fn:data / instance of).
+     * Annotations live on the exec; untyped nodes stay untyped when
+     * validation misses. */
     if (sheet->schemas) {
-        ex->types = xslt_type_map_new();
-        if (ex->types) xslt_annotate_source(sheet, source, ex->types);
+        int typed_mode = xslt_sheet_typed_mode(sheet);
+        if (typed_mode > 0) {
+            ex->types = xslt_type_map_new();
+            if (ex->types) {
+                int ar = xslt_annotate_source(sheet, source, ex->types);
+                if (typed_mode == 2 && ar != 1) {
+                    ex->eval_error = 1;
+                    snprintf(ex->error, sizeof(ex->error),
+                             "XTTE0590: source document is not valid "
+                             "against the imported schema "
+                             "(xsl:mode typed='strict')");
+                    char ebuf[sizeof(ex->error)];
+                    memcpy(ebuf, ex->error, sizeof(ebuf));
+                    src_doc->xslt_state = saved_xslt_state;
+                    leptris_xpath_invalidate_fn_registry(src_doc);
+                    xslt_exec_free(ex);
+                    leptris_set_error(LEPTRIS_ERROR_XPATH, ebuf);
+                    return NULL;
+                }
+            }
+        }
     }
 
     /* Globals — each with its DECLARING element's namespace

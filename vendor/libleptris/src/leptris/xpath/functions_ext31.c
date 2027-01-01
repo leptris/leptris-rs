@@ -4558,6 +4558,21 @@ static void map_entries_decode(MapEntries* e, const char* p) {
     }
 }
 
+/* Content pointer of a SYNTHETIC XPath text node (node type
+ * LEPTRIS_NODE_TEXT, value 8), or NULL for every other node kind.
+ * A nodeset member can be a REAL DOM node (element/comment/PI/text/
+ * attribute) or a synthetic attribute/namespace node whose struct
+ * layout is NOT an XPathTextNode: casting it blind and reading
+ * ->content yields a garbage pointer and segfaults (the
+ * serialize(comment {" hi "}, map {"method": "json"}) crash). Every
+ * aggregate-carrier reader classifies with the shared node-type tag
+ * first. */
+static const char* xpath_synth_content(void* nd) {
+    if (!nd || (int)XPATH_NODE_TYPE(nd) != (int)LEPTRIS_NODE_TEXT)
+        return NULL;
+    return ((XPathTextNode*)nd)->content;
+}
+
 /* Evaluate argument i into entries: a single map node, or a
  * sequence of map nodes (map:merge input). */
 static void map_entries_arg(XPathContext* ctx, XPathASTNode** args,
@@ -4566,11 +4581,10 @@ static void map_entries_arg(XPathContext* ctx, XPathASTNode** args,
     if (!r) return;
     if (r->type == XPATH_RESULT_NODESET && r->value.nodeset_value) {
         for (size_t i = 0; i < r->value.nodeset_value->count; i++) {
-            XPathTextNode* tn =
-                (XPathTextNode*)r->value.nodeset_value->nodes[i];
-            if (tn && tn->content &&
-                xpath_carrier_is_agg(tn->content))
-                map_entries_decode(e, tn->content + 4);
+            const char* c = xpath_synth_content(
+                r->value.nodeset_value->nodes[i]);
+            if (c && xpath_carrier_is_agg(c))
+                map_entries_decode(e, c + 4);
         }
     }
     leptris_xpath_result_free(r);
@@ -4975,11 +4989,10 @@ static struct leptris_xpath_result* fn_map_get(XPathContext* ctx,
     if (r) {
         if (r->type == XPATH_RESULT_NODESET && r->value.nodeset_value &&
             r->value.nodeset_value->count > 0) {
-            XPathTextNode* tn =
-                (XPathTextNode*)r->value.nodeset_value->nodes[0];
-            if (tn && tn->content &&
-                xpath_carrier_is_agg(tn->content)) {
-                const char* p = tn->content + 4;
+            const char* content = xpath_synth_content(
+                r->value.nodeset_value->nodes[0]);
+            if (content && xpath_carrier_is_agg(content)) {
+                const char* p = content + 4;
                 while (*p == '\x02') {
                     const char* ke = strchr(p + 1, '\x01');
                     if (!ke) break;
@@ -5053,10 +5066,11 @@ static struct leptris_xpath_result* fn_map_size(XPathContext* ctx,
     int is_agg = 0;
     if (r && r->type == XPATH_RESULT_NODESET && r->value.nodeset_value &&
         r->value.nodeset_value->count > 0) {
-        XPathTextNode* tn = (XPathTextNode*)r->value.nodeset_value->nodes[0];
-        if (tn && tn->content && xpath_carrier_is_agg(tn->content)) {
+        const char* content =
+            xpath_synth_content(r->value.nodeset_value->nodes[0]);
+        if (content && xpath_carrier_is_agg(content)) {
             is_agg = 1;
-            const char* p = tn->content + 4;
+            const char* p = content + 4;
             while (*p == '\x02') {
                 count++;
                 p++;
@@ -5093,9 +5107,10 @@ static struct leptris_xpath_result* fn_map_keys(XPathContext* ctx,
     struct leptris_xpath_result* r = xpath_evaluate(ctx, args[0]);
     if (r && r->type == XPATH_RESULT_NODESET && r->value.nodeset_value &&
         r->value.nodeset_value->count > 0) {
-        XPathTextNode* tn = (XPathTextNode*)r->value.nodeset_value->nodes[0];
-        if (tn && tn->content && strncmp(tn->content, "\x03MAP", 4) == 0) {
-            const char* p = tn->content + 4;
+        const char* content =
+            xpath_synth_content(r->value.nodeset_value->nodes[0]);
+        if (content && strncmp(content, "\x03MAP", 4) == 0) {
+            const char* p = content + 4;
             while (*p == '\x02') {
                 const char* ke = strchr(p + 1, '\x01');
                 if (!ke) break;
@@ -5120,10 +5135,10 @@ static struct leptris_xpath_result* fn_map_contains(XPathContext* ctx,
     struct leptris_xpath_result* r = xpath_evaluate(ctx, args[0]);
     if (r && r->type == XPATH_RESULT_NODESET && r->value.nodeset_value &&
         r->value.nodeset_value->count > 0 && key) {
-        XPathTextNode* tn =
-            (XPathTextNode*)r->value.nodeset_value->nodes[0];
-        if (tn && tn->content && strncmp(tn->content, "\x03MAP", 4) == 0) {
-            const char* p = tn->content + 4;
+        const char* content =
+            xpath_synth_content(r->value.nodeset_value->nodes[0]);
+        if (content && strncmp(content, "\x03MAP", 4) == 0) {
+            const char* p = content + 4;
             size_t kl = strlen(key);
             while (*p == '\x02') {
                 const char* ke = strchr(p + 1, '\x01');
@@ -5374,11 +5389,10 @@ char* xpath_map_lookup_result(struct leptris_xpath_result* r,
     char* val = NULL;
     if (r && r->type == XPATH_RESULT_NODESET && r->value.nodeset_value &&
         r->value.nodeset_value->count > 0) {
-        XPathTextNode* tn =
-            (XPathTextNode*)r->value.nodeset_value->nodes[0];
-        if (tn && tn->content &&
-            xpath_carrier_is_agg(tn->content)) {
-            const char* p = tn->content + 4;
+        const char* content =
+            xpath_synth_content(r->value.nodeset_value->nodes[0]);
+        if (content && xpath_carrier_is_agg(content)) {
+            const char* p = content + 4;
             while (*p == '\x02') {
                 const char* ke = strchr(p + 1, '\x01');
                 if (!ke) break;
@@ -5769,12 +5783,11 @@ static struct leptris_xpath_result* fn_json_to_xml(
     } else if (root->type == XPATH_RESULT_NODESET &&
                root->value.nodeset_value &&
                root->value.nodeset_value->count > 0) {
-        XPathTextNode* tn =
-            (XPathTextNode*)root->value.nodeset_value->nodes[0];
+        const char* content =
+            xpath_synth_content(root->value.nodeset_value->nodes[0]);
         MapEntries e = {0};
-        if (tn && tn->content &&
-            strncmp(tn->content, "\x03MAP", 4) == 0)
-            map_entries_decode(&e, tn->content + 4);
+        if (content && strncmp(content, "\x03MAP", 4) == 0)
+            map_entries_decode(&e, content + 4);
         xml_add(&xml, &len, &cap,
                 "<map xmlns=\"http://www.w3.org/2005/xpath-functions\">");
         for (size_t i = 0; i < e.n; i++) {
@@ -5896,37 +5909,259 @@ static struct leptris_xpath_result* fn_xml_to_json(
     return out;
 }
 
-/* fn:serialize (08 final): method json over the shared map
- * representation — keys double-quoted, values escaped when their
- * lexical form is not number/boolean/null. Other methods are v1
- * string() of the item (the XML method is document-level). */
+/* fn:serialize (08 final / F&O 3.1 §14.3.3 JSON output method):
+ * recursive JSON serialization over the shared aggregate
+ * representation:
+ *   map carrier   "\x03MAP" + entries            -> {"key":value,...}
+ *   array carrier "\x03LST" + positional entries -> [value,...]
+ *   sequence value "\x05"-framed items           -> null (empty), the
+ *                                                   item (one), SERE0023
+ *                                                   (more than one)
+ *   atomic lexical                               -> number/boolean/null
+ *                                                   literal or JSON string
+ *   node                                         -> JSON string holding
+ *                                                   the node's XML
+ *                                                   serialization
+ *                                                   (json-node-output-method
+ *                                                   default "xml")
+ * Other output methods keep v1 string() of the item. */
+static int json_reserve(char** buf, size_t* len, size_t* cap, size_t need) {
+    if (*len + need + 1 <= *cap) return 1;
+    size_t nc = *cap ? *cap : 64;
+    while (nc < *len + need + 1) nc *= 2;
+    char* nb = (char*)realloc(*buf, nc);
+    if (!nb) return 0;
+    *buf = nb;
+    *cap = nc;
+    return 1;
+}
+
+static void json_ch(char** buf, size_t* len, size_t* cap, char c) {
+    if (!json_reserve(buf, len, cap, 1)) return;
+    (*buf)[(*len)++] = c;
+    (*buf)[*len] = '\0';
+}
+
+static void json_raw(char** buf, size_t* len, size_t* cap, const char* s) {
+    size_t n = strlen(s);
+    if (!json_reserve(buf, len, cap, n)) return;
+    memcpy(*buf + *len, s, n);
+    *len += n;
+    (*buf)[*len] = '\0';
+}
+
+/* JSON string escaping (RFC 8259; solidus escaped as \/ like the
+ * reference serializers' default) — writes INTO the buffer without
+ * the surrounding quotes. */
 static void json_out(char** buf, size_t* len, size_t* cap,
                      const char* s) {
     for (const char* p = s ? s : ""; *p; p++) {
         const char* rep = NULL;
-        if ((unsigned char)*p == '"') rep = "\\\"";
-        else if (*p == '\\') rep = "\\\\";
-        else if (*p == '\n') rep = "\\n";
-        else if (*p == '\t') rep = "\\t";
-        else if (*p == '\r') rep = "\\r";
-        size_t need = rep ? strlen(rep) : 1;
-        while (*len + need + 1 > *cap) {
-            *cap *= 2;
-            char* nb = (char*)realloc(*buf, *cap);
-            if (!nb) return;
-            *buf = nb;
+        char unibuf[8];
+        unsigned char uc = (unsigned char)*p;
+        if (uc == '"') rep = "\\\"";
+        else if (uc == '\\') rep = "\\\\";
+        else if (uc == '/') rep = "\\/";
+        else if (uc == '\n') rep = "\\n";
+        else if (uc == '\t') rep = "\\t";
+        else if (uc == '\r') rep = "\\r";
+        else if (uc == '\b') rep = "\\b";
+        else if (uc == '\f') rep = "\\f";
+        else if (uc < 0x20) {
+            snprintf(unibuf, sizeof(unibuf), "\\u%04x", (unsigned)uc);
+            rep = unibuf;
         }
-        if (rep) { memcpy(*buf + *len, rep, need); *len += need; }
-        else (*buf)[(*len)++] = *p;
+        if (rep) {
+            size_t need = strlen(rep);
+            if (!json_reserve(buf, len, cap, need)) return;
+            memcpy(*buf + *len, rep, need);
+            *len += need;
+        } else {
+            if (!json_reserve(buf, len, cap, 1)) return;
+            (*buf)[(*len)++] = (char)uc;
+        }
     }
+    if (*buf) (*buf)[*len] = '\0';
+}
+
+static void json_quoted(char** buf, size_t* len, size_t* cap,
+                        const char* s) {
+    json_ch(buf, len, cap, '"');
+    json_out(buf, len, cap, s);
+    json_ch(buf, len, cap, '"');
+}
+
+/* XML serialization of one XPath node (json-node-output-method
+ * "xml"): elements via the DOM serializer, comment/PI markup,
+ * text/CDATA content, synthetic attribute name="value". Returns a
+ * malloc'd string. */
+static char* json_node_xml(void* nd) {
+    if (!nd) return leptris_strdup("");
+    int ty = (int)XPATH_NODE_TYPE(nd);
+    switch (ty) {
+        case LEPTRIS_NODE_TYPE_ELEMENT: {
+            char* s = leptris_element_serialize((LeptrisElement)nd, NULL);
+            return s ? s : leptris_strdup("");
+        }
+        case LEPTRIS_NODE_TYPE_TEXT: {
+            const char* t =
+                leptris_text_node_get_content((LeptrisNodeRef)nd);
+            return leptris_strdup(t ? t : "");
+        }
+        case LEPTRIS_NODE_TYPE_COMMENT: {
+            const char* c =
+                leptris_comment_node_get_content((LeptrisNodeRef)nd);
+            const char* t = c ? c : "";
+            size_t tn = strlen(t);
+            char* out = (char*)malloc(tn + 8);
+            if (!out) return NULL;
+            memcpy(out, "<!--", 4);
+            memcpy(out + 4, t, tn);
+            memcpy(out + 4 + tn, "-->", 4);
+            return out;
+        }
+        case LEPTRIS_NODE_TYPE_CDATA: {
+            const char* c =
+                leptris_cdata_node_get_content((LeptrisNodeRef)nd);
+            const char* t = c ? c : "";
+            size_t tn = strlen(t);
+            char* out = (char*)malloc(tn + 14);
+            if (!out) return NULL;
+            memcpy(out, "<![CDATA[", 9);
+            memcpy(out + 9, t, tn);
+            memcpy(out + 9 + tn, "]]>", 4);
+            return out;
+        }
+        case LEPTRIS_NODE_TYPE_PI: {
+            const char* tg =
+                leptris_pi_node_get_target((LeptrisNodeRef)nd);
+            const char* d =
+                leptris_pi_node_get_data((LeptrisNodeRef)nd);
+            const char* tgs = tg ? tg : "";
+            const char* ds = d ? d : "";
+            size_t tgl = strlen(tgs), dl = strlen(ds);
+            int sp = (dl > 0) ? 1 : 0;
+            char* out = (char*)malloc(tgl + dl + 6);
+            if (!out) return NULL;
+            memcpy(out, "<?", 2);
+            memcpy(out + 2, tgs, tgl);
+            if (sp) out[2 + tgl] = ' ';
+            memcpy(out + 2 + tgl + sp, ds, dl);
+            memcpy(out + 2 + tgl + sp + dl, "?>", 3);
+            return out;
+        }
+        case LEPTRIS_NODE_ATTRIBUTE: {
+            LeptrisAttributeNode* a = (LeptrisAttributeNode*)nd;
+            const char* nm = a->name ? a->name : "";
+            const char* vl = a->value ? a->value : "";
+            size_t nl = strlen(nm), vll = strlen(vl);
+            char* out = (char*)malloc(nl + vll + 4);
+            if (!out) return NULL;
+            memcpy(out, nm, nl);
+            out[nl] = '=';
+            out[nl + 1] = '"';
+            memcpy(out + nl + 2, vl, vll);
+            out[nl + 2 + vll] = '"';
+            out[nl + 3 + vll] = '\0';
+            return out;
+        }
+        case LEPTRIS_NODE_NAMESPACE: {
+            LeptrisNamespaceNode* ns = (LeptrisNamespaceNode*)nd;
+            return leptris_strdup(ns->uri ? ns->uri : "");
+        }
+        default:
+            return get_node_text(nd);
+    }
+}
+
+/* Serialize one stored aggregate VALUE (map entry value / array
+ * member) as JSON. A nested map/array is stored one-level escaped
+ * (byte-stuffing ESC, xpath_carrier.h) — unwrap exactly one level and
+ * recurse on the raw carrier. Returns 0 when the value is a sequence
+ * of more than one item (SERE0023 — the caller reports the error). */
+static int json_ser_value(char** buf, size_t* len, size_t* cap,
+                          const char* v, int depth);
+static int json_ser_child(char** buf, size_t* len, size_t* cap,
+                          const char* stored, int depth) {
+    if (stored && stored[0] == '\x03' &&
+        (xpath_carrier_is_map(stored) || xpath_carrier_is_array(stored))) {
+        char* raw = leptris_strdup(stored);
+        if (!raw) return 0;
+        xpath_agg_unescape_inplace(raw);
+        int ok = json_ser_value(buf, len, cap, raw, depth);
+        free(raw);
+        return ok;
+    }
+    return json_ser_value(buf, len, cap, stored, depth);
+}
+static int json_ser_value(char** buf, size_t* len, size_t* cap,
+                          const char* v, int depth) {
+    if (depth > 32) return 0;
+    v = v ? v : "";
+    if (v[0] == '\x05') {
+        char** items = NULL;
+        size_t n = 0;
+        if (xpath_map_seq_items(v, &items, &n)) {
+            int ok = 1;
+            if (n == 0) json_raw(buf, len, cap, "null");
+            else if (n == 1)
+                ok = json_ser_value(buf, len, cap, items[0], depth + 1);
+            else
+                ok = 0;
+            for (size_t i = 0; i < n; i++) free(items[i]);
+            free(items);
+            return ok;
+        }
+    }
+    if (v[0] == '\x03' &&
+        (xpath_carrier_is_map(v) || xpath_carrier_is_array(v))) {
+        MapEntries e = {0};
+        map_entries_decode(&e, v + 4);
+        int ok = 1;
+        if (xpath_carrier_is_array(v)) {
+            size_t maxi = 0;
+            for (size_t i = 0; i < e.n; i++) {
+                long k = strtol(e.k[i], NULL, 10);
+                if (k > 0 && (size_t)k > maxi) maxi = (size_t)k;
+            }
+            json_ch(buf, len, cap, '[');
+            for (size_t idx = 1; idx <= maxi && ok; idx++) {
+                char key[24];
+                snprintf(key, sizeof(key), "%zu", idx);
+                const char* val = "";
+                for (size_t i = 0; i < e.n; i++)
+                    if (strcmp(e.k[i], key) == 0) { val = e.v[i]; break; }
+                if (idx > 1) json_ch(buf, len, cap, ',');
+                ok = json_ser_child(buf, len, cap, val, depth + 1);
+            }
+            json_ch(buf, len, cap, ']');
+        } else {
+            json_ch(buf, len, cap, '{');
+            for (size_t i = 0; i < e.n && ok; i++) {
+                if (i) json_ch(buf, len, cap, ',');
+                json_quoted(buf, len, cap, e.k[i]);
+                json_ch(buf, len, cap, ':');
+                ok = json_ser_child(buf, len, cap, e.v[i], depth + 1);
+            }
+            json_ch(buf, len, cap, '}');
+        }
+        map_entries_free(&e);
+        return ok;
+    }
+    const char* ty = jtype_of(v);
+    if (strcmp(ty, "string") == 0) {
+        json_quoted(buf, len, cap, v);
+        return 1;
+    }
+    json_raw(buf, len, cap, v);
+    return 1;
 }
 
 static struct leptris_xpath_result* fn_serialize(XPathContext* ctx,
         XPathASTNode** args, size_t n) {
     struct leptris_xpath_result* item = xpath_evaluate(ctx, args[0]);
     if (!item) return NULL;
-    int json = (n >= 2);
-    char* method = NULL;
+    int json = 0;
     if (n >= 2) {
         char* key = leptris_strdup("method");
         struct leptris_xpath_result* opt =
@@ -5936,7 +6171,6 @@ static struct leptris_xpath_result* fn_serialize(XPathContext* ctx,
         if (opt) leptris_xpath_result_free(opt);
         json = m && strcmp(m, "json") == 0;
         free(m);
-        (void)method;
     }
     if (!json) {
         /* v1: non-json methods take the string value. */
@@ -5947,46 +6181,71 @@ static struct leptris_xpath_result* fn_serialize(XPathContext* ctx,
         if (out) out->value.string_value = sv ? sv : leptris_strdup("");
         return out;
     }
-    MapEntries e = {0};
-    if (item->type == XPATH_RESULT_NODESET && item->value.nodeset_value &&
-        item->value.nodeset_value->count > 0) {
-        XPathTextNode* tn =
-            (XPathTextNode*)item->value.nodeset_value->nodes[0];
-        if (tn && tn->content &&
-            strncmp(tn->content, "\x03MAP", 4) == 0)
-            map_entries_decode(&e, tn->content + 4);
+    size_t cap = 64, len = 0;
+    char* buf = (char*)malloc(cap);
+    if (!buf) { leptris_xpath_result_free(item); return NULL; }
+    buf[0] = '\0';
+    int ok = 1;
+    const char* ecode = "SERE0023";
+    const char* emsg = "serialize: JSON output expects a single item";
+    if (item->type == XPATH_RESULT_NODESET) {
+        XPathNodeSet* ns = item->value.nodeset_value;
+        size_t cnt = ns ? ns->count : 0;
+        if (cnt == 0) {
+            json_raw(&buf, &len, &cap, "null");
+        } else if (cnt > 1) {
+            ok = 0;
+        } else {
+            void* nd = ns->nodes[0];
+            const char* content = xpath_synth_content(nd);
+            if (content && xpath_carrier_is_agg(content)) {
+                ok = json_ser_value(&buf, &len, &cap, content, 0);
+            } else if (content && content[0] == '\x03' &&
+                       content[1] == 'P') {
+                void* cn = xpath_carrier_node_of(content);
+                char* xml = json_node_xml(cn ? cn : nd);
+                json_quoted(&buf, &len, &cap, xml ? xml : "");
+                free(xml);
+            } else if (content) {
+                if (content[0] == '\x05')
+                    ok = json_ser_value(&buf, &len, &cap, content, 0);
+                else {
+                    char* t = get_node_text(nd);
+                    json_quoted(&buf, &len, &cap, t ? t : "");
+                    free(t);
+                }
+            } else {
+                char* xml = json_node_xml(nd);
+                json_quoted(&buf, &len, &cap, xml ? xml : "");
+                free(xml);
+            }
+        }
+    } else if (item->type == XPATH_RESULT_STRING) {
+        json_quoted(&buf, &len, &cap, item->value.string_value);
+    } else if (item->type == XPATH_RESULT_BOOLEAN) {
+        json_raw(&buf, &len, &cap,
+                 item->value.boolean_value ? "true" : "false");
+    } else if (item->type == XPATH_RESULT_NUMBER) {
+        double d = item->value.number_value;
+        if (isnan(d) || isinf(d)) {
+            ok = 0;
+            ecode = "SERE0020";
+            emsg = "serialize: NaN/Infinity is not a JSON number";
+        } else {
+            char* t = xpath_number_to_string(d);
+            json_raw(&buf, &len, &cap, t ? t : "0");
+            free(t);
+        }
+    } else {
+        char* sv = leptris_xpath_result_string(item);
+        json_quoted(&buf, &len, &cap, sv ? sv : "");
+        free(sv);
     }
     leptris_xpath_result_free(item);
-    size_t cap = 64, len = 1;
-    char* buf = (char*)malloc(cap);
-    if (!buf) { map_entries_free(&e); return NULL; }
-    buf[0] = '{';
-    for (size_t i = 0; i < e.n; i++) {
-        if (i) {
-            while (len + 2 > cap) { cap *= 2; buf = (char*)realloc(buf, cap); }
-            buf[len++] = ',';
-        }
-        while (len + 4 > cap) { cap *= 2; buf = (char*)realloc(buf, cap); }
-        buf[len++] = '"';
-        json_out(&buf, &len, &cap, e.k[i]);
-        while (len + 4 > cap) { cap *= 2; buf = (char*)realloc(buf, cap); }
-        buf[len++] = '"';
-        buf[len++] = ':';
-        const char* ty = jtype_of(e.v[i]);
-        if (strcmp(ty, "string") == 0) {
-            while (len + 2 > cap) { cap *= 2; buf = (char*)realloc(buf, cap); }
-            buf[len++] = '"';
-            json_out(&buf, &len, &cap, e.v[i]);
-            while (len + 2 > cap) { cap *= 2; buf = (char*)realloc(buf, cap); }
-            buf[len++] = '"';
-        } else {
-            json_out(&buf, &len, &cap, e.v[i]);
-        }
+    if (!ok) {
+        free(buf);
+        return fn40_err(ctx, ecode, emsg);
     }
-    while (len + 2 > cap) { cap *= 2; buf = (char*)realloc(buf, cap); }
-    buf[len++] = '}';
-    buf[len] = '\0';
-    map_entries_free(&e);
     struct leptris_xpath_result* out =
         xpath_result_new(XPATH_RESULT_STRING);
     if (!out) { free(buf); return NULL; }
@@ -12973,6 +13232,327 @@ static struct leptris_xpath_result* fn_take_while(XPathContext* ctx,
     return out;
 }
 
+/* ---- fn:drop-while (F&O 4.0) ---- */
+
+static struct leptris_xpath_result* fn_drop_while(XPathContext* ctx,
+        XPathASTNode** args, size_t n) {
+    (void)n;
+    size_t cnt = 0;
+    char** items = collect_items_raw(ctx, args, n, 0, &cnt);
+    if (!items) return NULL;
+    char* cc = fn_item_content(ctx, args, 1);
+    if (!cc) {
+        free_items(items, cnt);
+        return fn40_err(ctx, "XPTY0004",
+                        "drop-while() requires a function item predicate");
+    }
+    int arity = fn40_item_arity(cc);
+    if (arity < 0 || arity > 2) {
+        free(cc);
+        free_items(items, cnt);
+        return fn40_err(ctx, "XPTY0004",
+                        "drop-while() predicate must take one or two arguments");
+    }
+    struct leptris_xpath_result* out = seq_new();
+    if (out) {
+        int dropping = 1;
+        for (size_t k = 0; k < cnt; k++) {
+            if (!dropping) {
+                fn40_push_raw(out, items[k]);
+                continue;
+            }
+            char posbuf[32];
+            snprintf(posbuf, sizeof(posbuf), "\x03N%zu", k + 1);
+            char* argv2[2];
+            struct leptris_xpath_result* r = NULL;
+            if (arity == 0) {
+                r = xpath_call_function_item(ctx, cc, NULL, 0);
+            } else if (arity == 1) {
+                argv2[0] = items[k];
+                r = xpath_call_function_item(ctx, cc, argv2, 1);
+            } else {
+                argv2[0] = items[k];
+                argv2[1] = posbuf;
+                r = xpath_call_function_item(ctx, cc, argv2, 2);
+            }
+            if (!r) {
+                xpath_result_free(out);
+                free(cc);
+                free_items(items, cnt);
+                return NULL;
+            }
+            int bc = fn40_bool_class(r);
+            xpath_result_free(r);
+            if (bc == -2) {
+                xpath_result_free(out);
+                free(cc);
+                free_items(items, cnt);
+                return fn40_err(ctx, "XPTY0004",
+                                "drop-while() predicate must return a boolean");
+            }
+            if (bc == 1) continue;   /* true: keep dropping */
+            dropping = 0;            /* false or empty: keep from here on */
+            fn40_push_raw(out, items[k]);
+        }
+    }
+    free(cc);
+    free_items(items, cnt);
+    return out;
+}
+
+/* ---- fn:while-do / fn:do-until (F&O 4.0) ----
+ *
+ * Iterate a value through $action while ($while-do) or until
+ * ($do-until) $predicate holds. The callbacks take one argument (the
+ * current value as a sequence) or two (value, iteration position
+ * starting at 1); the predicate result is boolean or empty (empty
+ * stops), anything else is XPTY0004. */
+
+static struct leptris_xpath_result* fn40_loop_call(XPathContext* ctx,
+        const char* cc, int arity, const char* value, size_t pos) {
+    char posbuf[32];
+    snprintf(posbuf, sizeof(posbuf), "\x03N%zu", pos);
+    char* argv[2];
+    if (arity == 0) return xpath_call_function_item(ctx, cc, NULL, 0);
+    argv[0] = (char*)value;
+    if (arity == 1) return xpath_call_function_item(ctx, cc, argv, 1);
+    argv[1] = posbuf;
+    return xpath_call_function_item(ctx, cc, argv, 2);
+}
+
+static int fn40_loop_setup(XPathContext* ctx, XPathASTNode** args,
+                           char** state_out, char** pred_out,
+                           char** act_out, int* pred_arity, int* act_arity) {
+    struct leptris_xpath_result* init = xpath_evaluate(ctx, args[0]);
+    if (!init) return 0;
+    char* state = fn_item_arg_string(init);
+    xpath_result_free(init);
+    char* pred = fn_item_content(ctx, args, 1);
+    char* act = fn_item_content(ctx, args, 2);
+    if (!state || !pred || !act) {
+        free(state);
+        free(pred);
+        free(act);
+        fn40_err(ctx, "XPTY0004", "loop requires function items");
+        return 0;
+    }
+    int par = fn40_item_arity(pred);
+    int aar = fn40_item_arity(act);
+    if (par < 0 || par > 2 || aar < 0 || aar > 2) {
+        free(state);
+        free(pred);
+        free(act);
+        fn40_err(ctx, "XPTY0004",
+                 "loop callbacks must take at most two arguments");
+        return 0;
+    }
+    *state_out = state;
+    *pred_out = pred;
+    *act_out = act;
+    *pred_arity = par;
+    *act_arity = aar;
+    return 1;
+}
+
+static struct leptris_xpath_result* fn_while_do(XPathContext* ctx,
+        XPathASTNode** args, size_t n) {
+    (void)n;
+    char* state = NULL;
+    char* pred = NULL;
+    char* act = NULL;
+    int par = 0, aar = 0;
+    if (!fn40_loop_setup(ctx, args, &state, &pred, &act, &par, &aar))
+        return NULL;
+    size_t pos = 1;
+    for (;;) {
+        struct leptris_xpath_result* pr =
+            fn40_loop_call(ctx, pred, par, state, pos);
+        if (!pr) {
+            free(state); free(pred); free(act);
+            return NULL;
+        }
+        int bc = fn40_bool_class(pr);
+        xpath_result_free(pr);
+        if (bc == -2) {
+            free(state); free(pred); free(act);
+            return fn40_err(ctx, "XPTY0004",
+                            "while-do() predicate must return a boolean");
+        }
+        if (bc != 1) break;
+        struct leptris_xpath_result* ar =
+            fn40_loop_call(ctx, act, aar, state, pos);
+        if (!ar) {
+            free(state); free(pred); free(act);
+            return NULL;
+        }
+        char* ns = fn_item_arg_string(ar);
+        xpath_result_free(ar);
+        free(state);
+        state = ns ? ns : leptris_strdup("");
+        if (!state) {
+            free(pred); free(act);
+            return NULL;
+        }
+        pos++;
+        if (pos > 1000000) {
+            free(state); free(pred); free(act);
+            return fn40_err(ctx, "XPDY0130",
+                            "while-do(): iteration limit exceeded");
+        }
+    }
+    struct leptris_xpath_result* out = fold_result_of(state);
+    free(pred);
+    free(act);
+    return out;
+}
+
+static struct leptris_xpath_result* fn_do_until(XPathContext* ctx,
+        XPathASTNode** args, size_t n) {
+    (void)n;
+    char* state = NULL;
+    char* pred = NULL;
+    char* act = NULL;
+    int par = 0, aar = 0;
+    if (!fn40_loop_setup(ctx, args, &state, &pred, &act, &par, &aar))
+        return NULL;
+    /* do-until takes (value, action, predicate): swap the setup's
+     * while-do (predicate, action) assignment. */
+    {
+        char* tmp = pred;
+        pred = act;
+        act = tmp;
+        int ti = par;
+        par = aar;
+        aar = ti;
+    }
+    size_t pos = 1;
+    for (;;) {
+        struct leptris_xpath_result* ar =
+            fn40_loop_call(ctx, act, aar, state, pos);
+        if (!ar) {
+            free(state); free(pred); free(act);
+            return NULL;
+        }
+        char* ns = fn_item_arg_string(ar);
+        xpath_result_free(ar);
+        free(state);
+        state = ns ? ns : leptris_strdup("");
+        if (!state) {
+            free(pred); free(act);
+            return NULL;
+        }
+        struct leptris_xpath_result* pr =
+            fn40_loop_call(ctx, pred, par, state, pos);
+        if (!pr) {
+            free(state); free(pred); free(act);
+            return NULL;
+        }
+        int bc = fn40_bool_class(pr);
+        xpath_result_free(pr);
+        if (bc == -2) {
+            free(state); free(pred); free(act);
+            return fn40_err(ctx, "XPTY0004",
+                            "do-until() predicate must return a boolean");
+        }
+        if (bc == 1) break;
+        pos++;
+        if (pos > 1000000) {
+            free(state); free(pred); free(act);
+            return fn40_err(ctx, "XPDY0130",
+                            "do-until(): iteration limit exceeded");
+        }
+    }
+    struct leptris_xpath_result* out = fold_result_of(state);
+    free(pred);
+    free(act);
+    return out;
+}
+
+/* ---- fn:void (F&O 4.0): discard the argument, return () ---- */
+
+static struct leptris_xpath_result* fn_void(XPathContext* ctx,
+        XPathASTNode** args, size_t n) {
+    if (n == 1) {
+        struct leptris_xpath_result* r = xpath_evaluate(ctx, args[0]);
+        if (!r) return NULL;
+        xpath_result_free(r);
+    }
+    return seq_new();
+}
+
+/* ---- fn:collation($options as map(*)) (F&O 4.0) ----
+ * Build the UCA collation URI from an options map: known UCA
+ * parameters become `key=value` pairs joined with ';'; the assembled
+ * URI is validated by the collation module (unsupported option or
+ * value is FOCH0002). */
+static struct leptris_xpath_result* fn_collation(XPathContext* ctx,
+        XPathASTNode** args, size_t n) {
+    (void)n;
+    struct leptris_xpath_result* rr = xpath_evaluate(ctx, args[0]);
+    if (!rr) return NULL;
+    const char* carrier = NULL;
+    if (rr->type == XPATH_RESULT_NODESET && rr->value.nodeset_value &&
+        rr->value.nodeset_value->count == 1) {
+        void* nd = rr->value.nodeset_value->nodes[0];
+        if (nd && (int)XPATH_NODE_TYPE(nd) == (int)LEPTRIS_NODE_TEXT) {
+            const char* c = ((XPathTextNode*)nd)->content;
+            if (c && strncmp(c, "\x03MAP", 4) == 0) carrier = c;
+        }
+    }
+    if (!carrier) {
+        xpath_result_free(rr);
+        return fn40_err(ctx, "XPTY0004", "collation() requires a map");
+    }
+    MapEntries e = {0};
+    map_entries_decode(&e, carrier + 4);
+    xpath_result_free(rr);
+    static const char* kBase = "http://www.w3.org/2013/collation/UCA";
+    size_t cap = strlen(kBase) + 64;
+    for (size_t i = 0; i < e.n; i++)
+        cap += strlen(e.k[i] ? e.k[i] : "") + strlen(e.v[i] ? e.v[i] : "") + 4;
+    char* uri = (char*)malloc(cap);
+    if (!uri) {
+        map_entries_free(&e);
+        return NULL;
+    }
+    strcpy(uri, kBase);
+    size_t len = strlen(uri);
+    for (size_t i = 0; i < e.n; i++) {
+        const char* k = e.k[i] ? e.k[i] : "";
+        const char* v = e.v[i] ? e.v[i] : "";
+        if (v[0] == '\x03' && v[1] && v[2]) v += 2;   /* strip type mark */
+        if (strchr(k, '=') || strchr(k, ';') || strchr(k, '?') ||
+            strchr(v, '=') || strchr(v, ';') || strchr(v, '&')) {
+            free(uri);
+            map_entries_free(&e);
+            return fn40_err(ctx, "FOCH0002",
+                            "collation() option contains a delimiter");
+        }
+        uri[len++] = i == 0 ? '?' : ';';
+        size_t kl = strlen(k);
+        memcpy(uri + len, k, kl);
+        len += kl;
+        uri[len++] = '=';
+        size_t vl = strlen(v);
+        memcpy(uri + len, v, vl);
+        len += vl;
+    }
+    uri[len] = '\0';
+    map_entries_free(&e);
+    leptris_collation probe;
+    if (len && leptris_collation_from_uri(uri, &probe) != 0) {
+        free(uri);
+        return fn40_err(ctx, "FOCH0002", "collation() unsupported options");
+    }
+    struct leptris_xpath_result* out = xpath_result_new(XPATH_RESULT_STRING);
+    if (!out) {
+        free(uri);
+        return NULL;
+    }
+    out->value.string_value = uri;
+    return out;
+}
+
 /* ---- fn:index-where (F&O 4.0) ---- */
 
 static struct leptris_xpath_result* fn_index_where(XPathContext* ctx,
@@ -15574,6 +16154,11 @@ void xpath_register_fn31(XPathFunctionRegistry* registry) {
     xpath_function_registry_register(registry, "replicate", fn_replicate, 2, 2);
     xpath_function_registry_register(registry, "items-at", fn_items_at, 2, 2);
     xpath_function_registry_register(registry, "take-while", fn_take_while, 2, 2);
+    xpath_function_registry_register(registry, "drop-while", fn_drop_while, 2, 2);
+    xpath_function_registry_register(registry, "while-do", fn_while_do, 3, 3);
+    xpath_function_registry_register(registry, "do-until", fn_do_until, 3, 3);
+    xpath_function_registry_register(registry, "void", fn_void, 0, 1);
+    xpath_function_registry_register(registry, "collation", fn_collation, 1, 1);
     xpath_function_registry_register(registry, "generate", fn_generate, 2, 2);
     xpath_function_registry_register(registry, "index-where",
                                      fn_index_where, 2, 2);
