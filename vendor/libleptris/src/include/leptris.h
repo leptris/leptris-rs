@@ -3728,7 +3728,9 @@ LEPTRIS_API int leptris_xslt_is_schema_aware(LeptrisXslt xslt);
  *
  * @param xslt Compiled stylesheet (from leptris_xslt_parse_ex)
  * @param doc Source document
- * @param validation_mode 0 = strict, 1 = lax (untyped nodes allowed)
+ * @param validation_mode 0 = strict (a document whose element
+ *        namespace matches no imported schema is rejected), 1 = lax
+ *        (untyped nodes allowed: an unmatched root is accepted)
  * @param errbuf optional error message buffer (may be NULL)
  * @param errcap size of errbuf
  */
@@ -3762,6 +3764,84 @@ LEPTRIS_API void leptris_xslt_free(LeptrisXslt xslt);
  */
 LEPTRIS_API LeptrisStatus leptris_xslt_check_streamable(
     LeptrisXslt xslt, char* errbuf, size_t errcap);
+
+/**
+ * Streaming XSLT 3.0 output sink (leptris#2684)
+ *
+ * Called with consecutive chunks of the serialized result. Returns
+ * the number of bytes consumed; a short return aborts the transform
+ * with LEPTRIS_ERROR_IO.
+ */
+typedef size_t (*LeptrisXsltSinkWrite)(void* user_data,
+                                       const char* data, size_t len);
+
+/**
+ * Streaming XSLT 3.0 output stream (leptris#2684)
+ *
+ * `write` is required; `user_data` is passed through unchanged.
+ */
+typedef struct LeptrisXsltOutputStream {
+    LeptrisXsltSinkWrite write;
+    void* user_data;
+} LeptrisXsltOutputStream;
+
+/**
+ * Options for leptris_xslt_apply_stream / _apply_stream_file
+ * (leptris#2684). Append-only ABI: pass struct_size = sizeof(struct).
+ */
+typedef struct LeptrisXsltStreamOptions {
+    size_t struct_size;        /* sizeof(LeptrisXsltStreamOptions) */
+    unsigned flags;            /* bit0 (0x1): require_streamable — fail
+                                  with XTSE3430 unless some xsl:mode
+                                  declares streamable="yes" */
+    size_t output_chunk;       /* sink flush threshold; 0 = 64 KiB */
+    size_t capture_limit;      /* max materialized subtree bytes for a
+                                  grounded expression on a streamed
+                                  node; 0 = 1 MiB */
+} LeptrisXsltStreamOptions;
+
+/**
+ * Apply a compiled stylesheet in streaming mode to XML held in memory
+ *
+ * The source is consumed as a pull-parser event stream: the walker
+ * dispatches template rules per mode against shallow DOM windows and
+ * emits the serialized XML result to `out->write` in chunks (prefixed
+ * with the XML declaration unless xsl:output sets
+ * omit-xml-declaration="yes"). Only the streamable
+ * instruction set is supported (literal result elements + AVTs,
+ * xsl:text/value-of/sequence, xsl:if/choose, grounded xsl:variable,
+ * xsl:copy/copy-of, comment/PI, xsl:apply-templates/xsl:for-each on
+ * child-axis paths, xsl:call-template, xsl:message).
+ *
+ * @param xslt Compiled stylesheet
+ * @param xml Source XML bytes (UTF-8)
+ * @param len Length of xml
+ * @param out Output sink (write callback required)
+ * @param opts Stream options, or NULL for the defaults
+ * @param errbuf Optional diagnostic buffer (may be NULL)
+ * @param errcap Capacity of errbuf in bytes
+ * @return LEPTRIS_OK, LEPTRIS_ERROR_PARSE for malformed source XML,
+ *         LEPTRIS_ERROR_XPATH for streamability/evaluation errors
+ *         (XTSE3430 / XTDE0500), LEPTRIS_ERROR_IO for sink errors,
+ *         LEPTRIS_ERROR_NOT_SUPPORTED when the capture limit is hit
+ */
+LEPTRIS_API LeptrisStatus leptris_xslt_apply_stream(
+    LeptrisXslt xslt, const char* xml, size_t len,
+    const LeptrisXsltOutputStream* out,
+    const LeptrisXsltStreamOptions* opts,
+    char* errbuf, size_t errcap);
+
+/**
+ * Apply a compiled stylesheet in streaming mode to an XML file
+ *
+ * Same as leptris_xslt_apply_stream, reading the source from disk in
+ * bounded parser slices.
+ */
+LEPTRIS_API LeptrisStatus leptris_xslt_apply_stream_file(
+    LeptrisXslt xslt, const char* path,
+    const LeptrisXsltOutputStream* out,
+    const LeptrisXsltStreamOptions* opts,
+    char* errbuf, size_t errcap);
 
 /**
  * Apply a compiled stylesheet to a document
@@ -4866,8 +4946,8 @@ LEPTRIS_API const char* leptris_xinclude_get_encoding(LeptrisElement include_ele
  * CI's export-surface gate diffs the header against the binary. */
 #define LIBLEPTRIS_VERSION_MAJOR 1
 #define LIBLEPTRIS_VERSION_MINOR 10
-#define LIBLEPTRIS_VERSION_PATCH 35
-#define LIBLEPTRIS_VERSION_STRING "1.10.35"
+#define LIBLEPTRIS_VERSION_PATCH 37
+#define LIBLEPTRIS_VERSION_STRING "1.10.37"
 
 /**
  * Get libleptris version string

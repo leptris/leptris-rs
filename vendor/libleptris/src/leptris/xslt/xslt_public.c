@@ -144,6 +144,62 @@ LEPTRIS_API LeptrisStatus leptris_xslt_check_streamable(
     return LEPTRIS_OK;
 }
 
+/* #2684: streaming XSLT 3.0 — the streamed walker (xslt_stream.c)
+ * runs over the pull-parser event stream and writes chunks to the
+ * caller's sink. */
+static void stream_opts_copy(LeptrisXsltStreamOptions* dst,
+                             const LeptrisXsltStreamOptions* src) {
+    memset(dst, 0, sizeof(*dst));
+    if (!src) return;
+    size_t n = src->struct_size ? src->struct_size : sizeof(*dst);
+    if (n > sizeof(*dst)) n = sizeof(*dst);
+    memcpy(dst, src, n);
+}
+
+LEPTRIS_API LeptrisStatus leptris_xslt_apply_stream(
+    LeptrisXslt xslt, const char* xml, size_t len,
+    const LeptrisXsltOutputStream* out,
+    const LeptrisXsltStreamOptions* opts,
+    char* errbuf, size_t errcap) {
+    if (errbuf && errcap) errbuf[0] = 0;
+    if (!xslt || !xslt->compiled || !xslt->sheet_doc || !xml)
+        return LEPTRIS_ERROR_NULL_ARG;
+    if (!out || !out->write) {
+        if (errbuf && errcap)
+            snprintf(errbuf, errcap, "an output sink write callback is "
+                                     "required");
+        return LEPTRIS_ERROR_INVALID_ARG;
+    }
+    LeptrisXsltStreamOptions o;
+    stream_opts_copy(&o, opts);
+    return xslt_stream_apply(xslt->compiled, xslt->sheet_doc, xml, len, NULL,
+                             out->write, out->user_data, o.output_chunk,
+                             o.capture_limit, (o.flags & 1u) != 0, errbuf,
+                             errcap);
+}
+
+LEPTRIS_API LeptrisStatus leptris_xslt_apply_stream_file(
+    LeptrisXslt xslt, const char* path,
+    const LeptrisXsltOutputStream* out,
+    const LeptrisXsltStreamOptions* opts,
+    char* errbuf, size_t errcap) {
+    if (errbuf && errcap) errbuf[0] = 0;
+    if (!xslt || !xslt->compiled || !xslt->sheet_doc || !path)
+        return LEPTRIS_ERROR_NULL_ARG;
+    if (!out || !out->write) {
+        if (errbuf && errcap)
+            snprintf(errbuf, errcap, "an output sink write callback is "
+                                     "required");
+        return LEPTRIS_ERROR_INVALID_ARG;
+    }
+    LeptrisXsltStreamOptions o;
+    stream_opts_copy(&o, opts);
+    return xslt_stream_apply(xslt->compiled, xslt->sheet_doc, NULL, 0, path,
+                             out->write, out->user_data, o.output_chunk,
+                             o.capture_limit, (o.flags & 1u) != 0, errbuf,
+                             errcap);
+}
+
 LEPTRIS_API LeptrisXslt leptris_xslt_parse(const char* stylesheet_xml,
                                             size_t length) {
     return leptris_xslt_parse_ex(stylesheet_xml, length, NULL);
@@ -223,8 +279,13 @@ static int xslt_validate_doc_against_schemas(LeptrisXslt xslt,
 LEPTRIS_API LeptrisStatus leptris_xslt_validate_source(
     LeptrisXslt xslt, LeptrisDocument doc, unsigned validation_mode,
     char* errbuf, size_t errcap) {
-    (void)validation_mode;
     if (!xslt || !xslt->compiled || !doc) return LEPTRIS_ERROR_NULL_ARG;
+    if (validation_mode > 1) {
+        if (errbuf && errcap)
+            snprintf(errbuf, errcap,
+                     "validation_mode must be 0 (strict) or 1 (lax)");
+        return LEPTRIS_ERROR_INVALID_ARG;
+    }
     if (!xslt->compiled->schemas) {
         if (errbuf && errcap)
             snprintf(errbuf, errcap, "no imported schema");
@@ -233,6 +294,9 @@ LEPTRIS_API LeptrisStatus leptris_xslt_validate_source(
     int r = xslt_validate_doc_against_schemas(xslt, doc, errbuf, errcap);
     if (r == 1) return LEPTRIS_OK;
     if (r == 0) return LEPTRIS_ERROR_PARSE;
+    /* r == -1: no imported schema matches the document element's
+     * namespace. Strict rejects the document; lax leaves it untyped. */
+    if (validation_mode == 1) return LEPTRIS_OK;
     return LEPTRIS_ERROR_NOT_FOUND;
 }
 
@@ -395,7 +459,11 @@ static LeptrisDocument apply_doc_ex(LeptrisXslt xslt,
                                      xslt->sheet_doc, source,
                                      pairs, count);
     if (!ex) return NULL;
-    if (ex->eval_error) { xslt_exec_free(ex); return NULL; }
+    if (ex->eval_error) {
+        if (ex->error[0]) leptris_set_error(LEPTRIS_ERROR_XPATH, ex->error);
+        xslt_exec_free(ex);
+        return NULL;
+    }
     /* #682 stream mode: the result bytes live in the exec buffer,
      * not the result tree. The document-result face materializes
      * them by FRAGMENT-parsing the buffer and lifting the children
@@ -719,7 +787,11 @@ static char* apply_string_ex(LeptrisXslt xslt, LeptrisDocument source,
                                      xslt->sheet_doc, source,
                                      pairs, count);
     if (!ex) return NULL;
-    if (ex->eval_error) { xslt_exec_free(ex); return NULL; }
+    if (ex->eval_error) {
+        if (ex->error[0]) leptris_set_error(LEPTRIS_ERROR_XPATH, ex->error);
+        xslt_exec_free(ex);
+        return NULL;
+    }
     if (ex->streaming) {
         /* #682 stream mode: the result bytes are already in the
          * buffer — wrap with the declaration the tree path's

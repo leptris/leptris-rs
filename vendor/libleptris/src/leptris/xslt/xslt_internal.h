@@ -107,6 +107,13 @@ typedef enum {
 
 struct xslt_styles;  /* fwd */
 
+/* XSLT 3.0 §3.12 @validation codes (#2685 S3): 0 = absent or
+ * "unspecified"; the rest are the declared validation modes. */
+#define XSLT_VALID_STRICT 1
+#define XSLT_VALID_LAX 2
+#define XSLT_VALID_PRESERVE 3
+#define XSLT_VALID_STRIP 4
+
 /* One sort key (xsl:sort child of for-each/apply-templates). */
 typedef struct xslt_sort {
     LeptrisXPathCompiled select;   /* NULL → string-value of node */
@@ -225,6 +232,13 @@ typedef struct xslt_instr {
                                        disable-output-escaping="yes" */
     const char* letter_value;      /* NUMBER: "alphabetic"|"traditional"
                                        (§7.7 disambiguator, stored raw) */
+    /* #2685 S3: @validation / xsl:validation (XSLT_VALID_*, 0
+     * absent) and @type / xsl:type resolved expanded type name
+     * ("xs:integer", "Q{uri}local", or a bare local name) — result
+     * construction validation (§3.12) on RESULT_ELEM, ELEMENT,
+     * ATTRIBUTE, COPY and COPY_OF. */
+    unsigned char validation;
+    char* type_name;
 } XsltInstr;
 
 /* One literal result-element attribute (name, raw value with
@@ -434,6 +448,29 @@ typedef struct xslt_userfunc {
     struct xslt_userfunc* next;
 } XsltUserFunc;
 
+/* XSLT 2.0 §10.3 xsl:function: a stylesheet-defined function callable
+ * from any expression by expanded QName + arity (#2703). The body is
+ * a sequence constructor evaluated with the focus ABSENT (context
+ * item, position() and last() are undefined inside the body);
+ * argument values bind the leading xsl:param VARIABLE instructions in
+ * order and unbound parameters take their @select default. */
+typedef struct xslt_xsl_func {
+    char* local;                    /* owned local name */
+    char* ns_uri;                   /* owned expanded-name namespace URI */
+    char* qname;                    /* owned lexical name (diagnostics) */
+    char* as_type;                  /* owned canonical return type, NULL = any */
+    XsltInstr* body;                /* leading is_param VARIABLEs + content */
+    size_t param_count;             /* declared arity (max arguments) */
+    size_t min_arity;               /* required arguments (trailing
+                                       params with a default may be
+                                       omitted: XSLT 3.0 / 4.0) */
+    int import_rank;                /* 0 = principal sheet */
+    int override_;                  /* @override="yes" */
+    int visibility;                 /* 0 public .. 4 hidden */
+    size_t order;                   /* declaration order (tie-break) */
+    struct xslt_xsl_func* next;
+} XsltXslFunc;
+
 /* Key definition (xsl:key). */
 typedef struct xslt_keydef {
     const char* name;
@@ -588,6 +625,10 @@ struct xslt_styles {
 
     /* EXSLT func:function definitions (see XsltUserFunc). */
     XsltUserFunc* funcs;
+
+    /* XSLT 2.0 §10.3 xsl:function declarations (#2703). */
+    XsltXslFunc* xsl_funcs;
+    size_t xsl_func_order;
 
     /* §3.4 whitespace handling on the SOURCE tree: preserve list
      * from xsl:preserve-space, strip list from xsl:strip-space
@@ -800,6 +841,10 @@ typedef struct xslt_exec {
     struct leptris_xpath_result* fn_result;
     int fn_yield;
 
+    /* #2703: xsl:function calls in flight (recursion fence: XPDY0130
+     * past 500 nested calls). */
+    int fn_depth;
+
     /* xsl:iterate (3.0 §12.5): the signal unwinds nested instruction
      * sequences up to the innermost enclosing op_iterate — 1 = next
      * (with ex->iter_params rebindings), 2 = break. iter_params is
@@ -906,6 +951,10 @@ typedef struct xslt_exec {
     /* #2685: schema-aware type annotations of the source document
      * (xslt_types.c); NULL outside schema-aware transforms. */
     struct xslt_type_map* types;
+    /* #2685 S3: 1 while a copy instruction propagates the source
+     * nodes' schema-type annotations to the copied nodes (the default
+     * for xsl:copy / xsl:copy-of unless validation="strip"). */
+    int copy_preserve;
 } XsltExec;
 
 /* xslt_exec.c — public transform entry. xslt_transform_doc_params
@@ -970,6 +1019,43 @@ const XsltImportedSchema* xslt_schema_for_doc(const XsltStylesheet* sheet,
 int xslt_annotate_source(const XsltStylesheet* sheet, LeptrisDocument doc,
                          XsltTypeMap* map);
 
+/* #2685 S3: effective xsl:mode/@typed for the unnamed mode:
+ *  0 = no (source stays untyped even with imported schemas),
+ *  1 = validate and annotate (yes / lax / the default when schemas
+ *      are imported),
+ *  2 = strict (validate; an invalid source fails the transform). */
+int xslt_sheet_typed_mode(const XsltStylesheet* sheet);
+/* Validate a constructed result element against the imported schema
+ * matching its namespace and annotate the validated nodes in `map`.
+ * lax != 0 allows an element the schema does not declare to stay
+ * untyped. Returns 1 valid, 0 invalid (*err filled), -1 no schema. */
+int xslt_validate_result_element(const XsltStylesheet* sheet,
+                                 LeptrisElement elem, XsltTypeMap* map,
+                                 int lax, char* err, size_t errsz);
+/* Validate a constructed element against an explicit @type name
+ * ("xs:integer", "Q{uri}local", bare local). Returns 1 valid, 0
+ * invalid, -2 unresolved/unsupported type. */
+int xslt_validate_result_type(const XsltStylesheet* sheet,
+                              LeptrisElement elem, const char* type_name,
+                              XsltTypeMap* map, char* err, size_t errsz);
+/* Validate an attribute value against an explicit @type name.
+ * Returns 1 valid, 0 invalid, -2 unresolved/unsupported type. */
+int xslt_validate_attr_type(const XsltStylesheet* sheet,
+                            const char* type_name, const char* value,
+                            char* err, size_t errsz);
+/* Validate a constructed attribute (local name + namespace uri) against
+ * the schema's global attribute declaration (validation="strict"|"lax").
+ * Returns 1 valid, 0 invalid, -1 no matching declaration/schema. */
+int xslt_validate_result_attr(const XsltStylesheet* sheet,
+                              const char* local, const char* ns_uri,
+                              const char* value, char* err, size_t errsz);
+/* Attribute annotations (S4): keyed by owner element pointer + local
+ * attribute name (the XPath attribute node is synthetic per access). */
+void xslt_type_map_set_attr(XsltTypeMap* m, const void* owner,
+                            const char* local, const char* type_name);
+const char* xslt_type_map_lookup_attr(const void* map, const void* owner,
+                                      const char* local);
+
 /* xslt_pattern.c — pattern matching (§5.2). ns carries the owning
  * template's in-scope bindings so prefixed name tests resolve by
  * namespace URI, not prefix spelling (§5.3). */
@@ -1024,6 +1110,14 @@ struct leptris_xpath_result* xslt_eval(XsltExec* ex,
  * document (same value model as the content form of xsl:variable). */
 struct leptris_xpath_result* xslt_eval_constructor(
     XsltExec* ex, const XsltInstr* body, LeptrisElement node);
+/* xslt_exec.c — invoke a stylesheet-defined xsl:function (XSLT 2.0
+ * §10.3): argv holds the evaluated argument values (borrowed; owned by
+ * the caller); the body runs with the focus ABSENT and returns the
+ * result sequence (a synthetic-text sequence nodeset, or an RTF for
+ * node-constructing bodies), or NULL with ex->eval_error set. */
+struct leptris_xpath_result* xslt_call_xsl_function(
+    XsltExec* ex, const XsltXslFunc* fn,
+    struct leptris_xpath_result* const* argv, size_t argc);
 void xslt_push_var(XsltExec* ex, const char* name,
                    struct leptris_xpath_result* v);
 void xslt_pop_var(XsltExec* ex, const char* name);
@@ -1070,5 +1164,28 @@ void xslt_apply_attr_sets(XsltExec* ex, const XsltInstr* in,
  * -1 (with an "XTSE3430: ..." message in errbuf) otherwise. */
 int xslt_grounded_check(const XsltStylesheet* sheet, LeptrisDocument doc,
                         LeptrisElement root, char* errbuf, size_t errcap);
+
+/* xslt_exec.c hooks shared with xslt_stream.c (#2684). */
+const XsltTemplate* xslt_select_template(XsltExec* ex, LeptrisElement node,
+                                         const char* mode, int min_rank);
+char* xslt_eval_avt(XsltExec* ex, const char* tmpl, LeptrisElement node);
+void xslt_stream_emit_text(struct SerializeBuffer* b, const char* t);
+void xslt_stream_emit_attr_value(struct SerializeBuffer* b, const char* t);
+
+/* xslt_stream.c — streaming XSLT 3.0 execution (#2684, §19).
+ * Applies `sheet` in streamed mode over an XML source given either as
+ * memory (xml/len) or as a file path, writing the serialized result
+ * to `sink` in chunks. Returns LEPTRIS_OK or an error status with a
+ * diagnostic in errbuf (XTSE3430 for streamability violations,
+ * XTDE0500 for on-no-match="fail", the parser message for malformed
+ * source XML). */
+typedef size_t (*XsltStreamSink)(void* user_data, const char* data,
+                                 size_t len);
+LEPTRIS_API LeptrisStatus xslt_stream_apply(
+    const XsltStylesheet* sheet, LeptrisDocument sheet_doc,
+    const char* xml, size_t len, const char* path,
+    XsltStreamSink sink, void* sink_ud,
+    size_t output_chunk, size_t capture_limit, int require_streamable,
+    char* errbuf, size_t errcap);
 
 #endif /* LEPTRIS_XSLT_INTERNAL_H */
