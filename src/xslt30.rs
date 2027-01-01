@@ -26,3 +26,7 @@
 //! ```
 
 pub use crate::xslt::Stylesheet;
+pub use crate::xslt::{
+    CompileOptions, FnArgKind, FnCall, FnError, FnResult, FnReturn, NodeHandle, SchemaResolver,
+    ValidationMode,
+};
