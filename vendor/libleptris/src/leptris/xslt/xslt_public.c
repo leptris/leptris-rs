@@ -25,6 +25,11 @@
 struct leptris_xslt {
     LeptrisDocument sheet_doc;    /* owns the stylesheet tree */
     XsltStylesheet* compiled;
+    /* XSLT-scoped extension function registrations (#2686):
+     * owned here; compiled->host_fns borrows it. */
+    XsltHostFns host_reg;
+    LeptrisElement sheet_root;    /* the stylesheet element actually
+                                     compiled (root or §2.7 embedded) */
 };
 /* §2.7 Embedding Stylesheets: when the document root is not an
  * xsl:stylesheet, resolve the xml-stylesheet PI's href="#id"
@@ -72,18 +77,38 @@ static LeptrisElement resolve_embedded_root(LeptrisDocument doc) {
     return NULL;
 }
 
-LEPTRIS_API LeptrisXslt leptris_xslt_parse(const char* stylesheet_xml,
-                                            size_t length) {
+LEPTRIS_API LeptrisXslt leptris_xslt_parse_ex(
+    const char* stylesheet_xml, size_t length,
+    const LeptrisXsltCompileOptions* opts) {
     if (!stylesheet_xml || length == 0) return NULL;
     LeptrisDocument doc = leptris_parse_string(stylesheet_xml, length, NULL);
     if (!doc) return NULL;
-    XsltStylesheet* sheet = xslt_stylesheet_parse(doc);
+    LeptrisElement root = leptris_document_root(doc);
+    XsltStylesheet* sheet = xslt_stylesheet_parse_root_ex(doc, root, opts);
     if (!sheet) {
         /* §2.7: try the xml-stylesheet PI embedding route. */
         LeptrisElement embed = resolve_embedded_root(doc);
-        if (embed) sheet = xslt_stylesheet_parse_root(doc, embed);
+        if (embed) {
+            root = embed;
+            sheet = xslt_stylesheet_parse_root_ex(doc, embed, opts);
+        }
     }
     if (!sheet) { leptris_document_free(doc); return NULL; }
+    /* #2684: XTSE3430 grounded-expression static check for templates
+     * and globals in streamable modes; the diagnostic rides the
+     * thread-local last-error channel (leptris_last_error). */
+    {
+        char gerr[256];
+        gerr[0] = 0;
+        if (xslt_grounded_check(sheet, doc, root, gerr, sizeof(gerr)) != 0) {
+            leptris_set_error(LEPTRIS_ERROR_XPATH,
+                              gerr[0] ? gerr
+                                      : "XTSE3430: stylesheet is not streamable");
+            xslt_stylesheet_free(sheet);
+            leptris_document_free(doc);
+            return NULL;
+        }
+    }
     struct leptris_xslt* x =
         (struct leptris_xslt*)calloc(1, sizeof(*x));
     if (!x) {
@@ -93,25 +118,268 @@ LEPTRIS_API LeptrisXslt leptris_xslt_parse(const char* stylesheet_xml,
     }
     x->sheet_doc = doc;
     x->compiled = sheet;
+    sheet->host_fns = &x->host_reg;   /* borrowed (#2686) */
+    x->sheet_root = root;
     return x;
 }
 
+/* #2684: re-run the streamability grounded-expression check on a
+ * compiled stylesheet, returning the XTSE3430 diagnostic in errbuf.
+ * (leptris_xslt_parse already enforces the check, so a handle that
+ * came from it answers LEPTRIS_OK; the entry also serves callers that
+ * want the verdict/diagnostic without applying the sheet.) */
+LEPTRIS_API LeptrisStatus leptris_xslt_check_streamable(
+        LeptrisXslt xslt, char* errbuf, size_t errcap) {
+    if (errbuf && errcap) errbuf[0] = 0;
+    if (!xslt) return LEPTRIS_ERROR_NULL_ARG;
+    LeptrisElement root = xslt->sheet_root
+        ? xslt->sheet_root : leptris_document_root(xslt->sheet_doc);
+    char gerr[256];
+    gerr[0] = 0;
+    if (xslt_grounded_check(xslt->compiled, xslt->sheet_doc, root, gerr,
+                            sizeof(gerr)) != 0) {
+        if (errbuf && errcap) snprintf(errbuf, errcap, "%s", gerr);
+        return LEPTRIS_ERROR_XPATH;
+    }
+    return LEPTRIS_OK;
+}
 
-LEPTRIS_API LeptrisXslt leptris_xslt_parse_file(const char* path) {
+LEPTRIS_API LeptrisXslt leptris_xslt_parse(const char* stylesheet_xml,
+                                            size_t length) {
+    return leptris_xslt_parse_ex(stylesheet_xml, length, NULL);
+}
+
+
+LEPTRIS_API LeptrisXslt leptris_xslt_parse_file_ex(
+    const char* path, const LeptrisXsltCompileOptions* opts) {
     if (!path || !*path) return NULL;
     size_t size = 0;
     char* data = leptris_load_file(path, &size);
     if (!data) return NULL;
-    LeptrisXslt x = leptris_xslt_parse(data, size);
+    /* The stylesheet path is the default base URI for relative
+     * schema-location resolution (#2685). */
+    LeptrisXsltCompileOptions local;
+    const LeptrisXsltCompileOptions* use = opts;
+    if (!opts || !opts->base_uri) {
+        memset(&local, 0, sizeof(local));
+        if (opts) local = *opts;
+        local.struct_size = sizeof(local);
+        local.base_uri = path;
+        use = &local;
+    }
+    LeptrisXslt x = leptris_xslt_parse_ex(data, size, use);
     leptris_free_string(data);
     return x;
 }
 
+LEPTRIS_API LeptrisXslt leptris_xslt_parse_file(const char* path) {
+    return leptris_xslt_parse_file_ex(path, NULL);
+}
+
+LEPTRIS_API int leptris_xslt_is_schema_aware(LeptrisXslt xslt) {
+    if (!xslt || !xslt->compiled) return 0;
+    return (xslt->compiled->schema_count > 0 ||
+            xslt->compiled->mode_typed) ? 1 : 0;
+}
+
+/* #2685: validate `doc` against the imported schema whose target
+ * namespace matches the document element's namespace. Returns 1
+ * valid, 0 invalid (first validation message copied to errbuf), -1
+ * bad arguments / no matching schema. */
+static int xslt_validate_doc_against_schemas(LeptrisXslt xslt,
+                                             LeptrisDocument doc,
+                                             char* errbuf, size_t errcap) {
+    if (!xslt || !xslt->compiled || !doc) return -1;
+    const XsltStylesheet* sheet = xslt->compiled;
+    if (!sheet->schemas) return -1;
+    LeptrisElement root = leptris_document_root(doc);
+    if (!root) return -1;
+    const char* ruri = NULL;
+    leptris_element_expanded_name(root, NULL, NULL, &ruri);
+    const XsltImportedSchema* match = NULL;
+    for (const XsltImportedSchema* is = sheet->schemas; is; is = is->next) {
+        const char* tns = is->target_ns ? is->target_ns : "";
+        const char* ru = ruri ? ruri : "";
+        if (strcmp(tns, ru) == 0) { match = is; break; }
+    }
+    if (!match) {
+        if (errbuf && errcap)
+            snprintf(errbuf, errcap,
+                     "no imported schema matches the document element's "
+                     "namespace");
+        return -1;
+    }
+    int ok = leptris_xsd_validate(match->schema, doc);
+    if (ok == 1) return 1;
+    if (errbuf && errcap) {
+        const char* e = leptris_xsd_error(match->schema);
+        snprintf(errbuf, errcap, "%s",
+                 (e && e[0]) ? e : "document is not valid against the "
+                                   "imported schema");
+    }
+    return 0;
+}
+
+LEPTRIS_API LeptrisStatus leptris_xslt_validate_source(
+    LeptrisXslt xslt, LeptrisDocument doc, unsigned validation_mode,
+    char* errbuf, size_t errcap) {
+    (void)validation_mode;
+    if (!xslt || !xslt->compiled || !doc) return LEPTRIS_ERROR_NULL_ARG;
+    if (!xslt->compiled->schemas) {
+        if (errbuf && errcap)
+            snprintf(errbuf, errcap, "no imported schema");
+        return LEPTRIS_ERROR_NOT_SUPPORTED;
+    }
+    int r = xslt_validate_doc_against_schemas(xslt, doc, errbuf, errcap);
+    if (r == 1) return LEPTRIS_OK;
+    if (r == 0) return LEPTRIS_ERROR_PARSE;
+    return LEPTRIS_ERROR_NOT_FOUND;
+}
+
 LEPTRIS_API void leptris_xslt_free(LeptrisXslt xslt) {
     if (!xslt) return;
+    if (xslt->compiled) xslt->compiled->host_fns = NULL;
+    xslt_host_fns_free(&xslt->host_reg);
     xslt_stylesheet_free(xslt->compiled);
     leptris_document_free(xslt->sheet_doc);
     free(xslt);
+}
+
+/* ---- XSLT-scoped extension functions (#2686) ---- */
+
+void xslt_host_fns_free(XsltHostFns* reg) {
+    if (!reg) return;
+    XsltHostFn* e = reg->head;
+    while (e) {
+        XsltHostFn* next = e->next;
+        if (e->free_user_data)
+            e->free_user_data(e->user_data);
+        free(e->ns_uri);
+        free(e->name);
+        free(e);
+        e = next;
+    }
+    reg->head = NULL;
+    reg->count = 0;
+}
+
+static XsltHostFn* host_fn_find(const XsltHostFns* reg,
+                                const char* uri, const char* name) {
+    if (!reg || !uri || !name) return NULL;
+    for (XsltHostFn* e = reg->head; e; e = e->next)
+        if (e->ns_uri && e->name &&
+            strcmp(e->ns_uri, uri) == 0 && strcmp(e->name, name) == 0)
+            return e;
+    return NULL;
+}
+
+static void host_fn_renumber(XsltHostFns* reg) {
+    size_t i = 0;
+    for (XsltHostFn* e = reg->head; e; e = e->next) e->order = i++;
+}
+
+LEPTRIS_API LeptrisStatus leptris_xslt_register_function_ex(
+        LeptrisXslt xslt, const char* ns_uri, const char* local_name,
+        int min_args, int max_args,
+        LeptrisXsltFnCallback callback, void* user_data,
+        const LeptrisXsltFnHooks* hooks) {
+    if (!xslt || !local_name || !local_name[0] || !callback)
+        return LEPTRIS_ERROR_NULL_ARG;
+    if (min_args < 0 || max_args < -1 ||
+        (max_args >= 0 && max_args < min_args)) {
+        leptris_set_error(LEPTRIS_ERROR_INVALID_ARGUMENT,
+                          "xslt extension function: invalid arity range");
+        return LEPTRIS_ERROR_INVALID_ARG;
+    }
+    if (hooks && hooks->struct_size != 0 &&
+        hooks->struct_size < sizeof(LeptrisXsltFnHooks)) {
+        leptris_set_error(LEPTRIS_ERROR_INVALID_ARGUMENT,
+                          "xslt extension function: hooks struct_size");
+        return LEPTRIS_ERROR_INVALID_ARG;
+    }
+    const char* uri = ns_uri ? ns_uri : "";
+    XsltHostFn* existing = host_fn_find(&xslt->host_reg, uri, local_name);
+    if (existing) {
+        /* Re-registration replaces in place (last wins); the previous
+         * registration's owned user_data is released when a free hook
+         * was supplied and the pointer actually changes. */
+        if (existing->free_user_data &&
+            existing->user_data != user_data)
+            existing->free_user_data(existing->user_data);
+        existing->min_args = min_args;
+        existing->max_args = max_args;
+        existing->callback = callback;
+        existing->user_data = user_data;
+        existing->free_user_data = hooks ? hooks->free_user_data : NULL;
+        existing->init_state = hooks ? hooks->init_state : NULL;
+        existing->free_state = hooks ? hooks->free_state : NULL;
+        return LEPTRIS_OK;
+    }
+    XsltHostFn* e = (XsltHostFn*)calloc(1, sizeof(*e));
+    if (!e) return LEPTRIS_ERROR_MEMORY;
+    e->ns_uri = leptris_strdup(uri);
+    e->name = leptris_strdup(local_name);
+    if (!e->ns_uri || !e->name) {
+        free(e->ns_uri);
+        free(e->name);
+        free(e);
+        return LEPTRIS_ERROR_MEMORY;
+    }
+    e->min_args = min_args;
+    e->max_args = max_args;
+    e->callback = callback;
+    e->user_data = user_data;
+    e->free_user_data = hooks ? hooks->free_user_data : NULL;
+    e->init_state = hooks ? hooks->init_state : NULL;
+    e->free_state = hooks ? hooks->free_state : NULL;
+    e->order = xslt->host_reg.count;
+    e->next = NULL;
+    if (!xslt->host_reg.head) {
+        xslt->host_reg.head = e;
+    } else {
+        XsltHostFn* tail = xslt->host_reg.head;
+        while (tail->next) tail = tail->next;
+        tail->next = e;
+    }
+    xslt->host_reg.count++;
+    return LEPTRIS_OK;
+}
+
+LEPTRIS_API LeptrisStatus leptris_xslt_register_function(
+        LeptrisXslt xslt, const char* ns_uri, const char* local_name,
+        int min_args, int max_args,
+        LeptrisXsltFnCallback callback, void* user_data) {
+    return leptris_xslt_register_function_ex(
+        xslt, ns_uri, local_name, min_args, max_args, callback,
+        user_data, NULL);
+}
+
+LEPTRIS_API LeptrisStatus leptris_xslt_unregister_function(
+        LeptrisXslt xslt, const char* ns_uri, const char* local_name) {
+    if (!xslt || !local_name || !local_name[0])
+        return LEPTRIS_ERROR_NULL_ARG;
+    const char* uri = ns_uri ? ns_uri : "";
+    XsltHostFn* prev = NULL;
+    XsltHostFn* e = xslt->host_reg.head;
+    while (e) {
+        if (e->ns_uri && e->name &&
+            strcmp(e->ns_uri, uri) == 0 &&
+            strcmp(e->name, local_name) == 0)
+            break;
+        prev = e;
+        e = e->next;
+    }
+    if (!e) return LEPTRIS_ERROR_NOT_FOUND;
+    if (prev) prev->next = e->next;
+    else xslt->host_reg.head = e->next;
+    xslt->host_reg.count--;
+    if (e->free_user_data)
+        e->free_user_data(e->user_data);
+    free(e->ns_uri);
+    free(e->name);
+    free(e);
+    host_fn_renumber(&xslt->host_reg);
+    return LEPTRIS_OK;
 }
 
 

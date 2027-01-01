@@ -42,6 +42,9 @@ char* xpath_seq_carrier_of(struct leptris_xpath_result* vr);
 char* xpath_item_arg_string(struct leptris_xpath_result* vr);
 int xpath_array_members_of(const char* content, char*** out,
                            size_t* out_n);
+/* Space-separated string value of an array carrier (value-of display);
+ * NULL when content is not an array carrier. */
+char* xpath_array_string_value(const char* content);
 int xpath_seq_members_of(const char* content, char*** out, size_t* out_n);
 void* xpath_map_builder_new(void);
 void xpath_map_builder_add(void* b, const char* k, const char* v);
@@ -105,6 +108,14 @@ typedef struct {
      * this NULL and ignore the slot. */
     void* user_data;
 } XPathFunctionDef;
+
+/* XSLT-scoped extension functions (leptris#2686): resolve (ns_uri,
+ * local_name) in the registry of the stylesheet of the transform
+ * installed on the document (xslt_state). Fills `out` (handler,
+ * arity, user_data) and returns 1 when found, 0 otherwise. */
+int xslt_host_function_lookup(void* xslt_state, const char* ns_uri,
+                              const char* local_name,
+                              XPathFunctionDef* out);
 
 /* ============================================================================
  * Function Registry Structure

@@ -565,6 +565,11 @@ typedef struct leptris_xpath_compiled* LeptrisXPathCompiled;
  * compiled — apply it to any number of documents, from any threads. */
 typedef struct leptris_xslt* LeptrisXslt;
 
+/* Per-invocation view of an XSLT-scoped extension function call
+ * (leptris#2686). Opaque; valid only for the duration of the callback
+ * — see leptris_xslt_register_function in leptris.h. */
+typedef struct leptris_xslt_fn_call* LeptrisXsltFnCall;
+
 /* ============================================================================
  * Capability Descriptor (leptris#1905)
  * ============================================================================ */
@@ -609,7 +614,12 @@ enum {
     /* Batch subtree/tree construction (leptris#2609):
      * leptris_build_subtree / _packed and leptris_document_build /
      * _packed — flat preorder row table in one call. */
-    LEPTRIS_CAP_BATCH_BUILD = 1ULL << 25
+    LEPTRIS_CAP_BATCH_BUILD = 1ULL << 25,
+    /* Schema-aware XSLT (leptris#2685): xsl:import-schema compiled
+     * with the XSD engine, leptris_xslt_parse_ex compile options
+     * (base URI + schema resolver), leptris_xslt_is_schema_aware and
+     * leptris_xslt_validate_source. */
+    LEPTRIS_CAP_XSLT_SCHEMA_AWARE = 1ULL << 27
 };
 
 /* Descriptor shape version: 1. Bump when the STRUCT changes or a
