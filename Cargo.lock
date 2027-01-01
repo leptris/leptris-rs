@@ -86,7 +86,7 @@ dependencies = [
 
 [[package]]
 name = "leptris"
-version = "1.10.42"
+version = "1.10.43"
 dependencies = [
  "cc",
  "js-sys",
