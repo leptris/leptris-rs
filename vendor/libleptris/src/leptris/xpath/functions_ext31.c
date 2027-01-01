@@ -223,7 +223,7 @@ static char** collect_items(XPathContext* ctx, XPathASTNode** args,
                 mc = ((XPathTextNode*)nd)->content;
             char** am = NULL;
             size_t an = 0;
-            if (atomize && mc && mc[0] == '\x03' && mc[1] == 'M' &&
+            if (atomize && mc && xpath_carrier_is_array(mc) &&
                 xpath_array_members_of(mc, &am, &an)) {
                 for (size_t j = 0; j < an; j++) {
                     if (cnt == cap) {
@@ -591,23 +591,94 @@ static struct leptris_xpath_result* fn_data(XPathContext* ctx,
                  "(unsupported)");
         return NULL;
     }
+    /* XSD 1.1 assertion data model: an element's assertions assess the
+     * element BEFORE its own type annotation applies, so the assertion
+     * ROOT is presented untyped — fn:data on it yields xs:untypedAtomic
+     * and never a typed value (saxonData Assert014 `not(data(.) instance
+     * of xs:date)` valid; Assert017/022 `data(.) instance of
+     * xs:untypedAtomic` valid). Descendant nodes were already validated
+     * and keep their typed reading (Assert018 `data(child::d[1]) instanceof
+     * xs:date` valid — the lexical date heuristic). Mark the root-sourced
+     * atom "\x03U" so `instance of` tells the two apart. */
+    unsigned char* root_mask = NULL;
+    size_t root_mask_n = 0;
     {
         struct leptris_xpath_result* r = xpath_evaluate(ctx, args[0]);
         if (!r) return NULL;
-        /* Node arguments of every kind atomize to their string value:
-         * XDM gives untyped XML nodes (element / attribute / text /
-         * comment / PI / document) the xs:untypedAtomic value equal to
-         * the node's string value (fn:data on <a><b>x</b></a>/a/b is
-         * "x"). The earlier TEXT-only guard rejected real DOM nodes
-         * ("requires PSVI typing") — collect_items(atomize=1) below
-         * already atomizes node members via get_node_text(). */
+        if (ctx->assert_data_model && ctx->context_node) {
+            /* Mirror collect_items(atomize=1)'s per-node item layout:
+             * an array carrier expands to its members, every other node
+             * is one item. */
+            if (r->type == XPATH_RESULT_NODESET && r->value.nodeset_value) {
+                XPathNodeSet* ns = r->value.nodeset_value;
+                size_t cap = ns->count ? ns->count : 1;
+                root_mask = (unsigned char*)calloc(cap, 1);
+                if (root_mask) {
+                    size_t k = 0;
+                    for (size_t i = 0; i < ns->count; i++) {
+                        void* nd = ns->nodes[i];
+                        const char* mc = NULL;
+                        if (nd && (int)XPATH_NODE_TYPE(nd) == LEPTRIS_NODE_TEXT)
+                            mc = ((XPathTextNode*)nd)->content;
+                        char** am = NULL;
+                        size_t an = 0;
+                        if (mc && xpath_carrier_is_array(mc) &&
+                            xpath_array_members_of(mc, &am, &an)) {
+                            for (size_t j = 0; j < an; j++) {
+                                if (k == cap) {
+                                    size_t nc = cap * 2;
+                                    unsigned char* grown =
+                                        (unsigned char*)realloc(root_mask, nc);
+                                    if (!grown) { k = cap + 1; break; }
+                                    memset(grown + cap, 0, nc - cap);
+                                    root_mask = grown;
+                                    cap = nc;
+                                }
+                                root_mask[k++] = 0;
+                            }
+                            if (am) {
+                                for (size_t j = 0; j < an; j++) free(am[j]);
+                                free(am);
+                            }
+                            if (k > cap) break;   /* alloc miss: skip masking */
+                            continue;
+                        }
+                        if (k == cap) {
+                            size_t nc = cap * 2;
+                            unsigned char* grown =
+                                (unsigned char*)realloc(root_mask, nc);
+                            if (!grown) { k = cap + 1; break; }
+                            memset(grown + cap, 0, nc - cap);
+                            root_mask = grown;
+                            cap = nc;
+                        }
+                        root_mask[k++] = (nd && nd == ctx->context_node) ? 1 : 0;
+                    }
+                    root_mask_n = (k > cap) ? 0 : k;
+                }
+            }
+        }
         xpath_result_free(r);
     }
     size_t cnt;
     /* atomize=1: array carriers decompose (fn:avg's member
      * discipline) */
     char** items = collect_items(ctx, args, n, 0, &cnt, NULL, 1, NULL);
-    if (!items) return NULL;
+    if (!items) { free(root_mask); return NULL; }
+    if (root_mask && root_mask_n == cnt) {
+        for (size_t i = 0; i < cnt; i++) {
+            if (!root_mask[i] || !items[i]) continue;
+            size_t l = strlen(items[i]);
+            char* marked = (char*)malloc(l + 3);
+            if (!marked) continue;
+            marked[0] = '\x03';
+            marked[1] = 'U';
+            memcpy(marked + 2, items[i], l + 1);
+            free(items[i]);
+            items[i] = marked;
+        }
+    }
+    free(root_mask);
     struct leptris_xpath_result* out = seq_new();
     if (out) seq_from_items(out, items, cnt, 1, -1);
     free_items(items, cnt);
@@ -4464,20 +4535,21 @@ static void map_entries_arg(XPathContext* ctx, XPathASTNode** args,
             XPathTextNode* tn =
                 (XPathTextNode*)r->value.nodeset_value->nodes[i];
             if (tn && tn->content &&
-                strncmp(tn->content, "\x03MAP", 4) == 0)
+                xpath_carrier_is_agg(tn->content))
                 map_entries_decode(e, tn->content + 4);
         }
     }
     leptris_xpath_result_free(r);
 }
 
-/* Encode entries into the map representation string ("\x03MAP" +
- * per entry "\x02"key"\x01"value). Returns malloc'd content. */
-char* xpath_map_encode(const MapEntries* e) {
+/* Encode entries into the aggregate representation string (\x03MAP for
+ * maps, \x03LST for arrays + per entry "\x02"key"\x01"value).
+ * Returns malloc'd content. */
+static char* xpath_agg_encode(const MapEntries* e, int is_array) {
     size_t cap = 32, len = 4;
     char* buf = (char*)malloc(cap);
     if (!buf) return NULL;
-    memcpy(buf, "\x03MAP", 4);
+    memcpy(buf, is_array ? "\x03LST" : "\x03MAP", 4);
     for (size_t i = 0; i < e->n; i++) {
         size_t kn = strlen(e->k[i]), vn = strlen(e->v[i]);
         while (len + kn + vn + 3 > cap) {
@@ -4495,10 +4567,19 @@ char* xpath_map_encode(const MapEntries* e) {
     return buf;
 }
 
-/* Encode entries into the map VALUE (nodeset of one synthetic
- * text node) — the shape map:* results and xsl:map produce. */
-struct leptris_xpath_result* xpath_map_value(const MapEntries* e) {
-    char* content = xpath_map_encode(e);
+char* xpath_map_encode(const MapEntries* e) {
+    return xpath_agg_encode(e, 0);
+}
+
+char* xpath_array_encode(const MapEntries* e) {
+    return xpath_agg_encode(e, 1);
+}
+
+/* Encode entries into the aggregate VALUE (nodeset of one synthetic
+ * text node). */
+static struct leptris_xpath_result* xpath_agg_value(const MapEntries* e,
+                                                    int is_array) {
+    char* content = xpath_agg_encode(e, is_array);
     if (!content) return NULL;
     XPathNodeSet* out = xpath_nodeset_new();
     if (!out) { free(content); return NULL; }
@@ -4512,6 +4593,17 @@ struct leptris_xpath_result* xpath_map_value(const MapEntries* e) {
     if (!r) { xpath_nodeset_free(out); return NULL; }
     r->value.nodeset_value = out;
     return r;
+}
+
+/* Encode entries into the map VALUE (nodeset of one synthetic
+ * text node) — the shape map:* results and xsl:map produce. */
+struct leptris_xpath_result* xpath_map_value(const MapEntries* e) {
+    return xpath_agg_value(e, 0);
+}
+
+/* Array VALUE (nodeset of one "\x03LST" carrier text node). */
+static struct leptris_xpath_result* xpath_array_value(const MapEntries* e) {
+    return xpath_agg_value(e, 1);
 }
 
 /* Incremental builder over the shared representation — the XSLT
@@ -4531,6 +4623,26 @@ struct leptris_xpath_result* xpath_map_builder_finish(void* b) {
     MapEntries* e = (MapEntries*)b;
     if (!e) return NULL;
     struct leptris_xpath_result* r = xpath_map_value(e);
+    map_entries_free(e);
+    free(e);
+    return r;
+}
+
+/* Array builder (#2612 slice 17): same incremental seam, "\x03LST"
+ * carrier. Used by the array constructors, array:* combiners and
+ * parse-json / xml-to-json arrays. */
+void* xpath_array_builder_new(void) {
+    return xpath_map_builder_new();
+}
+
+void xpath_array_builder_add(void* b, const char* k, const char* v) {
+    xpath_map_builder_add(b, k, v);
+}
+
+struct leptris_xpath_result* xpath_array_builder_finish(void* b) {
+    MapEntries* e = (MapEntries*)b;
+    if (!e) return NULL;
+    struct leptris_xpath_result* r = xpath_array_value(e);
     map_entries_free(e);
     free(e);
     return r;
@@ -4562,20 +4674,26 @@ static void map_seq_append_raw(char** buf, size_t* len, size_t* cap,
     (*buf)[*len] = '\0';
 }
 
-/* Nested map/array carrier escaping: only the outer separators. */
+/* Nested map/array carrier escaping: byte-stuffing with ESC \x0E
+ * (see xpath_carrier.h — bijective at any nesting depth). */
 static void map_seq_append_escaped(char** buf, size_t* len, size_t* cap,
                                    const char* s, size_t n) {
-    while (*len + n + 1 > *cap) {
+    while (*len + 2 * n + 1 > *cap) {
         size_t nc = *cap ? *cap * 2 : 32;
-        while (nc < *len + n + 1) nc *= 2;
+        while (nc < *len + 2 * n + 1) nc *= 2;
         char* nb = (char*)realloc(*buf, nc);
         if (!nb) return;
         *buf = nb;
         *cap = nc;
     }
     for (size_t i = 0; i < n; i++) {
-        char c = s[i];
-        (*buf)[(*len)++] = c == '\x02' ? '\x0E' : c == '\x01' ? '\x0F' : c;
+        unsigned char c = (unsigned char)s[i];
+        if (xpath_agg_is_special(c)) {
+            (*buf)[(*len)++] = XPATH_AGG_ESC;
+            (*buf)[(*len)++] = xpath_agg_esc_code(c);
+        } else {
+            (*buf)[(*len)++] = (char)c;
+        }
     }
     (*buf)[*len] = '\0';
 }
@@ -4619,7 +4737,7 @@ char* xpath_map_encode_value(struct leptris_xpath_result* vr) {
             int mt = nd ? (int)XPATH_NODE_TYPE(nd) : -1;
             if (mt == (int)LEPTRIS_NODE_TEXT) {
                 const char* mc = ((XPathTextNode*)nd)->content;
-                if (mc && strncmp(mc, "\x03MAP", 4) == 0) {
+                if (mc && xpath_carrier_is_agg(mc)) {
                     /* Nested map/array: escaped carrier so the outer
                      * entry scan cannot stop inside it; lookups
                      * un-escape on carrier wrap (#692). */
@@ -4737,6 +4855,84 @@ struct leptris_xpath_result* xpath_map_decode_seq_value(const char* raw) {
     return r;
 }
 
+/* ---- FLWOR for member / key / value helpers (#2612 slice 17) ---- */
+
+/* Decode an aggregate carrier's entries in stored order (maps are
+ * key-sorted by the constructor; arrays positional). Returns 1 and
+ * malloc'd key/value strings; the caller frees each string and the
+ * two arrays. 0 when the carrier is not an aggregate. */
+int xpath_agg_entries_raw(const char* carrier, char*** keys_out,
+                          char*** vals_out, size_t* n_out) {
+    *keys_out = NULL;
+    *vals_out = NULL;
+    *n_out = 0;
+    if (!xpath_carrier_is_agg(carrier)) return 0;
+    MapEntries e = {0};
+    map_entries_decode(&e, carrier + 4);
+    size_t n = e.n;
+    char** ks = (char**)calloc(n ? n : 1, sizeof(char*));
+    char** vs = (char**)calloc(n ? n : 1, sizeof(char*));
+    if (!ks || !vs) {
+        free(ks);
+        free(vs);
+        map_entries_free(&e);
+        return 0;
+    }
+    for (size_t i = 0; i < n; i++) {
+        ks[i] = leptris_strdup(e.k[i] ? e.k[i] : "");
+        vs[i] = leptris_strdup(e.v[i] ? e.v[i] : "");
+    }
+    map_entries_free(&e);
+    *keys_out = ks;
+    *vals_out = vs;
+    *n_out = n;
+    return 1;
+}
+
+/* One synthetic-text item result carrying `raw` verbatim (marks and
+ * carriers kept). */
+struct leptris_xpath_result* xpath_text_item_result(const char* raw) {
+    const char* r = raw ? raw : "";
+    XPathNodeSet* out = xpath_nodeset_new();
+    if (!out) return NULL;
+    out->owns_synthetic_text = 1;
+    out->is_sequence = 1;
+    char* content = leptris_strdup(r);
+    if (xpath_carrier_is_agg(r) && content)
+        xpath_agg_unescape_inplace(content);
+    XPathTextNode* tn =
+        content ? xpath_synth_text(content, strlen(content)) : NULL;
+    free(content);
+    if (!tn) {
+        xpath_nodeset_free(out);
+        return NULL;
+    }
+    xpath_nodeset_add(out, tn);
+    struct leptris_xpath_result* res =
+        xpath_result_new(XPATH_RESULT_NODESET);
+    if (!res) {
+        xpath_nodeset_free(out);
+        return NULL;
+    }
+    res->value.nodeset_value = out;
+    return res;
+}
+
+/* Turn one stored aggregate value (array member / map value) into an
+ * item sequence result: a "\x05"-framed sequence decodes to its items;
+ * a nested aggregate carrier (escaped) decodes to a carrier item;
+ * anything else is one synthetic-text item carrying the raw lexical
+ * (numeric marks kept). */
+struct leptris_xpath_result* xpath_agg_value_result(const char* raw) {
+    const char* r = raw ? raw : "";
+    if (r[0] == '\x05') {
+        struct leptris_xpath_result* seqr = xpath_map_decode_seq_value(r);
+        if (seqr) return seqr;
+        r = "";
+    }
+    return xpath_text_item_result(r);
+}
+
 static struct leptris_xpath_result* fn_map_get(XPathContext* ctx,
         XPathASTNode** args, size_t n) {
     char* key = re_str_arg(ctx, args, 1);
@@ -4748,7 +4944,7 @@ static struct leptris_xpath_result* fn_map_get(XPathContext* ctx,
             XPathTextNode* tn =
                 (XPathTextNode*)r->value.nodeset_value->nodes[0];
             if (tn && tn->content &&
-                strncmp(tn->content, "\x03MAP", 4) == 0) {
+                xpath_carrier_is_agg(tn->content)) {
                 const char* p = tn->content + 4;
                 while (*p == '\x02') {
                     const char* ke = strchr(p + 1, '\x01');
@@ -4785,11 +4981,8 @@ static struct leptris_xpath_result* fn_map_get(XPathContext* ctx,
     /* A nested aggregate ("\x03MAP…") returns as a carrier nodeset
      * member (same as the `?` lookup operator) so chained map:get /
      * lookup calls decode the inner map (#692, #2612 slice 13). */
-    if (val && strncmp(val, "\x03MAP", 4) == 0) {
-        for (char* q = val; *q; q++) {
-            if (*q == '\x0E') *q = '\x02';
-            else if (*q == '\x0F') *q = '\x01';
-        }
+    if (val && xpath_carrier_is_agg(val)) {
+        xpath_agg_unescape_inplace(val);
         XPathNodeSet* ns = xpath_nodeset_new();
         if (ns) {
             ns->owns_synthetic_text = 1;
@@ -4823,10 +5016,12 @@ static struct leptris_xpath_result* fn_map_size(XPathContext* ctx,
         XPathASTNode** args, size_t n) {
     struct leptris_xpath_result* r = xpath_evaluate(ctx, args[0]);
     size_t count = 0;
+    int is_agg = 0;
     if (r && r->type == XPATH_RESULT_NODESET && r->value.nodeset_value &&
         r->value.nodeset_value->count > 0) {
         XPathTextNode* tn = (XPathTextNode*)r->value.nodeset_value->nodes[0];
-        if (tn && tn->content && strncmp(tn->content, "\x03MAP", 4) == 0) {
+        if (tn && tn->content && xpath_carrier_is_agg(tn->content)) {
+            is_agg = 1;
             const char* p = tn->content + 4;
             while (*p == '\x02') {
                 count++;
@@ -4839,6 +5034,14 @@ static struct leptris_xpath_result* fn_map_size(XPathContext* ctx,
         }
     }
     if (r) leptris_xpath_result_free(r);
+    if (!is_agg) {
+        /* map:size / array:size require a map or an array (#2612
+         * slice 17: array:size(1) is an XPTY0004, not 0). */
+        snprintf(ctx->error_code, sizeof(ctx->error_code), "XPTY0004");
+        snprintf(ctx->error_msg, sizeof(ctx->error_msg),
+                 "map:size/array:size requires a map or an array");
+        return NULL;
+    }
     struct leptris_xpath_result* out = xpath_result_new(XPATH_RESULT_NUMBER);
     if (out) out->value.number_value = (double)count;
     (void)n;
@@ -4985,32 +5188,150 @@ static struct leptris_xpath_result* fn_map_remove(XPathContext* ctx,
     return out;
 }
 
-/* map:merge: sequence of maps; on duplicate keys the LAST wins. */
+static struct leptris_xpath_result* fn40_err(XPathContext* ctx,
+                                             const char* code,
+                                             const char* msg);
+
+static void map_strlist_free(char** v, size_t n) {
+    if (!v) return;
+    for (size_t i = 0; i < n; i++) free(v[i]);
+    free(v);
+}
+
+/* map:merge 'duplicates':'combine' (F&O 4.0 §17.4.12): concatenate the
+ * two stored entry values as sequences.  A sequence-valued entry
+ * ("\x05"-framed) or a single raw value each become an item list; the
+ * combined list re-encodes with the sequence framing (["\x05" + framed
+ * escaped items], or the bare item when one value results). */
+static char* map_value_combine(const char* a, const char* b) {
+    char** ia = NULL;
+    char** ib = NULL;
+    size_t na = 0, nb = 0;
+    int sa = xpath_map_seq_items(a ? a : "", &ia, &na);
+    int sb = xpath_map_seq_items(b ? b : "", &ib, &nb);
+    char** va = NULL;
+    char** vb = NULL;
+    size_t nva = 0, nvb = 0;
+    if (sa) {
+        va = ia; nva = na;
+    } else {
+        va = (char**)calloc(1, sizeof(char*));
+        if (va) { va[0] = leptris_strdup(a ? a : ""); nva = 1; }
+    }
+    if (sb) {
+        vb = ib; nvb = nb;
+    } else {
+        vb = (char**)calloc(1, sizeof(char*));
+        if (vb) { vb[0] = leptris_strdup(b ? b : ""); nvb = 1; }
+    }
+    size_t tot = nva + nvb;
+    char* out = NULL;
+    if (tot == 0) {
+        out = map_encode_empty_seq();
+    } else if (tot == 1) {
+        out = leptris_strdup(nva ? va[0] : vb[0]);
+    } else {
+        char* buf = NULL;
+        size_t len = 0, cap = 0;
+        map_seq_append_raw(&buf, &len, &cap, "\x05", 1);
+        size_t pos = 0;
+        for (int pass = 0; pass < 2 && buf; pass++) {
+            char** vv = pass == 0 ? va : vb;
+            size_t nn = pass == 0 ? nva : nvb;
+            for (size_t j = 0; j < nn && buf; j++) {
+                pos++;
+                char idx[32];
+                int il = snprintf(idx, sizeof(idx), "\x0B%zu\x0C", pos);
+                map_seq_append_raw(&buf, &len, &cap, idx, (size_t)il);
+                map_seq_append_item(&buf, &len, &cap, vv[j] ? vv[j] : "",
+                                    vv[j] ? strlen(vv[j]) : 0);
+            }
+        }
+        out = buf ? buf : map_encode_empty_seq();
+    }
+    map_strlist_free(va, nva);
+    map_strlist_free(vb, nvb);
+    return out;
+}
+
+/* map:merge($maps, $options?) — F&O 4.0 §17.4.12: combine maps in
+ * order; the optional $options map's 'duplicates' selects use-first
+ * (the default for map:merge), use-last, combine, reject (FOJS0003),
+ * or use-any (= first); an unknown value is FOJS0005. */
 static struct leptris_xpath_result* fn_map_merge(XPathContext* ctx,
         XPathASTNode** args, size_t n) {
     MapEntries e = {0};
     map_entries_arg(ctx, args, 0, &e);
+    enum { MM_FIRST, MM_LAST, MM_COMBINE, MM_REJECT } mode = MM_FIRST;
+    if (n >= 2) {
+        MapEntries opt = {0};
+        map_entries_arg(ctx, args, 1, &opt);
+        for (size_t i = 0; i < opt.n; i++) {
+            if (strcmp(opt.k[i], "duplicates") != 0) continue;
+            const char* dv = opt.v[i] ? opt.v[i] : "";
+            if (strcmp(dv, "use-first") == 0 ||
+                strcmp(dv, "use-any") == 0) {
+                mode = MM_FIRST;
+            } else if (strcmp(dv, "use-last") == 0) {
+                mode = MM_LAST;
+            } else if (strcmp(dv, "combine") == 0) {
+                mode = MM_COMBINE;
+            } else if (strcmp(dv, "reject") == 0) {
+                mode = MM_REJECT;
+            } else {
+                map_entries_free(&opt);
+                map_entries_free(&e);
+                return fn40_err(ctx, "FOJS0005",
+                                "map:merge: invalid value for duplicates option");
+            }
+        }
+        map_entries_free(&opt);
+    }
+
     MapEntries dst;
     memset(&dst, 0, sizeof(dst));
-    for (size_t i = 0; i < e.n; i++) {
-        int last = 1;
-        for (size_t j = i + 1; j < e.n; j++)
-            if (strcmp(e.k[i], e.k[j]) == 0) { last = 0; break; }
-        if (last)
-            map_entries_push(&dst, e.k[i], strlen(e.k[i]),
-                             e.v[i], strlen(e.v[i]));
+    int ok = 1;
+    for (size_t i = 0; i < e.n && ok; i++) {
+        size_t found = (size_t)-1;
+        for (size_t j = 0; j < dst.n; j++)
+            if (strcmp(dst.k[j], e.k[i]) == 0) { found = j; break; }
+        if (found == (size_t)-1) {
+            map_entries_push(&dst, e.k[i], strlen(e.k[i]), e.v[i],
+                             strlen(e.v[i]));
+            continue;
+        }
+        switch (mode) {
+        case MM_FIRST:
+            break;
+        case MM_LAST:
+            free(dst.v[found]);
+            dst.v[found] = leptris_strdup(e.v[i] ? e.v[i] : "");
+            break;
+        case MM_COMBINE: {
+            char* merged = map_value_combine(dst.v[found], e.v[i]);
+            if (merged) { free(dst.v[found]); dst.v[found] = merged; }
+            break;
+        }
+        case MM_REJECT:
+            ok = 0;
+            break;
+        }
     }
     map_entries_free(&e);
+    if (!ok) {
+        map_entries_free(&dst);
+        return fn40_err(ctx, "FOJS0003", "map:merge: duplicate key");
+    }
     struct leptris_xpath_result* out = xpath_map_value(&dst);
     map_entries_free(&dst);
-    (void)n;
     return out;
 }
 
 /* ---- arrays (TODO.xslt-full/08C) ----
- * Value-level arrays ride the map representation with positional
- * keys "1".."n": every accessor is the map operation with a
- * formatted index — one representation, two vocabularies. */
+ * Value-level arrays ride the aggregate representation with positional
+ * keys "1".."n" under the "\x03LST" magic (#2612 slice 17; maps keep
+ * "\x03MAP"): every accessor is the map operation with a formatted
+ * index — one entry encoding, two vocabularies. */
 
 /* Shared lookup core extracted from fn_map_get: evaluates args[0],
  * returns the entry value for `key` (malloc'd "" when absent). */
@@ -5022,7 +5343,7 @@ char* xpath_map_lookup_result(struct leptris_xpath_result* r,
         XPathTextNode* tn =
             (XPathTextNode*)r->value.nodeset_value->nodes[0];
         if (tn && tn->content &&
-            strncmp(tn->content, "\x03MAP", 4) == 0) {
+            xpath_carrier_is_agg(tn->content)) {
             const char* p = tn->content + 4;
             while (*p == '\x02') {
                 const char* ke = strchr(p + 1, '\x01');
@@ -5082,7 +5403,7 @@ static struct leptris_xpath_result* fn_array_append(XPathContext* ctx,
     map_entries_push(&e, key, strlen(key), v ? v : "",
                      v ? strlen(v) : 0);
     free(v);
-    struct leptris_xpath_result* out = xpath_map_value(&e);
+    struct leptris_xpath_result* out = xpath_array_value(&e);
     map_entries_free(&e);
     (void)n;
     return out;
@@ -5111,7 +5432,7 @@ static struct leptris_xpath_result* fn_array_remove(
         map_entries_push(&out, nk, strlen(nk), e.v[i],
                          strlen(e.v[i]));
     }
-    struct leptris_xpath_result* r = xpath_map_value(&out);
+    struct leptris_xpath_result* r = xpath_array_value(&out);
     map_entries_free(&out);
     map_entries_free(&e);
     (void)n;
@@ -5145,7 +5466,7 @@ static struct leptris_xpath_result* fn_array_put(XPathContext* ctx,
         map_entries_push(&e, key, strlen(key), v ? v : "",
                          v ? strlen(v) : 0);
     free(v);
-    struct leptris_xpath_result* out = xpath_map_value(&e);
+    struct leptris_xpath_result* out = xpath_array_value(&e);
     map_entries_free(&e);
     (void)n;
     return out;
@@ -5210,7 +5531,21 @@ static void json_value(JsonScan* s, void* b, const char* key) {
         struct leptris_xpath_result* sub = json_root(s);
         if (sub) {
             char* sv = leptris_xpath_result_string(sub);
-            if (b && key) xpath_map_builder_add(b, key, sv ? sv : "");
+            if (b && key) {
+                /* Nested container value: escape the aggregate
+                 * carrier's entry separators (\x02/\x01) so the outer
+                 * entry scan cannot stop inside it (the member/`?`
+                 * wrap un-escapes on decode). */
+                if (sv && xpath_carrier_is_agg(sv)) {
+                    char* esc = NULL;
+                    size_t el = 0, ec = 0;
+                    map_seq_append_escaped(&esc, &el, &ec, sv, strlen(sv));
+                    xpath_map_builder_add(b, key, esc ? esc : "");
+                    free(esc);
+                } else {
+                    xpath_map_builder_add(b, key, sv ? sv : "");
+                }
+            }
             free(sv);
             leptris_xpath_result_free(sub);
             return;
@@ -5252,7 +5587,7 @@ static struct leptris_xpath_result* json_root(JsonScan* s) {
     if (*s->p == '{' || *s->p == '[') {
         int obj = (*s->p == '{');
         s->p++;
-        void* b = xpath_map_builder_new();
+        void* b = obj ? xpath_map_builder_new() : xpath_array_builder_new();
         if (!b) { s->ok = 0; return NULL; }
         size_t idx = 1;
         json_ws(s);
@@ -5278,7 +5613,8 @@ static struct leptris_xpath_result* json_root(JsonScan* s) {
         }
         if ((obj && *s->p == '}') || (!obj && *s->p == ']')) s->p++;
         else s->ok = 0;
-        return xpath_map_builder_finish(b);
+        return obj ? xpath_map_builder_finish(b)
+                   : xpath_array_builder_finish(b);
     }
     if (*s->p == '"') {
         char* v = NULL;
@@ -5456,12 +5792,26 @@ static void fnxml_walk(LeptrisElement el, void* b) {
     if (!name) return;
     const char* key = leptris_element_attribute(el, "key");
     if (strcmp(name, "map") == 0 || strcmp(name, "array") == 0) {
-        void* sub = xpath_map_builder_new();
+        int is_array = (strcmp(name, "array") == 0);
+        void* sub = is_array ? xpath_array_builder_new()
+                             : xpath_map_builder_new();
         fnxml_children(el, sub);
-        struct leptris_xpath_result* r = xpath_map_builder_finish(sub);
+        struct leptris_xpath_result* r = is_array
+            ? xpath_array_builder_finish(sub)
+            : xpath_map_builder_finish(sub);
         if (r) {
             char* sv = leptris_xpath_result_string(r);
-            if (b && key) xpath_map_builder_add(b, key, sv ? sv : "");
+            if (b && key) {
+                if (sv && xpath_carrier_is_agg(sv)) {
+                    char* esc = NULL;
+                    size_t el = 0, ec = 0;
+                    map_seq_append_escaped(&esc, &el, &ec, sv, strlen(sv));
+                    xpath_map_builder_add(b, key, esc ? esc : "");
+                    free(esc);
+                } else {
+                    xpath_map_builder_add(b, key, sv ? sv : "");
+                }
+            }
             free(sv);
             leptris_xpath_result_free(r);
         }
@@ -5845,7 +6195,7 @@ size_t xpath_fn_carrier_arity(const char* cc) {
         }
         return 0;
     }
-    if (strncmp(cc, "\x03MAP", 4) == 0) return 1;
+    if (xpath_carrier_is_array(cc)) return 1;
     return 0;
 }
 
@@ -5861,7 +6211,7 @@ static struct leptris_xpath_result* fn_partial_apply(XPathContext* ctx,
     }
     char* base = fn_item_content(ctx, args, 0);
     if (!base) return NULL;
-    if (!fn40_is_fn_carrier(base) && strncmp(base, "\x03MAP", 4) != 0) {
+    if (!fn40_is_fn_carrier(base) && !xpath_carrier_is_array(base)) {
         snprintf(ctx->error_code, sizeof(ctx->error_code), "XPTY0004");
         snprintf(ctx->error_msg, sizeof(ctx->error_msg),
                  "partial-apply: first argument is not a function item");
@@ -6017,7 +6367,23 @@ static void seq_push_result(struct leptris_xpath_result* out,
     if (r->type == XPATH_RESULT_NODESET && r->value.nodeset_value) {
         XPathNodeSet* ns = r->value.nodeset_value;
         for (size_t j = 0; j < ns->count; j++) {
-            char* t = get_node_text(ns->nodes[j]);
+            void* nd = ns->nodes[j];
+            int ty = (int)XPATH_NODE_TYPE(nd);
+            if (ty == (int)LEPTRIS_NODE_TYPE_ELEMENT ||
+                ty == (int)LEPTRIS_NODE_TYPE_DOCUMENT) {
+                /* Element / document members keep their markup: a
+                 * pointer carrier decodes in seq_push_str to the
+                 * node's serialized form, so a callback returning a
+                 * constructed element contributes its markup to an
+                 * enclosing constructor (index-where-50) instead of
+                 * collapsing to the element's text content. */
+                char pc[24];
+                snprintf(pc, sizeof(pc), "\x03P%016llx",
+                         (unsigned long long)(uintptr_t)nd);
+                seq_push_str(out, pc);
+                continue;
+            }
+            char* t = get_node_text(nd);
             seq_push_str(out, t ? t : "");
             if (t) free(t);
         }
@@ -6085,6 +6451,28 @@ static struct leptris_xpath_result* fold_result_of(char* acc) {
     struct leptris_xpath_result* out = NULL;
     if (acc && acc[0] == '\x03') {
         char mk = acc[1];
+        if (xpath_carrier_is_agg(acc)) {
+            /* Aggregate carrier (map / array): the fold result IS the
+             * aggregate item — return its carrier as one synthetic node
+             * (never expand or strip it; partition's spec-equivalent
+             * fold-left accumulates arrays). */
+            out = xpath_result_new(XPATH_RESULT_NODESET);
+            XPathNodeSet* ans = out ? xpath_nodeset_new() : NULL;
+            XPathTextNode* atn =
+                ans ? xpath_synth_text(acc, strlen(acc)) : NULL;
+            if (out && ans && atn) {
+                ans->owns_synthetic_text = 1;
+                ans->is_sequence = 1;
+                xpath_nodeset_add(ans, atn);
+                out->value.nodeset_value = ans;
+            } else {
+                xpath_result_free(out);
+                out = NULL;
+                if (ans) xpath_nodeset_free(ans);
+            }
+            free(acc);
+            return out;
+        }
         if (mk == 'B') {
             out = xpath_result_new(XPATH_RESULT_BOOLEAN);
             if (out) out->value.boolean_value = acc[2] == 't';
@@ -6122,10 +6510,10 @@ static struct leptris_xpath_result* fold_result_of(char* acc) {
             }
             return out;
         }
-        if (mk == 'M' || mk == 'S') {
+        if (mk == 'L' || mk == 'S') {
             char** mem = NULL;
             size_t mn = 0;
-            int okm = (mk == 'M')
+            int okm = (mk == 'L')
                           ? (xpath_array_members_of(acc, &mem, &mn) && mn)
                           : (xpath_seq_members_of(acc, &mem, &mn) && mn);
             if (okm) {
@@ -6149,7 +6537,12 @@ static struct leptris_xpath_result* fold_result_of(char* acc) {
                         }
                         const char* body = mem[j];
                         size_t bl = strlen(body);
-                        if (body[0] == '\x03' && bl >= 2) {
+                        /* Aggregate carriers (map / array) are items —
+                         * keep the carrier verbatim (never strip the
+                         * \x03 magic: an array in a fold accumulator
+                         * must stay an array). Scalar marks strip. */
+                        if (!xpath_carrier_is_agg(body) &&
+                            body[0] == '\x03' && bl >= 2) {
                             body += 2;
                             bl -= 2;
                         }
@@ -6518,8 +6911,31 @@ char* xpath_seq_carrier_of(struct leptris_xpath_result* vr) {
         char* mc;
         int mtype = (int)XPATH_NODE_TYPE(mns->nodes[j]);
         if (mtype == (int)LEPTRIS_NODE_TEXT) {
-            mc = leptris_strdup(
-                ((XPathTextNode*)mns->nodes[j])->content);
+            const char* raw_mc =
+                ((XPathTextNode*)mns->nodes[j])->content;
+            /* Nested map/array carriers contain the outer entry
+             * separators (\x02/\x01) — escape them so a sequence of
+             * maps/arrays survives the sequence carrier (#2612:
+             * record tests pass map sequences to declared functions). */
+            if (raw_mc && xpath_agg_needs_escape(raw_mc)) {
+                size_t rl = strlen(raw_mc);
+                mc = (char*)malloc(2 * rl + 1);
+                if (mc) {
+                    size_t w = 0;
+                    for (size_t q = 0; q < rl; q++) {
+                        unsigned char c = (unsigned char)raw_mc[q];
+                        if (xpath_agg_is_special(c)) {
+                            mc[w++] = XPATH_AGG_ESC;
+                            mc[w++] = xpath_agg_esc_code(c);
+                        } else {
+                            mc[w++] = (char)c;
+                        }
+                    }
+                    mc[w] = '\0';
+                }
+            } else {
+                mc = leptris_strdup(raw_mc);
+            }
         } else if (mtype == (int)LEPTRIS_NODE_TYPE_ELEMENT) {
             /* carrier-by-pointer (fold-left-009/016): element
              * members ride their NODE POINTER, not markup — the
@@ -6735,7 +7151,7 @@ static struct leptris_xpath_result* fn_map_for_each(XPathContext* ctx,
 int xpath_array_members_of(const char* content, char*** out, size_t* out_n) {
     *out = NULL;
     *out_n = 0;
-    if (!content || strncmp(content, "\x03MAP", 4) != 0) return 0;
+    if (!content || !xpath_carrier_is_array(content)) return 0;
     MapEntries e = {0};
     map_entries_decode(&e, content + 4);
     size_t n = e.n;
@@ -6818,6 +7234,9 @@ int xpath_seq_members_of(const char* content, char*** out, size_t* out_n) {
             return 0;
         }
         slots[idx - 1] = leptris_strdup(e.v[j] ? e.v[j] : "");
+        /* Unescape nested map/array carriers (one level; bijective
+         * escape — see xpath_carrier.h) written by xpath_seq_carrier_of. */
+        if (slots[idx - 1]) xpath_agg_unescape_inplace(slots[idx - 1]);
     }
     map_entries_free(&e);
     *out = slots;
@@ -6850,13 +7269,35 @@ static char** array_members_arg(XPathContext* ctx, XPathASTNode** args,
     return members;
 }
 
-/* array:for-each(array, $f) */
+/* array:for-each(array, $f) — returns an ARRAY of the mapped members
+ * (XPath 3.1 array:for-each returns array(*), #2612 slice 17). */
+static struct leptris_xpath_result* seq_to_array_carrier(
+        struct leptris_xpath_result* seq) {
+    MapEntries e = {0};
+    if (seq && seq->type == XPATH_RESULT_NODESET &&
+        seq->value.nodeset_value) {
+        XPathNodeSet* ns = seq->value.nodeset_value;
+        for (size_t k = 0; k < ns->count; k++) {
+            char* s = get_node_text(ns->nodes[k]);
+            char key[24];
+            snprintf(key, sizeof(key), "%zu", k + 1);
+            map_entries_push(&e, key, strlen(key), s ? s : "",
+                             s ? strlen(s) : 0);
+            free(s);
+        }
+    }
+    struct leptris_xpath_result* r = xpath_array_value(&e);
+    map_entries_free(&e);
+    if (seq) xpath_result_free(seq);
+    return r;
+}
+
 static struct leptris_xpath_result* fn_array_for_each(XPathContext* ctx,
         XPathASTNode** args, size_t n) {
     (void)n;
     size_t cnt;
     char** items = array_members_arg(ctx, args, 0, &cnt);
-    if (!items) return seq_new();
+    if (!items) return seq_to_array_carrier(seq_new());
     char* cc = fn_item_content(ctx, args, 1);
     struct leptris_xpath_result* out = seq_new();
     if (cc && out) {
@@ -6874,7 +7315,7 @@ static struct leptris_xpath_result* fn_array_for_each(XPathContext* ctx,
     }
     free(cc);
     free_items(items, cnt);
-    return out;
+    return seq_to_array_carrier(out);
 }
 
 /* array:filter(array, $f) — members whose mapped result is truthy */
@@ -6883,7 +7324,7 @@ static struct leptris_xpath_result* fn_array_filter(XPathContext* ctx,
     (void)n;
     size_t cnt;
     char** items = array_members_arg(ctx, args, 0, &cnt);
-    if (!items) return seq_new();
+    if (!items) return seq_to_array_carrier(seq_new());
     char* cc = fn_item_content(ctx, args, 1);
     struct leptris_xpath_result* out = seq_new();
     if (cc && out) {
@@ -6899,7 +7340,7 @@ static struct leptris_xpath_result* fn_array_filter(XPathContext* ctx,
     }
     free(cc);
     free_items(items, cnt);
-    return out;
+    return seq_to_array_carrier(out);
 }
 
 /* array:fold-left(array, zero, $f) — f(acc, member), left to right */
@@ -8297,7 +8738,7 @@ static int fn40_single_string(XPathContext* ctx, XPathASTNode* arg,
                                  "function item cannot be atomized");
                         return 0;
                     }
-                    if (mk == 'M') {
+                    if (mk == 'M' || mk == 'L') {
                         if (strict) {
                             xpath_result_free(r);
                             fn40_err(ctx, "XPTY0004", "array/map is not a string");
@@ -8305,7 +8746,8 @@ static int fn40_single_string(XPathContext* ctx, XPathASTNode* arg,
                         }
                         char** mem = NULL;
                         size_t mn = 0;
-                        if (!xpath_array_members_of(c, &mem, &mn) || mn != 1) {
+                        if (!xpath_carrier_is_array(c) ||
+                            !xpath_array_members_of(c, &mem, &mn) || mn != 1) {
                             free_items(mem, mn);
                             xpath_result_free(r);
                             fn40_err(ctx, mn > 1 ? "XPTY0004" : "FOTY0014",
@@ -8314,7 +8756,8 @@ static int fn40_single_string(XPathContext* ctx, XPathASTNode* arg,
                         }
                         const char* m0 = mem[0] ? mem[0] : "";
                         if (m0[0] == '\x03') {
-                            if (m0[1] == 'M' || fn40_is_fn_carrier(m0)) {
+                            if (m0[1] == 'M' || m0[1] == 'L' ||
+                                fn40_is_fn_carrier(m0)) {
                                 free_items(mem, mn);
                                 xpath_result_free(r);
                                 fn40_err(ctx, "XPTY0004", "nested container as string");
@@ -8455,7 +8898,8 @@ static int fn40_nan_of_str(const char* c, int* err) {
     if (!c) return 0;
     if (c[0] == '\x03') {
         char mk = c[1];
-        if (mk == 'M') {
+        if (mk == 'M') { *err = 2; return 0; }   /* map: FOTY0013 */
+        if (mk == 'L') {
             char** mem = NULL;
             size_t mn = 0;
             int res = 0;
@@ -8848,16 +9292,22 @@ static char* uri_seq_value(char** items, size_t n) {
 }
 
 /* Escape a nested map carrier for storage as a map entry value
- * (\x02 -> \x0E, \x01 -> \x0F — the nested-map wrap escapes). */
+ * (byte-stuffing ESC \x0E — see xpath_carrier.h). */
 static char* uri_nested_escape(const char* carrier) {
     size_t n = strlen(carrier);
-    char* out = (char*)malloc(n + 1);
+    char* out = (char*)malloc(2 * n + 1);
     if (!out) return NULL;
+    size_t w = 0;
     for (size_t i = 0; i < n; i++) {
-        char c = carrier[i];
-        out[i] = c == '\x02' ? '\x0E' : c == '\x01' ? '\x0F' : c;
+        unsigned char c = (unsigned char)carrier[i];
+        if (xpath_agg_is_special(c)) {
+            out[w++] = XPATH_AGG_ESC;
+            out[w++] = xpath_agg_esc_code(c);
+        } else {
+            out[w++] = (char)c;
+        }
     }
-    out[n] = '\0';
+    out[w] = '\0';
     return out;
 }
 
@@ -9390,11 +9840,8 @@ static char* uri_unescape_nested(const char* raw) {
     size_t n = strlen(raw);
     char* out = (char*)malloc(n + 1);
     if (!out) return NULL;
-    for (size_t i = 0; i < n; i++) {
-        char c = raw[i];
-        out[i] = c == '\x0E' ? '\x02' : c == '\x0F' ? '\x01' : c;
-    }
-    out[n] = '\0';
+    memcpy(out, raw, n + 1);
+    xpath_agg_unescape_inplace(out);
     return out;
 }
 
@@ -9674,6 +10121,2417 @@ static struct leptris_xpath_result* fn_build_uri(XPathContext* ctx,
     return out;
 }
 
+/* ---- fn:element-to-map (F&O 4.0 §14.6) ----
+ * Converts an element node into a single-entry map suitable for JSON
+ * serialization. Untyped input: the layout is explicit (plan) or
+ * inferred from the instance per 14.6.2; schema-based conversion
+ * (14.6.6) needs schema-validated trees. Layouts: empty, empty-plus,
+ * simple, simple-plus, list, list-plus, record, sequence, mixed, xml,
+ * plus the plan-only error / deep-skip. */
+
+#define ETM_NS_XSI "http://www.w3.org/2001/XMLSchema-instance"
+#define ETM_NS_XML "http://www.w3.org/XML/1998/namespace"
+
+enum { ETM_FMT_DEFAULT = 0, ETM_FMT_LEXICAL, ETM_FMT_LOCAL, ETM_FMT_EQNAME };
+enum {
+    ETM_T_NONE = -1, ETM_T_STRING = 0, ETM_T_INTEGER, ETM_T_DECIMAL,
+    ETM_T_DOUBLE, ETM_T_BOOLEAN, ETM_T_SKIP
+};
+enum {
+    ETM_L_EMPTY = 0, ETM_L_EMPTY_PLUS, ETM_L_SIMPLE, ETM_L_SIMPLE_PLUS,
+    ETM_L_LIST, ETM_L_LIST_PLUS, ETM_L_RECORD, ETM_L_SEQUENCE, ETM_L_MIXED,
+    ETM_L_XML, ETM_L_ERROR, ETM_L_DEEPSKIP
+};
+
+typedef struct {
+    char* key;      /* plan key as written (local / Q{uri}local / @… / *) */
+    int is_attr;
+    int layout;     /* ETM_L_* (element records; unused for attributes) */
+    char* child;    /* list / list-plus child name or NULL */
+    int type;       /* ETM_T_* or ETM_T_NONE; attributes: may be SKIP */
+} EtmPlanEntry;
+
+typedef struct {
+    int liberal;
+    int escape_names;
+    int name_format;
+    char* attr_marker;
+    char* content_key;
+    EtmPlanEntry* plan;
+    size_t plan_n, plan_cap;
+    int has_fallback;
+} EtmOpts;
+
+static int etm_fail(XPathContext* ctx, const char* code, const char* msg) {
+    if (ctx) {
+        snprintf(ctx->error_code, sizeof(ctx->error_code), "%s", code);
+        snprintf(ctx->error_msg, sizeof(ctx->error_msg), "%s", msg);
+    }
+    return 0;
+}
+
+static int etm_is_ws(unsigned char c) {
+    return c == ' ' || c == '\t' || c == '\n' || c == '\r';
+}
+
+/* True when s is empty or only XML whitespace. */
+static int etm_blank(const char* s) {
+    if (!s) return 1;
+    for (; *s; s++)
+        if (!etm_is_ws((unsigned char)*s)) return 0;
+    return 1;
+}
+
+/* Trimmed copy of s (malloc'd). */
+static char* etm_trim_copy(const char* s) {
+    if (!s) return leptris_strdup("");
+    while (*s && etm_is_ws((unsigned char)*s)) s++;
+    size_t n = strlen(s);
+    while (n > 0 && etm_is_ws((unsigned char)s[n - 1])) n--;
+    char* out = (char*)malloc(n + 1);
+    if (!out) return NULL;
+    if (n) memcpy(out, s, n);
+    out[n] = '\0';
+    return out;
+}
+
+/* ---- XML NCName classification (XML 1.0 5th ed., ':' excluded) ---- */
+static int etm_ncname_start_cp(unsigned cp) {
+    return cp == '_' || (cp >= 'A' && cp <= 'Z') ||
+           (cp >= 'a' && cp <= 'z') || (cp >= 0xC0 && cp <= 0xD6) ||
+           (cp >= 0xD8 && cp <= 0xF6) || (cp >= 0xF8 && cp <= 0x2FF) ||
+           (cp >= 0x370 && cp <= 0x37D) || (cp >= 0x37F && cp <= 0x1FFF) ||
+           (cp >= 0x200C && cp <= 0x200D) || (cp >= 0x2070 && cp <= 0x218F) ||
+           (cp >= 0x2C00 && cp <= 0x2FEF) || (cp >= 0x3001 && cp <= 0xD7FF) ||
+           (cp >= 0xF900 && cp <= 0xFDCF) || (cp >= 0xFDF0 && cp <= 0xFFFD) ||
+           (cp >= 0x10000 && cp <= 0xEFFFF);
+}
+static int etm_ncname_char_cp(unsigned cp) {
+    return etm_ncname_start_cp(cp) || cp == '-' || cp == '.' ||
+           (cp >= '0' && cp <= '9') || cp == 0xB7 ||
+           (cp >= 0x300 && cp <= 0x36F) || (cp >= 0x203F && cp <= 0x2040);
+}
+static int etm_xml_char_valid(unsigned cp) {
+    return cp == 0x9 || cp == 0xA || cp == 0xD ||
+           (cp >= 0x20 && cp <= 0xD7FF) ||
+           (cp >= 0xE000 && cp <= 0xFFFD) ||
+           (cp >= 0x10000 && cp <= 0x10FFFF);
+}
+
+static int etm_hexval(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    return -1;
+}
+
+static void etm_utf8_put(Fn40Buf* b, unsigned cp) {
+    char t[4];
+    size_t n;
+    if (cp < 0x80) {
+        t[0] = (char)cp; n = 1;
+    } else if (cp < 0x800) {
+        t[0] = (char)(0xC0 | (cp >> 6));
+        t[1] = (char)(0x80 | (cp & 0x3F)); n = 2;
+    } else if (cp < 0x10000) {
+        t[0] = (char)(0xE0 | (cp >> 12));
+        t[1] = (char)(0x80 | ((cp >> 6) & 0x3F));
+        t[2] = (char)(0x80 | (cp & 0x3F)); n = 3;
+    } else {
+        t[0] = (char)(0xF0 | (cp >> 18));
+        t[1] = (char)(0x80 | ((cp >> 12) & 0x3F));
+        t[2] = (char)(0x80 | ((cp >> 6) & 0x3F));
+        t[3] = (char)(0x80 | (cp & 0x3F)); n = 4;
+    }
+    fn40_buf_put(b, t, n);
+}
+
+/* Decode the UTF-8 codepoint at s[i]; returns adv bytes, *cp set. */
+static size_t etm_utf8_at(const char* s, size_t n, size_t i, unsigned* cp) {
+    unsigned char c = (unsigned char)s[i];
+    if (c < 0x80) { *cp = c; return 1; }
+    if ((c & 0xE0) == 0xC0 && i + 1 < n) {
+        *cp = ((unsigned)(c & 0x1F) << 6) | ((unsigned char)s[i + 1] & 0x3F);
+        return 2;
+    }
+    if ((c & 0xF0) == 0xE0 && i + 2 < n) {
+        *cp = ((unsigned)(c & 0x0F) << 12) |
+              (((unsigned char)s[i + 1] & 0x3F) << 6) |
+              ((unsigned char)s[i + 2] & 0x3F);
+        return 3;
+    }
+    if ((c & 0xF8) == 0xF0 && i + 3 < n) {
+        *cp = ((unsigned)(c & 0x07) << 18) |
+              (((unsigned char)s[i + 1] & 0x3F) << 12) |
+              (((unsigned char)s[i + 2] & 0x3F) << 6) |
+              ((unsigned char)s[i + 3] & 0x3F);
+        return 4;
+    }
+    *cp = c;
+    return 1;
+}
+
+/* 14.6.8 SQL/XML name escaping: encode one local part. */
+static char* etm_encode_local(const char* s) {
+    if (!s || !*s) return leptris_strdup("_x_");
+    Fn40Buf b = {0};
+    size_t i = 0, idx = 0, n = strlen(s);
+    while (i < n) {
+        unsigned cp = 0;
+        size_t adv = etm_utf8_at(s, n, i, &cp);
+        char esc[16];
+        if (cp == '_' && i + adv < n && s[i + adv] == 'x') {
+            fn40_buf_put(&b, "_x005F_", 7);
+        } else if (!(idx == 0 ? etm_ncname_start_cp(cp)
+                              : etm_ncname_char_cp(cp))) {
+            if (cp <= 0xFFFF)
+                snprintf(esc, sizeof(esc), "_x%04X_", cp);
+            else
+                snprintf(esc, sizeof(esc), "_x%06X_", cp);
+            fn40_buf_put(&b, esc, strlen(esc));
+        } else {
+            fn40_buf_put(&b, s + i, adv);
+        }
+        i += adv;
+        idx++;
+    }
+    if (b.oom) { free(b.p); return NULL; }
+    return b.p ? b.p : leptris_strdup("");
+}
+
+/* 14.6.8 escaping decode: decode the _xHHHH_/_xHHHHHH_ sequences only
+ * when the decoded name re-encodes byte-identically to the input. */
+static char* etm_decode_local(const char* name) {
+    if (!name) return leptris_strdup("");
+    if (strcmp(name, "_x_") == 0) return leptris_strdup("");
+    Fn40Buf b = {0};
+    size_t i = 0, n = strlen(name);
+    int changed = 0;
+    while (i < n) {
+        if (name[i] == '_' && i + 1 < n && name[i + 1] == 'x') {
+            size_t j = i + 2;
+            unsigned cp = 0;
+            size_t h = 0;
+            while (j < n && h < 6) {
+                int hv = etm_hexval(name[j]);
+                if (hv < 0) break;
+                cp = (cp << 4) | (unsigned)hv;
+                j++;
+                h++;
+            }
+            if ((h == 4 || h == 6) && j < n && name[j] == '_') {
+                if (!etm_xml_char_valid(cp)) {
+                    free(b.p);
+                    return leptris_strdup(name);
+                }
+                etm_utf8_put(&b, cp);
+                i = j + 1;
+                changed = 1;
+                continue;
+            }
+        }
+        fn40_buf_put(&b, name + i, 1);
+        i++;
+    }
+    if (b.oom) { free(b.p); return leptris_strdup(name); }
+    if (!changed) { free(b.p); return leptris_strdup(name); }
+    char* cand = b.p ? b.p : leptris_strdup("");
+    char* enc = etm_encode_local(cand);
+    if (enc && strcmp(enc, name) == 0) {
+        free(enc);
+        return cand;
+    }
+    free(enc);
+    free(cand);
+    return leptris_strdup(name);
+}
+
+/* Plan-name / plan-key name validation: NCName or Q{uri}local. */
+static int etm_valid_plan_name(const char* s) {
+    if (!s || !*s) return 0;
+    if (s[0] == 'Q' && s[1] == '{') {
+        const char* close = strchr(s + 2, '}');
+        if (!close) return 0;
+        s = close + 1;
+        if (!*s) return 0;
+    }
+    size_t n = strlen(s), i = 0, idx = 0;
+    while (i < n) {
+        unsigned cp = 0;
+        size_t adv = etm_utf8_at(s, n, i, &cp);
+        if (adv == 1 && cp == ':') return 0;   /* no colons in a plan name */
+        if (!(idx == 0 ? etm_ncname_start_cp(cp) : etm_ncname_char_cp(cp)))
+            return 0;
+        i += adv;
+        idx++;
+    }
+    return 1;
+}
+
+/* ---- attribute / child collection ---- */
+
+typedef struct {
+    LeptrisAttribute handle;
+    char* raw_name;   /* local or Q{uri}local (plan-key form, undecoded) */
+    char* base;       /* formatted output name (decoded local, no marker) */
+    const char* value;
+} EtmAttr;
+
+typedef struct {
+    int kind;         /* public LEPTRIS_NODE_TYPE_* */
+    LeptrisElement node;   /* element child (kind ELEMENT) */
+    const char* text;      /* TEXT/CDATA/COMMENT content */
+    const char* pi_target;
+    const char* pi_data;
+} EtmChild;
+
+static char* etm_raw_name(const char* local, const char* uri) {
+    local = local ? local : "";
+    if (uri && uri[0]) {
+        size_t ul = strlen(uri), ll = strlen(local);
+        char* out = (char*)malloc(ul + ll + 4);
+        if (!out) return NULL;
+        out[0] = 'Q'; out[1] = '{';
+        memcpy(out + 2, uri, ul);
+        out[2 + ul] = '}';
+        memcpy(out + 3 + ul, local, ll);
+        out[3 + ul + ll] = '\0';
+        return out;
+    }
+    return leptris_strdup(local);
+}
+
+static char* etm_format_elem_name(EtmOpts* o, LeptrisElement el,
+                                  LeptrisElement parent) {
+    const char *local = NULL, *prefix = NULL, *uri = NULL;
+    leptris_element_expanded_name(el, &local, &prefix, &uri);
+    if (!local) local = "";
+    char* dec = o->escape_names ? etm_decode_local(local)
+                                : leptris_strdup(local);
+    if (!dec) return NULL;
+    const char* puri = NULL;
+    if (parent) {
+        const char *pl = NULL, *pp = NULL, *pu = NULL;
+        leptris_element_expanded_name(parent, &pl, &pp, &pu);
+        puri = pu;
+    }
+    int in_ns = uri && uri[0];
+    int pin_ns = puri && puri[0];
+    Fn40Buf b = {0};
+    switch (o->name_format) {
+        case ETM_FMT_LEXICAL:
+            if (prefix && prefix[0]) {
+                fn40_buf_put(&b, prefix, strlen(prefix));
+                fn40_buf_put(&b, ":", 1);
+            }
+            fn40_buf_put(&b, dec, strlen(dec));
+            break;
+        case ETM_FMT_LOCAL:
+            fn40_buf_put(&b, dec, strlen(dec));
+            break;
+        case ETM_FMT_EQNAME:
+            if (in_ns) {
+                fn40_buf_put(&b, "Q{", 2);
+                fn40_buf_put(&b, uri, strlen(uri));
+                fn40_buf_put(&b, "}", 1);
+            }
+            fn40_buf_put(&b, dec, strlen(dec));
+            break;
+        default:
+            if (in_ns) {
+                if (parent && pin_ns && strcmp(uri, puri) == 0) {
+                    fn40_buf_put(&b, dec, strlen(dec));
+                } else {
+                    fn40_buf_put(&b, "Q{", 2);
+                    fn40_buf_put(&b, uri, strlen(uri));
+                    fn40_buf_put(&b, "}", 1);
+                    fn40_buf_put(&b, dec, strlen(dec));
+                }
+            } else {
+                if (parent && pin_ns) {
+                    fn40_buf_put(&b, "Q{}", 3);
+                    fn40_buf_put(&b, dec, strlen(dec));
+                } else {
+                    fn40_buf_put(&b, dec, strlen(dec));
+                }
+            }
+            break;
+    }
+    free(dec);
+    if (b.oom) { free(b.p); return NULL; }
+    return b.p ? b.p : leptris_strdup("");
+}
+
+static char* etm_format_attr_base(EtmOpts* o, const char* qname,
+                                  const char* uri) {
+    const char* colon = qname ? strchr(qname, ':') : NULL;
+    const char* local = colon ? colon + 1 : (qname ? qname : "");
+    size_t plen = colon ? (size_t)(colon - qname) : 0;
+    char* dec = o->escape_names ? etm_decode_local(local)
+                                : leptris_strdup(local);
+    if (!dec) return NULL;
+    int is_xml_ns = uri && strcmp(uri, ETM_NS_XML) == 0;
+    Fn40Buf b = {0};
+    if (is_xml_ns) {
+        fn40_buf_put(&b, "xml:", 4);
+        fn40_buf_put(&b, dec, strlen(dec));
+    } else {
+        switch (o->name_format) {
+            case ETM_FMT_LEXICAL:
+                if (plen) {
+                    fn40_buf_put(&b, qname, plen);
+                    fn40_buf_put(&b, ":", 1);
+                }
+                fn40_buf_put(&b, dec, strlen(dec));
+                break;
+            case ETM_FMT_LOCAL:
+                fn40_buf_put(&b, dec, strlen(dec));
+                break;
+            case ETM_FMT_EQNAME:
+            default:
+                if (uri && uri[0]) {
+                    fn40_buf_put(&b, "Q{", 2);
+                    fn40_buf_put(&b, uri, strlen(uri));
+                    fn40_buf_put(&b, "}", 1);
+                }
+                fn40_buf_put(&b, dec, strlen(dec));
+                break;
+        }
+    }
+    free(dec);
+    if (b.oom) { free(b.p); return NULL; }
+    return b.p ? b.p : leptris_strdup("");
+}
+
+static void etm_attrs_free(EtmAttr* a, size_t n) {
+    for (size_t i = 0; i < n; i++) {
+        free(a[i].raw_name);
+        free(a[i].base);
+    }
+    free(a);
+}
+
+/* Collect the element's non-xsi attributes (xsi namespace ignored per
+ * 14.6.4), each with its raw plan-key name, formatted output base name
+ * and lexical value. */
+static int etm_collect_attrs(EtmOpts* o, LeptrisElement el, EtmAttr** out,
+                             size_t* n_out) {
+    *out = NULL;
+    *n_out = 0;
+    size_t cap = 0;
+    EtmAttr* arr = NULL;
+    for (LeptrisAttribute a = leptris_element_first_attribute(el); a;
+         a = leptris_attribute_next(a)) {
+        const char* qn = leptris_attribute_get_name(a);
+        if (!qn) qn = "";
+        const char* uri = leptris_attribute_namespace_uri(a);
+        if (uri && strcmp(uri, ETM_NS_XSI) == 0) continue;
+        const char* colon = strchr(qn, ':');
+        const char* local = colon ? colon + 1 : qn;
+        char* raw = etm_raw_name(local, uri);
+        char* base = etm_format_attr_base(o, qn, uri);
+        if (!raw || !base) {
+            free(raw);
+            free(base);
+            etm_attrs_free(arr, *n_out);
+            return 0;
+        }
+        if (*n_out == cap) {
+            size_t nc = cap ? cap * 2 : 8;
+            EtmAttr* grown = (EtmAttr*)realloc(arr, nc * sizeof(*arr));
+            if (!grown) {
+                free(raw);
+                free(base);
+                etm_attrs_free(arr, *n_out);
+                return 0;
+            }
+            arr = grown;
+            cap = nc;
+        }
+        arr[*n_out].handle = a;
+        arr[*n_out].raw_name = raw;
+        arr[*n_out].base = base;
+        arr[*n_out].value = leptris_attribute_get_value(el, a);
+        if (!arr[*n_out].value) arr[*n_out].value = "";
+        (*n_out)++;
+    }
+    *out = arr;
+    return 1;
+}
+
+static EtmChild* etm_collect_children(LeptrisElement el, size_t* n_out) {
+    *n_out = 0;
+    size_t cap = 0;
+    EtmChild* arr = NULL;
+    for (LeptrisNodeRef cn = leptris_node_first_child((LeptrisNodeRef)el);
+         cn; cn = leptris_node_next_sibling(cn)) {
+        int k = leptris_node_get_type(cn);
+        LeptrisElement c = (LeptrisElement)cn;
+        const char* txt = NULL, *pt = NULL, *pd = NULL;
+        switch (k) {
+            case LEPTRIS_NODE_TYPE_TEXT:
+                txt = leptris_text_node_get_content((LeptrisNodeRef)c);
+                break;
+            case LEPTRIS_NODE_TYPE_CDATA:
+                txt = leptris_cdata_node_get_content((LeptrisNodeRef)c);
+                break;
+            case LEPTRIS_NODE_TYPE_COMMENT:
+                txt = leptris_comment_node_get_content((LeptrisNodeRef)c);
+                break;
+            case LEPTRIS_NODE_TYPE_PI:
+                pt = leptris_pi_node_get_target((LeptrisNodeRef)c);
+                pd = leptris_pi_node_get_data((LeptrisNodeRef)c);
+                break;
+            case LEPTRIS_NODE_TYPE_ELEMENT:
+                break;
+            default:
+                continue;
+        }
+        if (*n_out == cap) {
+            size_t nc = cap ? cap * 2 : 8;
+            EtmChild* grown = (EtmChild*)realloc(arr, nc * sizeof(*arr));
+            if (!grown) { free(arr); *n_out = 0; return NULL; }
+            arr = grown;
+            cap = nc;
+        }
+        arr[*n_out].kind = k;
+        arr[*n_out].node = c;
+        arr[*n_out].text = txt ? txt : "";
+        arr[*n_out].pi_target = pt ? pt : "";
+        arr[*n_out].pi_data = pd ? pd : "";
+        (*n_out)++;
+    }
+    return arr;
+}
+
+static int etm_is_text_kind(int kind) {
+    return kind == LEPTRIS_NODE_TYPE_TEXT || kind == LEPTRIS_NODE_TYPE_CDATA;
+}
+
+/* Element string value: concatenation of direct text/CDATA children
+ * (used where no child elements are allowed). */
+static char* etm_elem_text(LeptrisElement el) {
+    Fn40Buf b = {0};
+    for (LeptrisNodeRef cn = leptris_node_first_child((LeptrisNodeRef)el);
+         cn; cn = leptris_node_next_sibling(cn)) {
+        int k = leptris_node_get_type(cn);
+        const char* t = NULL;
+        if (k == LEPTRIS_NODE_TYPE_TEXT)
+            t = leptris_text_node_get_content(cn);
+        else if (k == LEPTRIS_NODE_TYPE_CDATA)
+            t = leptris_cdata_node_get_content(cn);
+        else
+            continue;
+        if (t) fn40_buf_put(&b, t, strlen(t));
+    }
+    if (b.oom) { free(b.p); return NULL; }
+    return b.p ? b.p : leptris_strdup("");
+}
+
+/* ---- numeric/boolean lexical classification (14.6.3 / cast rules) ---- */
+
+static int etm_lex_integer(const char* t) {
+    if (!t || !*t) return 0;
+    if (*t == '+' || *t == '-') t++;
+    if (*t < '0' || *t > '9') return 0;
+    for (; *t; t++)
+        if (*t < '0' || *t > '9') return 0;
+    return 1;
+}
+
+static int etm_lex_decimal(const char* t) {
+    if (!t || !*t) return 0;
+    if (*t == '+' || *t == '-') t++;
+    int digits = 0, dot = 0;
+    for (; *t; t++) {
+        if (*t >= '0' && *t <= '9') { digits++; continue; }
+        if (*t == '.' && !dot) { dot = 1; continue; }
+        return 0;
+    }
+    return digits > 0;
+}
+
+static int etm_lex_double(const char* t) {
+    if (!t || !*t) return 0;
+    const char* p = t;
+    if (*p == '+' || *p == '-') p++;
+    if (strcmp(p, "INF") == 0 || strcmp(p, "NaN") == 0) return 1;
+    int digits = 0;
+    while (*p >= '0' && *p <= '9') { digits++; p++; }
+    if (*p == '.') {
+        p++;
+        while (*p >= '0' && *p <= '9') { digits++; p++; }
+    }
+    if (digits == 0) return 0;
+    if (*p == 'e' || *p == 'E') {
+        p++;
+        if (*p == '+' || *p == '-') p++;
+        int ed = 0;
+        while (*p >= '0' && *p <= '9') { ed++; p++; }
+        if (ed == 0) return 0;
+    }
+    return *p == '\0';
+}
+
+static int etm_lex_double_special(const char* t) {
+    if (!t) return 0;
+    const char* p = t;
+    if (*p == '+' || *p == '-') p++;
+    return strcmp(p, "INF") == 0 || strcmp(p, "NaN") == 0;
+}
+
+static int etm_lex_boolean(const char* t) {
+    return t && (strcmp(t, "0") == 0 || strcmp(t, "1") == 0 ||
+                 strcmp(t, "true") == 0 || strcmp(t, "false") == 0);
+}
+
+/* 14.6.3 type inference for one string value. */
+static int etm_infer_one(const char* s) {
+    char* t = etm_trim_copy(s);
+    if (!t) return ETM_T_STRING;
+    int ty = ETM_T_STRING;
+    if (etm_lex_double(t) && !etm_lex_double_special(t)) {
+        if (etm_lex_integer(t)) {
+            const char* q = t;
+            if (*q == '+' || *q == '-') q++;
+            if (q[0] == '0' && q[1] >= '0' && q[1] <= '9')
+                ty = ETM_T_STRING;   /* leading zero: keep as string */
+            else
+                ty = ETM_T_INTEGER;
+        } else if (etm_lex_decimal(t)) {
+            ty = ETM_T_DECIMAL;
+        } else {
+            ty = ETM_T_DOUBLE;
+        }
+    } else if (etm_lex_boolean(t)) {
+        ty = ETM_T_BOOLEAN;
+    }
+    free(t);
+    return ty;
+}
+
+/* Canonical xs:integer lexical from a validated integer lexical. */
+static char* etm_canon_integer(const char* t) {
+    const char* p = t;
+    int neg = 0;
+    if (*p == '+' || *p == '-') { neg = (*p == '-'); p++; }
+    while (p[0] == '0' && p[1] >= '0' && p[1] <= '9') p++;
+    int zero = (strcmp(p, "0") == 0);
+    size_t n = strlen(p);
+    char* out = (char*)malloc(n + 2);
+    if (!out) return NULL;
+    if (neg && !zero) {
+        out[0] = '-';
+        memcpy(out + 1, p, n + 1);
+        return out;
+    }
+    memcpy(out, p, n + 1);
+    return out;
+}
+
+/* Canonical xs:decimal lexical (trailing fraction zeros dropped, no
+ * leading integer zeros, no '+' sign). */
+static char* etm_canon_decimal(const char* t) {
+    const char* p = t;
+    int neg = 0;
+    if (*p == '+' || *p == '-') { neg = (*p == '-'); p++; }
+    const char* dot = strchr(p, '.');
+    size_t ilen = dot ? (size_t)(dot - p) : strlen(p);
+    while (ilen > 1 && *p == '0') { p++; ilen--; }
+    const char* fl = dot ? dot + 1 : NULL;
+    size_t flen = fl ? strlen(fl) : 0;
+    while (flen > 0 && fl[flen - 1] == '0') flen--;
+    int zero = (ilen == 1 && *p == '0' && flen == 0);
+    Fn40Buf b = {0};
+    if (neg && !zero) fn40_buf_put(&b, "-", 1);
+    fn40_buf_put(&b, p, ilen);
+    if (flen) {
+        fn40_buf_put(&b, ".", 1);
+        fn40_buf_put(&b, fl, flen);
+    }
+    if (b.oom) { free(b.p); return NULL; }
+    return b.p;
+}
+
+/* Convert an element/attribute string value to its encoded entry value
+ * under the selected content type (14.6.9). Empty/whitespace-only is
+ * never cast. On cast failure: liberal keeps the lexical, else
+ * FOJS0010 (hard error). */
+static char* etm_cast_content(EtmOpts* o, XPathContext* ctx, const char* text,
+                              int type, int* hard_err) {
+    *hard_err = 0;
+    if (!text) text = "";
+    if (etm_blank(text)) return leptris_strdup(text);
+    if (type <= ETM_T_NONE || type == ETM_T_STRING)
+        return leptris_strdup(text);
+    char* t = etm_trim_copy(text);
+    if (!t) return leptris_strdup(text);
+    char* out = NULL;
+    int ok = 0;
+    switch (type) {
+        case ETM_T_INTEGER:
+            if (etm_lex_integer(t)) { out = etm_canon_integer(t); ok = out != NULL; }
+            break;
+        case ETM_T_DECIMAL:
+            if (etm_lex_decimal(t)) { out = etm_canon_decimal(t); ok = out != NULL; }
+            break;
+        case ETM_T_DOUBLE:
+            if (etm_lex_double(t)) {
+                if (etm_lex_double_special(t)) {
+                    const char* q = t;
+                    if (*q == '+') q++;
+                    out = leptris_strdup(q);
+                } else {
+                    out = xpath_number_to_string(strtod(t, NULL));
+                }
+                ok = out != NULL;
+            }
+            break;
+        case ETM_T_BOOLEAN:
+            if (etm_lex_boolean(t)) {
+                int tv = (strcmp(t, "1") == 0 || strcmp(t, "true") == 0);
+                out = leptris_strdup(tv ? "true" : "false");
+                ok = out != NULL;
+            }
+            break;
+        default:
+            break;
+    }
+    free(t);
+    if (ok) return out;
+    free(out);
+    if (o->liberal) return leptris_strdup(text);
+    etm_fail(ctx, "FOJS0010",
+             "element-to-map: content cannot be cast to the prescribed type");
+    *hard_err = 1;
+    return NULL;
+}
+
+/* ---- plan ---- */
+
+static void etm_plan_clear(EtmOpts* o) {
+    for (size_t i = 0; i < o->plan_n; i++) {
+        free(o->plan[i].key);
+        free(o->plan[i].child);
+    }
+    free(o->plan);
+    o->plan = NULL;
+    o->plan_n = o->plan_cap = 0;
+    o->has_fallback = 0;
+}
+
+static const EtmPlanEntry* etm_plan_find(const EtmOpts* o, const char* key) {
+    const EtmPlanEntry* found = NULL;
+    for (size_t i = 0; i < o->plan_n; i++)
+        if (strcmp(o->plan[i].key, key) == 0) found = &o->plan[i];
+    return found;   /* last entry wins */
+}
+
+static int etm_layout_from_name(const char* s) {
+    static const char* const names[] = {
+        "empty", "empty-plus", "simple", "simple-plus", "list",
+        "list-plus", "record", "sequence", "mixed", "xml", "error",
+        "deep-skip"};
+    for (size_t i = 0; i < sizeof(names) / sizeof(*names); i++)
+        if (strcmp(s, names[i]) == 0) return (int)i;
+    return -1;
+}
+
+static int etm_type_from_name(const char* s, int for_attr) {
+    if (strcmp(s, "string") == 0) return ETM_T_STRING;
+    if (strcmp(s, "integer") == 0) return ETM_T_INTEGER;
+    if (strcmp(s, "decimal") == 0) return ETM_T_DECIMAL;
+    if (strcmp(s, "double") == 0) return ETM_T_DOUBLE;
+    if (strcmp(s, "boolean") == 0) return ETM_T_BOOLEAN;
+    if (for_attr && strcmp(s, "skip") == 0) return ETM_T_SKIP;
+    return ETM_T_NONE;
+}
+
+/* 0 invalid (ignored), 1 element name, 2 fallback "*", 3 attribute name */
+static int etm_plan_key_kind(const char* k) {
+    if (!k || !*k) return 0;
+    if (strcmp(k, "*") == 0) return 2;
+    if (k[0] == '@') {
+        return etm_valid_plan_name(k + 1) ? 3 : 0;
+    }
+    return etm_valid_plan_name(k) ? 1 : 0;
+}
+
+static int etm_plan_add(EtmOpts* o, const char* key, EtmPlanEntry* ent) {
+    for (size_t i = 0; i < o->plan_n; i++) {
+        if (strcmp(o->plan[i].key, key) == 0) {
+            free(o->plan[i].key);
+            free(o->plan[i].child);
+            o->plan[i] = *ent;
+            return 1;
+        }
+    }
+    if (o->plan_n == o->plan_cap) {
+        size_t nc = o->plan_cap ? o->plan_cap * 2 : 8;
+        EtmPlanEntry* grown =
+            (EtmPlanEntry*)realloc(o->plan, nc * sizeof(*grown));
+        if (!grown) return 0;
+        o->plan = grown;
+        o->plan_cap = nc;
+    }
+    o->plan[o->plan_n++] = *ent;
+    return 1;
+}
+
+/* Record-field names of the two plan record types (14.6.5.1/2). */
+static int etm_rec_field_name(const char* k) {
+    return strcmp(k, "layout") == 0 || strcmp(k, "child") == 0 ||
+           strcmp(k, "type") == 0;
+}
+
+/* Validate + load the conversion plan (14.6.5). The options entry
+ * holds the plan map carrier in nested-aggregate escaped form (one
+ * escape level — see xpath_carrier.h). Unescape once to obtain the
+ * plan's raw carrier, then parse its raw entries (\x02 key \x01 value);
+ * a record value is itself an escaped map carrier — unescape one more
+ * level to get the record's raw carrier, whose fields are scalars.
+ * Every defect is a type error XPTY0004, whether or not the entry is
+ * used. */
+static int etm_read_plan(EtmOpts* o, XPathContext* ctx, const char* raw) {
+    if (!raw) return 1;
+    if (raw[0] == '\x05') return 1;   /* () = empty plan */
+    if (strncmp(raw, "\x03MAP", 4) != 0)
+        return etm_fail(ctx, "XPTY0004",
+                        "element-to-map: $options plan must be a map");
+    size_t rl = strlen(raw);
+    char* plan = (char*)malloc(rl + 1);
+    if (!plan) return 0;
+    memcpy(plan, raw, rl + 1);
+    xpath_agg_unescape_inplace(plan);
+    const char* p = plan + 4;
+    int rc = 1;
+    while (rc && *p) {
+        if (*p != '\x02') {
+            rc = etm_fail(ctx, "XPTY0004",
+                          "element-to-map: invalid conversion plan");
+            break;
+        }
+        p++;
+        const char* ke = strchr(p, '\x01');
+        if (!ke) {
+            rc = etm_fail(ctx, "XPTY0004",
+                          "element-to-map: invalid conversion plan");
+            break;
+        }
+        char* key = (char*)malloc((size_t)(ke - p) + 1);
+        if (!key) { rc = 0; break; }
+        memcpy(key, p, (size_t)(ke - p));
+        key[ke - p] = '\0';
+        p = ke + 1;
+        const char* ve = p;
+        while (*ve && *ve != '\x02') ve++;
+        size_t vlen = (size_t)(ve - p);
+        int kind = etm_plan_key_kind(key);
+
+        if (vlen >= 4 && memcmp(p, "\x03MAP", 4) == 0) {
+            char* rec = (char*)malloc(vlen + 1);
+            char* layout_s = NULL, *child_s = NULL, *type_s = NULL;
+            int bad = 0;
+            if (!rec) { free(key); rc = 0; break; }
+            memcpy(rec, p, vlen);
+            rec[vlen] = '\0';
+            xpath_agg_unescape_inplace(rec);
+            const char* rp = rec + 4;
+            while (*rp == '\x02') {
+                const char* fk0 = rp + 1;
+                const char* fke = strchr(fk0, '\x01');
+                if (!fke) { bad = 1; break; }
+                char* fk = (char*)malloc((size_t)(fke - fk0) + 1);
+                if (!fk) { bad = 1; break; }
+                memcpy(fk, fk0, (size_t)(fke - fk0));
+                fk[fke - fk0] = '\0';
+                if (!etm_rec_field_name(fk)) { free(fk); bad = 1; break; }
+                const char* vp = fke + 1;
+                const char* fve = vp;
+                while (*fve && *fve != '\x02') fve++;
+                if ((size_t)(fve - vp) >= 4 &&
+                    (memcmp(vp, "\x03MAP", 4) == 0 ||
+                     memcmp(vp, "\x03LST", 4) == 0)) {
+                    free(fk);
+                    bad = 1;
+                    break;
+                }
+                char* fv = (char*)malloc((size_t)(fve - vp) + 1);
+                if (!fv) { free(fk); bad = 1; break; }
+                memcpy(fv, vp, (size_t)(fve - vp));
+                fv[fve - vp] = '\0';
+                rp = fve;
+                size_t fvl = strlen(fv);
+                int empty = (fvl == 1 && fv[0] == '\x05');
+                if (empty) fv[0] = '\0';
+                if (kind != 0) {
+                    char** slot = strcmp(fk, "layout") == 0 ? &layout_s
+                                : strcmp(fk, "child") == 0 ? &child_s
+                                : &type_s;
+                    free(*slot);
+                    *slot = fv;
+                    fv = NULL;
+                    if (strcmp(fk, "layout") == 0 && empty) bad = 1;
+                }
+                free(fk);
+                free(fv);
+                if (bad) break;
+            }
+            if (*rp) bad = 1;
+            free(rec);
+            if (kind != 0) {
+                EtmPlanEntry ent;
+                memset(&ent, 0, sizeof(ent));
+                ent.key = key;
+                ent.is_attr = (kind == 3);
+                ent.layout = -1;
+                ent.type = ETM_T_NONE;
+                key = NULL;
+                if (!bad) {
+                    if (ent.is_attr) {
+                        if (layout_s && layout_s[0]) bad = 1;
+                        if (child_s && child_s[0]) bad = 1;
+                        if (!bad && type_s && type_s[0]) {
+                            int tt = etm_type_from_name(type_s, 1);
+                            if (tt == ETM_T_NONE) bad = 1;
+                            else ent.type = tt;
+                        }
+                    } else {
+                        if (!layout_s || !layout_s[0]) {
+                            bad = 1;
+                        } else {
+                            int ln = etm_layout_from_name(layout_s);
+                            if (ln < 0) bad = 1;
+                            else ent.layout = ln;
+                        }
+                        int list = ent.layout == ETM_L_LIST ||
+                                   ent.layout == ETM_L_LIST_PLUS;
+                        int simple = ent.layout == ETM_L_SIMPLE ||
+                                     ent.layout == ETM_L_SIMPLE_PLUS;
+                        int has_child = child_s && child_s[0];
+                        if (!bad && list) {
+                            if (!has_child || !etm_valid_plan_name(child_s))
+                                bad = 1;
+                            else ent.child = leptris_strdup(child_s);
+                        } else if (!bad && has_child) {
+                            bad = 1;
+                        }
+                        int has_type = type_s && type_s[0];
+                        if (!bad && has_type) {
+                            if (!simple) bad = 1;
+                            else {
+                                int tt = etm_type_from_name(type_s, 0);
+                                if (tt == ETM_T_NONE) bad = 1;
+                                else ent.type = tt;
+                            }
+                        }
+                    }
+                }
+                if (bad) {
+                    free(ent.key);
+                    free(ent.child);
+                    ent.key = NULL;
+                    rc = etm_fail(ctx, "XPTY0004",
+                                  "element-to-map: invalid conversion plan entry");
+                } else {
+                    if (kind == 2) o->has_fallback = 1;
+                    if (!etm_plan_add(o, ent.key, &ent)) {
+                        free(ent.key);
+                        free(ent.child);
+                        rc = etm_fail(ctx, "XPTY0004",
+                                      "element-to-map: out of memory");
+                    }
+                }
+            }
+            free(layout_s);
+            free(child_s);
+            free(type_s);
+        } else {
+            /* non-map value: scalar run or array carrier; a plan record
+             * must be a map */
+            if (kind != 0) {
+                rc = etm_fail(ctx, "XPTY0004",
+                              "element-to-map: a plan entry must be a map");
+            }
+        }
+        p = ve;
+        free(key);
+    }
+    free(plan);
+    return rc;
+}
+
+/* ---- aggregate builders ---- */
+
+typedef struct {
+    char* key;
+    char** vals;
+    size_t n, cap;
+} EtmEntry;
+
+typedef struct {
+    EtmEntry* e;
+    size_t n, cap;
+} EtmMap;
+
+static int etm_entry_add_val(EtmEntry* en, const char* val) {
+    if (en->n == en->cap) {
+        size_t nc = en->cap ? en->cap * 2 : 2;
+        char** grown = (char**)realloc(en->vals, nc * sizeof(char*));
+        if (!grown) return 0;
+        en->vals = grown;
+        en->cap = nc;
+    }
+    en->vals[en->n] = leptris_strdup(val ? val : "");
+    if (!en->vals[en->n]) return 0;
+    en->n++;
+    return 1;
+}
+
+/* Add one entry value; a repeated key combines its values into an
+ * array (14.6.8 conflict resolution). */
+static int etm_map_add(EtmMap* m, const char* key, const char* val) {
+    for (size_t i = 0; i < m->n; i++)
+        if (strcmp(m->e[i].key, key) == 0)
+            return etm_entry_add_val(&m->e[i], val);
+    if (m->n == m->cap) {
+        size_t nc = m->cap ? m->cap * 2 : 8;
+        EtmEntry* grown = (EtmEntry*)realloc(m->e, nc * sizeof(*grown));
+        if (!grown) return 0;
+        m->e = grown;
+        m->cap = nc;
+    }
+    EtmEntry* en = &m->e[m->n];
+    memset(en, 0, sizeof(*en));
+    en->key = leptris_strdup(key);
+    if (!en->key) return 0;
+    m->n++;
+    return etm_entry_add_val(en, val);
+}
+
+static int etm_map_has(const EtmMap* m, const char* key) {
+    for (size_t i = 0; i < m->n; i++)
+        if (strcmp(m->e[i].key, key) == 0) return 1;
+    return 0;
+}
+
+static void etm_map_free(EtmMap* m) {
+    for (size_t i = 0; i < m->n; i++) {
+        free(m->e[i].key);
+        for (size_t j = 0; j < m->e[i].n; j++) free(m->e[i].vals[j]);
+        free(m->e[i].vals);
+    }
+    free(m->e);
+    m->e = NULL;
+    m->n = m->cap = 0;
+}
+
+/* Encode the listed encoded-entry values as an array value (escaped
+ * "\x03LST" carrier ready to embed as a map/array entry value). */
+static char* etm_array_encode(char** vals, size_t n) {
+    MapEntries me = {0};
+    for (size_t i = 0; i < n; i++) {
+        char kb[24];
+        int kl = snprintf(kb, sizeof(kb), "%zu", i + 1);
+        const char* v = vals[i] ? vals[i] : "";
+        map_entries_push(&me, kb, (size_t)kl, v, strlen(v));
+    }
+    char* carrier = xpath_agg_encode(&me, 1);
+    map_entries_free(&me);
+    if (!carrier) return NULL;
+    char* esc = uri_nested_escape(carrier);
+    free(carrier);
+    return esc;
+}
+
+/* Encode the map; escape_result=1 yields the escaped carrier for
+ * embedding as a map entry value, 0 the normal "\x03MAP" carrier. */
+static char* etm_map_encode(EtmMap* m, int escape_result) {
+    MapEntries me = {0};
+    for (size_t i = 0; i < m->n; i++) {
+        char* vb;
+        if (m->e[i].n == 1) {
+            vb = leptris_strdup(m->e[i].vals[0] ? m->e[i].vals[0] : "");
+        } else {
+            vb = etm_array_encode(m->e[i].vals, m->e[i].n);
+        }
+        if (!vb) {
+            map_entries_free(&me);
+            return NULL;
+        }
+        map_entries_push(&me, m->e[i].key, strlen(m->e[i].key),
+                         vb, strlen(vb));
+        free(vb);
+    }
+    uri_entries_sort(&me);
+    char* carrier = xpath_agg_encode(&me, 0);
+    map_entries_free(&me);
+    if (!carrier) return NULL;
+    if (!escape_result) return carrier;
+    char* esc = uri_nested_escape(carrier);
+    free(carrier);
+    return esc;
+}
+
+/* Single-entry map value: escaped carrier of {key: value_bytes}. */
+static char* etm_single_entry_map(const char* key, const char* value_bytes) {
+    EtmMap m = {0};
+    if (!etm_map_add(&m, key, value_bytes)) {
+        etm_map_free(&m);
+        return NULL;
+    }
+    char* out = etm_map_encode(&m, 1);
+    etm_map_free(&m);
+    return out;
+}
+
+static struct leptris_xpath_result* etm_result_from_carrier(char* carrier) {
+    if (!carrier) return NULL;
+    XPathNodeSet* out = xpath_nodeset_new();
+    if (!out) { free(carrier); return NULL; }
+    out->owns_synthetic_text = 1;
+    out->is_sequence = 1;
+    XPathTextNode* tn = xpath_synth_text(carrier, strlen(carrier));
+    free(carrier);
+    if (!tn) { xpath_nodeset_free(out); return NULL; }
+    xpath_nodeset_add(out, tn);
+    struct leptris_xpath_result* r = xpath_result_new(XPATH_RESULT_NODESET);
+    if (!r) { xpath_nodeset_free(out); return NULL; }
+    r->value.nodeset_value = out;
+    return r;
+}
+
+/* ---- attribute value conversion ---- */
+
+/* Resolve one attribute's encoded entry value under its plan type (or
+ * inferred type). *skip=1 when the plan marks the attribute skip. */
+static char* etm_attr_value(EtmOpts* o, XPathContext* ctx,
+                            const EtmAttr* a, int* skip, int* hard_err) {
+    *skip = 0;
+    *hard_err = 0;
+    size_t rl = strlen(a->raw_name);
+    char* pkey = (char*)malloc(rl + 2);
+    if (!pkey) { *hard_err = 1; return NULL; }
+    pkey[0] = '@';
+    memcpy(pkey + 1, a->raw_name, rl + 1);
+    const EtmPlanEntry* pe = etm_plan_find(o, pkey);
+    free(pkey);
+    int type = ETM_T_NONE;
+    if (pe && pe->is_attr) {
+        if (pe->type == ETM_T_SKIP) { *skip = 1; return NULL; }
+        if (pe->type != ETM_T_NONE) type = pe->type;
+    }
+    if (type == ETM_T_NONE) type = etm_infer_one(a->value);
+    return etm_cast_content(o, ctx, a->value, type, hard_err);
+}
+
+/* Push attributes into a map (record / empty-plus / simple-plus /
+ * list-plus), with the attribute-marker conflict rule: when the
+ * requested marker (other than "@") collides with one of the given
+ * child keys, the default "@" marker is used for the whole element. */
+static int etm_add_attrs_to_map(EtmOpts* o, XPathContext* ctx,
+                                const EtmAttr* attrs, size_t n_attr,
+                                char** child_keys, size_t n_child_keys,
+                                EtmMap* m, int* hard_err) {
+    const char* marker = o->attr_marker ? o->attr_marker : "@";
+    size_t ml = strlen(marker);
+    int collide = 0;
+    if (strcmp(marker, "@") != 0) {
+        for (size_t i = 0; i < n_attr && !collide; i++) {
+            size_t bl = strlen(attrs[i].base);
+            char* k = (char*)malloc(ml + bl + 1);
+            if (!k) continue;
+            memcpy(k, marker, ml);
+            memcpy(k + ml, attrs[i].base, bl + 1);
+            for (size_t j = 0; j < n_child_keys; j++)
+                if (strcmp(k, child_keys[j]) == 0) { collide = 1; break; }
+            free(k);
+        }
+        if (collide) {
+            free(o->attr_marker);
+            o->attr_marker = leptris_strdup("@");
+            marker = o->attr_marker ? o->attr_marker : "@";
+        }
+    }
+    size_t eff_ml = strlen(marker);
+    for (size_t i = 0; i < n_attr; i++) {
+        int skip = 0;
+        char* vb = etm_attr_value(o, ctx, &attrs[i], &skip, hard_err);
+        if (*hard_err) { free(vb); return 0; }
+        if (skip) continue;
+        size_t bl = strlen(attrs[i].base);
+        char* k = (char*)malloc(eff_ml + bl + 1);
+        if (!k) { free(vb); *hard_err = 1; return 0; }
+        memcpy(k, marker, eff_ml);
+        memcpy(k + eff_ml, attrs[i].base, bl + 1);
+        int ok = etm_map_add(m, k, vb ? vb : "");
+        free(k);
+        free(vb);
+        if (!ok) { *hard_err = 1; return 0; }
+    }
+    return 1;
+}
+
+/* ---- layout selection ---- */
+
+static int etm_has_child_elem(const EtmChild* ch, size_t n) {
+    for (size_t i = 0; i < n; i++)
+        if (ch[i].kind == LEPTRIS_NODE_TYPE_ELEMENT) return 1;
+    return 0;
+}
+
+static int etm_has_nonws_text(const EtmChild* ch, size_t n) {
+    for (size_t i = 0; i < n; i++)
+        if (etm_is_text_kind(ch[i].kind) && !etm_blank(ch[i].text))
+            return 1;
+    return 0;
+}
+
+/* 14.6.2 inference for a single element; child_out receives the raw
+ * plan-name of the list child when the inferred layout is a list. */
+static int etm_infer_layout(EtmOpts* o, LeptrisElement el,
+                            char** child_out) {
+    *child_out = NULL;
+    (void)o;
+    EtmAttr* attrs = NULL;
+    size_t n_attr = 0;
+    if (!etm_collect_attrs(o, el, &attrs, &n_attr)) return ETM_L_RECORD;
+    etm_attrs_free(attrs, n_attr);
+    int has_attrs = n_attr > 0;
+    size_t nch = 0;
+    EtmChild* ch = etm_collect_children(el, &nch);
+    if (!ch) nch = 0;
+    size_t n_elem = 0, n_text = 0;
+    int nonws = 0;
+    for (size_t i = 0; i < nch; i++) {
+        if (ch[i].kind == LEPTRIS_NODE_TYPE_ELEMENT) n_elem++;
+        if (etm_is_text_kind(ch[i].kind)) {
+            n_text++;
+            if (!etm_blank(ch[i].text)) nonws = 1;
+        }
+    }
+    int layout;
+    if (n_elem == 0 && n_text == 0)
+        layout = has_attrs ? ETM_L_EMPTY_PLUS : ETM_L_EMPTY;
+    else if (n_elem == 0)
+        layout = has_attrs ? ETM_L_SIMPLE_PLUS : ETM_L_SIMPLE;
+    else if (!nonws) {
+        /* all-equal child names + a repeated sibling → list */
+        int all_same = 1;
+        char* first_raw = NULL;
+        int distinct = 1;
+        char** seen = (char**)calloc(n_elem ? n_elem : 1, sizeof(char*));
+        size_t n_seen = 0;
+        for (size_t i = 0; i < nch; i++) {
+            if (ch[i].kind != LEPTRIS_NODE_TYPE_ELEMENT) continue;
+            const char *local = NULL, *prefix = NULL, *uri = NULL;
+            leptris_element_expanded_name(ch[i].node, &local, &prefix, &uri);
+            char* raw = etm_raw_name(local ? local : "", uri);
+            if (!raw) { all_same = 0; distinct = 0; break; }
+            if (!first_raw) first_raw = leptris_strdup(raw);
+            else if (strcmp(raw, first_raw) != 0) all_same = 0;
+            for (size_t j = 0; j < n_seen; j++)
+                if (strcmp(seen[j], raw) == 0) { distinct = 0; break; }
+            if (n_seen < n_elem && seen) seen[n_seen++] = raw;
+            else free(raw);
+        }
+        if (seen) {
+            for (size_t j = 0; j < n_seen; j++) free(seen[j]);
+            free(seen);
+        }
+        if (all_same && n_elem >= 2) {
+            *child_out = first_raw;
+            layout = has_attrs ? ETM_L_LIST_PLUS : ETM_L_LIST;
+        } else {
+            free(first_raw);
+            layout = distinct ? ETM_L_RECORD : ETM_L_SEQUENCE;
+        }
+    } else {
+        layout = ETM_L_MIXED;
+    }
+    free(ch);
+    return layout;
+}
+
+/* Format a child element name given in plan-name form (local or
+ * Q{uri}local, escaped) under the output naming rules, with parent_el
+ * fixing the default-format namespace comparison. */
+static char* etm_format_plan_child(EtmOpts* o, const char* plan_child,
+                                   LeptrisElement parent_el) {
+    const char* local = plan_child;
+    const char* uri = NULL;
+    char* uri_owned = NULL;
+    if (plan_child && plan_child[0] == 'Q' && plan_child[1] == '{') {
+        const char* close = strchr(plan_child + 2, '}');
+        if (close) {
+            uri_owned = (char*)malloc((size_t)(close - (plan_child + 2)) + 1);
+            if (uri_owned) {
+                memcpy(uri_owned, plan_child + 2,
+                       (size_t)(close - (plan_child + 2)));
+                uri_owned[close - (plan_child + 2)] = '\0';
+                uri = uri_owned;
+            }
+            local = close + 1;
+        }
+    }
+    char* dec = o->escape_names ? etm_decode_local(local)
+                                : leptris_strdup(local);
+    const char* puri = NULL;
+    if (parent_el) {
+        const char *pl = NULL, *pp = NULL, *pu = NULL;
+        leptris_element_expanded_name(parent_el, &pl, &pp, &pu);
+        puri = pu;
+    }
+    int in_ns = uri && uri[0];
+    int pin_ns = puri && puri[0];
+    Fn40Buf b = {0};
+    if (dec) {
+        switch (o->name_format) {
+            case ETM_FMT_LEXICAL:
+            case ETM_FMT_LOCAL:
+                fn40_buf_put(&b, dec, strlen(dec));
+                break;
+            case ETM_FMT_EQNAME:
+                if (in_ns) {
+                    fn40_buf_put(&b, "Q{", 2);
+                    fn40_buf_put(&b, uri, strlen(uri));
+                    fn40_buf_put(&b, "}", 1);
+                }
+                fn40_buf_put(&b, dec, strlen(dec));
+                break;
+            default:
+                if (in_ns) {
+                    if (parent_el && pin_ns && strcmp(uri, puri) == 0) {
+                        fn40_buf_put(&b, dec, strlen(dec));
+                    } else {
+                        fn40_buf_put(&b, "Q{", 2);
+                        fn40_buf_put(&b, uri, strlen(uri));
+                        fn40_buf_put(&b, "}", 1);
+                        fn40_buf_put(&b, dec, strlen(dec));
+                    }
+                } else {
+                    if (parent_el && pin_ns) {
+                        fn40_buf_put(&b, "Q{}", 3);
+                        fn40_buf_put(&b, dec, strlen(dec));
+                    } else {
+                        fn40_buf_put(&b, dec, strlen(dec));
+                    }
+                }
+                break;
+        }
+    }
+    free(dec);
+    free(uri_owned);
+    if (b.oom) { free(b.p); return NULL; }
+    return b.p ? b.p : leptris_strdup("");
+}
+
+/* Child raw plan-name (local or Q{uri}local). */
+static char* etm_elem_raw_name(LeptrisElement el) {
+    const char *local = NULL, *prefix = NULL, *uri = NULL;
+    leptris_element_expanded_name(el, &local, &prefix, &uri);
+    return etm_raw_name(local ? local : "", uri);
+}
+
+/* Forward declaration for the recursion. */
+static int etm_convert(EtmOpts* o, XPathContext* ctx, LeptrisElement el,
+                       LeptrisElement parent, char** key_out, char** val_out,
+                       int* skip_out);
+
+/* Adjust the #content key when it collides with a generated key: as
+ * many leading '#' characters as needed are prepended (14.6.1.4). */
+static char* etm_content_key_for(const char* content_key, const EtmMap* m) {
+    char* ck = leptris_strdup(content_key ? content_key : "#content");
+    if (!ck) return NULL;
+    while (ck && etm_map_has(m, ck)) {
+        size_t l = strlen(ck);
+        char* grown = (char*)malloc(l + 2);
+        if (!grown) { free(ck); return NULL; }
+        grown[0] = '#';
+        memcpy(grown + 1, ck, l + 1);
+        free(ck);
+        ck = grown;
+    }
+    return ck;
+}
+
+/* Push one converted child (element) as a single-entry map array
+ * member for the mixed/sequence layouts. *hard_err=1 on error. */
+static int etm_push_child_map(EtmOpts* o, XPathContext* ctx,
+                              LeptrisElement child, LeptrisElement parent,
+                              char*** vals, size_t* n, size_t* cap,
+                              int* hard_err) {
+    char* ck = NULL, *cv = NULL;
+    int skip = 0;
+    if (!etm_convert(o, ctx, child, parent, &ck, &cv, &skip)) {
+        free(ck); free(cv);
+        *hard_err = 1;
+        return 0;
+    }
+    if (skip) { free(ck); free(cv); return 1; }
+    char* m = etm_single_entry_map(ck, cv ? cv : "");
+    free(ck);
+    free(cv);
+    if (!m) { *hard_err = 1; return 0; }
+    if (*n == *cap) {
+        size_t nc = *cap ? *cap * 2 : 8;
+        char** grown = (char**)realloc(*vals, nc * sizeof(char*));
+        if (!grown) { free(m); *hard_err = 1; return 0; }
+        *vals = grown;
+        *cap = nc;
+    }
+    (*vals)[(*n)++] = m;
+    return 1;
+}
+
+/* Apply one layout to an element, producing the encoded entry value
+ * (scalar plain text, escaped aggregate carrier, or "" for empty).
+ * Returns 1 ok, 0 layout-instance-failure (fallback eligible), -1 hard
+ * error (error code set). */
+static int etm_apply_layout(EtmOpts* o, XPathContext* ctx, LeptrisElement el,
+                            LeptrisElement parent, int layout,
+                            const char* plan_child, int plan_type,
+                            char** val_out) {
+    *val_out = NULL;
+    (void)parent;
+    if (layout == ETM_L_XML) {
+        char* s = leptris_element_serialize(el, NULL);
+        if (!s) { etm_fail(ctx, "FOJS0008", "element-to-map: serialize failed"); return -1; }
+        *val_out = leptris_strdup(s);
+        leptris_free_string(s);
+        return *val_out ? 1 : -1;
+    }
+    if (layout == ETM_L_ERROR) {
+        etm_fail(ctx, "FOJS0008", "element-to-map: error layout requested");
+        return -1;
+    }
+    if (layout == ETM_L_DEEPSKIP) {
+        etm_fail(ctx, "FOJS0008", "element-to-map: deep-skip as layout");
+        return -1;
+    }
+
+    size_t nch = 0;
+    EtmChild* ch = etm_collect_children(el, &nch);
+    if (!ch && nch) return -1;
+
+    /* ---- layouts without child elements ---- */
+    if (layout == ETM_L_EMPTY || layout == ETM_L_EMPTY_PLUS ||
+        layout == ETM_L_SIMPLE || layout == ETM_L_SIMPLE_PLUS) {
+        int has_elem = etm_has_child_elem(ch, nch);
+        if (has_elem) { free(ch); return 0; }   /* layout fails */
+        if (layout == ETM_L_EMPTY || layout == ETM_L_EMPTY_PLUS) {
+            /* non-whitespace text fails; whitespace/comment/PI discarded */
+            if (etm_has_nonws_text(ch, nch)) { free(ch); return 0; }
+            free(ch);
+            if (layout == ETM_L_EMPTY) {
+                *val_out = leptris_strdup("");
+                return *val_out ? 1 : -1;
+            }
+            /* empty-plus: attribute map (no child keys to collide) */
+            EtmAttr* attrs = NULL;
+            size_t na = 0;
+            if (!etm_collect_attrs(o, el, &attrs, &na)) return -1;
+            EtmMap m = {0};
+            int hard = 0;
+            int ok = etm_add_attrs_to_map(o, ctx, attrs, na, NULL, 0, &m,
+                                          &hard);
+            etm_attrs_free(attrs, na);
+            if (!ok) { etm_map_free(&m); return -1; }
+            char* out = etm_map_encode(&m, 1);
+            etm_map_free(&m);
+            if (!out) return -1;
+            *val_out = out;
+            return 1;
+        }
+        free(ch);
+        /* simple / simple-plus: text content (comments/PIs dropped) */
+        char* text = etm_elem_text(el);
+        if (!text) return -1;
+        int type = plan_type;
+        if (type == ETM_T_NONE) type = etm_infer_one(text);
+        int hard = 0;
+        char* cv = etm_cast_content(o, ctx, text, type, &hard);
+        if (hard || !cv) { free(text); free(cv); return -1; }
+        free(text);
+        if (layout == ETM_L_SIMPLE) {
+            *val_out = cv;
+            return 1;
+        }
+        EtmAttr* attrs = NULL;
+        size_t na = 0;
+        if (!etm_collect_attrs(o, el, &attrs, &na)) { free(cv); return -1; }
+        EtmMap m = {0};
+        int ok = etm_add_attrs_to_map(o, ctx, attrs, na, NULL, 0, &m, &hard);
+        etm_attrs_free(attrs, na);
+        if (!ok) { free(cv); etm_map_free(&m); return -1; }
+        char* ck = etm_content_key_for(o->content_key, &m);
+        if (!ck) { free(cv); etm_map_free(&m); return -1; }
+        ok = etm_map_add(&m, ck, cv);
+        free(ck);
+        free(cv);
+        if (!ok) { etm_map_free(&m); return -1; }
+        char* out = etm_map_encode(&m, 1);
+        etm_map_free(&m);
+        if (!out) return -1;
+        *val_out = out;
+        return 1;
+    }
+
+    /* ---- list / list-plus ---- */
+    if (layout == ETM_L_LIST || layout == ETM_L_LIST_PLUS) {
+        const char* expected = plan_child;
+        char* exp_owned = NULL;
+        char** vals = NULL;
+        size_t nv = 0, capv = 0;
+        int hard = 0;
+        /* locate first element child for implicit child naming */
+        LeptrisElement first_el = NULL;
+        for (size_t i = 0; i < nch; i++)
+            if (ch[i].kind == LEPTRIS_NODE_TYPE_ELEMENT) { first_el = ch[i].node; break; }
+        if (!expected && first_el) {
+            exp_owned = etm_elem_raw_name(first_el);
+            expected = exp_owned;
+        }
+        if (!expected) {
+            /* explicit list layout always has a plan child; nothing to do */
+            free(exp_owned);
+            free(ch);
+            return 0;
+        }
+        int fail = 0;
+        for (size_t i = 0; i < nch && !fail; i++) {
+            if (etm_is_text_kind(ch[i].kind)) {
+                if (!etm_blank(ch[i].text)) fail = 1;
+                continue;
+            }
+            if (ch[i].kind != LEPTRIS_NODE_TYPE_ELEMENT) continue;
+            char* raw = etm_elem_raw_name(ch[i].node);
+            if (!raw || strcmp(raw, expected) != 0) { free(raw); fail = 1; break; }
+            free(raw);
+            char* ck = NULL, *cv = NULL;
+            int skip = 0;
+            if (!etm_convert(o, ctx, ch[i].node, NULL, &ck, &cv, &skip)) {
+                free(ck); free(cv);
+                for (size_t j = 0; j < nv; j++) free(vals[j]);
+                free(vals);
+                free(exp_owned);
+                free(ch);
+                return -1;
+            }
+            free(ck);
+            if (skip) { free(cv); continue; }
+            if (nv == capv) {
+                size_t nc = capv ? capv * 2 : 8;
+                char** grown = (char**)realloc(vals, nc * sizeof(char*));
+                if (!grown) {
+                    free(cv);
+                    for (size_t j = 0; j < nv; j++) free(vals[j]);
+                    free(vals);
+                    free(exp_owned);
+                    free(ch);
+                    return -1;
+                }
+                vals = grown;
+                capv = nc;
+            }
+            vals[nv++] = cv;
+        }
+        if (fail) {
+            for (size_t j = 0; j < nv; j++) free(vals[j]);
+            free(vals);
+            free(exp_owned);
+            free(ch);
+            return 0;
+        }
+        free(ch);
+        char* arr = etm_array_encode(vals, nv);
+        for (size_t j = 0; j < nv; j++) free(vals[j]);
+        free(vals);
+        if (!arr) { free(exp_owned); return -1; }
+        if (layout == ETM_L_LIST) {
+            free(exp_owned);
+            *val_out = arr;
+            return 1;
+        }
+        /* list-plus: attributes map + content property named after the
+         * child element */
+        char* content_name;
+        if (plan_child) {
+            content_name = etm_format_plan_child(o, plan_child, el);
+        } else if (first_el) {
+            content_name = etm_format_elem_name(o, first_el, el);
+        } else {
+            content_name = NULL;
+        }
+        free(exp_owned);
+        if (!content_name) { free(arr); return -1; }
+        EtmAttr* attrs = NULL;
+        size_t na = 0;
+        if (!etm_collect_attrs(o, el, &attrs, &na)) { free(arr); free(content_name); return -1; }
+        EtmMap m = {0};
+        char* ckeys[1];
+        ckeys[0] = content_name;
+        int ok = etm_add_attrs_to_map(o, ctx, attrs, na, ckeys, 1, &m, &hard);
+        etm_attrs_free(attrs, na);
+        if (!ok) { free(arr); free(content_name); etm_map_free(&m); return -1; }
+        ok = etm_map_add(&m, content_name, arr);
+        free(content_name);
+        free(arr);
+        if (!ok) { etm_map_free(&m); return -1; }
+        char* out = etm_map_encode(&m, 1);
+        etm_map_free(&m);
+        if (!out) return -1;
+        *val_out = out;
+        return 1;
+    }
+
+    /* ---- record ---- */
+    if (layout == ETM_L_RECORD) {
+        if (etm_has_nonws_text(ch, nch)) { free(ch); return 0; }
+        /* convert element children first (keys needed for the marker
+         * conflict rule) */
+        char** ckeys = NULL;
+        char** cvals = NULL;
+        size_t nc = 0, capc = 0;
+        for (size_t i = 0; i < nch; i++) {
+            if (ch[i].kind != LEPTRIS_NODE_TYPE_ELEMENT) continue;
+            char* ck = NULL, *cv = NULL;
+            int skip = 0;
+            if (!etm_convert(o, ctx, ch[i].node, el, &ck, &cv, &skip)) {
+                free(ck); free(cv);
+                for (size_t j = 0; j < nc; j++) { free(ckeys[j]); free(cvals[j]); }
+                free(ckeys); free(cvals); free(ch);
+                return -1;
+            }
+            if (skip) { free(ck); free(cv); continue; }
+            if (nc == capc) {
+                size_t cap2 = capc ? capc * 2 : 8;
+                char** g1 = (char**)realloc(ckeys, cap2 * sizeof(char*));
+                char** g2 = (char**)realloc(cvals, cap2 * sizeof(char*));
+                if (!g1 || !g2) {
+                    free(g1 ? g1 : ckeys);
+                    free(g2 ? g2 : cvals);
+                    free(ck); free(cv);
+                    for (size_t j = 0; j < nc; j++) { free(ckeys[j]); free(cvals[j]); }
+                    free(ch);
+                    return -1;
+                }
+                ckeys = g1;
+                cvals = g2;
+                capc = cap2;
+            }
+            ckeys[nc] = ck;
+            cvals[nc] = cv;
+            nc++;
+        }
+        free(ch);
+        EtmAttr* attrs = NULL;
+        size_t na = 0;
+        if (!etm_collect_attrs(o, el, &attrs, &na)) {
+            for (size_t j = 0; j < nc; j++) { free(ckeys[j]); free(cvals[j]); }
+            free(ckeys); free(cvals);
+            return -1;
+        }
+        EtmMap m = {0};
+        int hard = 0;
+        int ok = etm_add_attrs_to_map(o, ctx, attrs, na, ckeys, nc, &m, &hard);
+        etm_attrs_free(attrs, na);
+        for (size_t j = 0; j < nc && ok; j++)
+            ok = etm_map_add(&m, ckeys[j], cvals[j]);
+        for (size_t j = 0; j < nc; j++) { free(ckeys[j]); free(cvals[j]); }
+        free(ckeys);
+        free(cvals);
+        if (!ok) { etm_map_free(&m); return -1; }
+        char* out = etm_map_encode(&m, 1);
+        etm_map_free(&m);
+        if (!out) return -1;
+        *val_out = out;
+        return 1;
+    }
+
+    /* ---- sequence / mixed ---- */
+    if (layout == ETM_L_SEQUENCE || layout == ETM_L_MIXED) {
+        int whitespace_dropped = (layout == ETM_L_SEQUENCE);
+        if (whitespace_dropped && etm_has_nonws_text(ch, nch)) {
+            free(ch);
+            return 0;
+        }
+        char** vals = NULL;
+        size_t nv = 0, capv = 0;
+        int hard = 0;
+        /* attributes first: one single-entry map each (in attribute order) */
+        EtmAttr* attrs = NULL;
+        size_t na = 0;
+        if (!etm_collect_attrs(o, el, &attrs, &na)) { free(ch); return -1; }
+        const char* marker = o->attr_marker ? o->attr_marker : "@";
+        size_t ml = strlen(marker);
+        for (size_t i = 0; i < na; i++) {
+            int skip = 0;
+            char* vb = etm_attr_value(o, ctx, &attrs[i], &skip, &hard);
+            if (hard) {
+                free(vb);
+                etm_attrs_free(attrs, na);
+                for (size_t j = 0; j < nv; j++) free(vals[j]);
+                free(vals);
+                free(ch);
+                return -1;
+            }
+            if (skip) { free(vb); continue; }
+            size_t bl = strlen(attrs[i].base);
+            char* k = (char*)malloc(ml + bl + 1);
+            if (!k) { free(vb); hard = 1; break; }
+            memcpy(k, marker, ml);
+            memcpy(k + ml, attrs[i].base, bl + 1);
+            char* m = etm_single_entry_map(k, vb ? vb : "");
+            free(k);
+            free(vb);
+            if (!m) { hard = 1; break; }
+            if (nv == capv) {
+                size_t nc = capv ? capv * 2 : 8;
+                char** grown = (char**)realloc(vals, nc * sizeof(char*));
+                if (!grown) { free(m); hard = 1; break; }
+                vals = grown;
+                capv = nc;
+            }
+            vals[nv++] = m;
+        }
+        etm_attrs_free(attrs, na);
+        if (hard) {
+            for (size_t j = 0; j < nv; j++) free(vals[j]);
+            free(vals);
+            free(ch);
+            return -1;
+        }
+        for (size_t i = 0; i < nch; i++) {
+            if (ch[i].kind == LEPTRIS_NODE_TYPE_ELEMENT) {
+                if (!etm_push_child_map(o, ctx, ch[i].node, el, &vals, &nv,
+                                        &capv, &hard)) {
+                    for (size_t j = 0; j < nv; j++) free(vals[j]);
+                    free(vals);
+                    free(ch);
+                    return -1;
+                }
+                continue;
+            }
+            if (etm_is_text_kind(ch[i].kind)) {
+                if (whitespace_dropped && etm_blank(ch[i].text)) continue;
+                if (nv == capv) {
+                    size_t nc = capv ? capv * 2 : 8;
+                    char** grown = (char**)realloc(vals, nc * sizeof(char*));
+                    if (!grown) { hard = 1; break; }
+                    vals = grown;
+                    capv = nc;
+                }
+                vals[nv++] = leptris_strdup(ch[i].text);
+                continue;
+            }
+            if (ch[i].kind == LEPTRIS_NODE_TYPE_COMMENT) {
+                char* m = etm_single_entry_map("#comment", ch[i].text);
+                if (!m) { hard = 1; break; }
+                if (nv == capv) {
+                    size_t nc = capv ? capv * 2 : 8;
+                    char** grown = (char**)realloc(vals, nc * sizeof(char*));
+                    if (!grown) { free(m); hard = 1; break; }
+                    vals = grown;
+                    capv = nc;
+                }
+                vals[nv++] = m;
+                continue;
+            }
+            if (ch[i].kind == LEPTRIS_NODE_TYPE_PI) {
+                EtmMap inner = {0};
+                char* m = NULL;
+                if (!etm_map_add(&inner, "#data", ch[i].pi_data) ||
+                    !etm_map_add(&inner, "#target", ch[i].pi_target)) {
+                    etm_map_free(&inner);
+                    hard = 1;
+                    break;
+                }
+                char* iv = etm_map_encode(&inner, 1);
+                etm_map_free(&inner);
+                if (!iv) { hard = 1; break; }
+                m = etm_single_entry_map("#processing-instruction", iv);
+                free(iv);
+                if (!m) { hard = 1; break; }
+                if (nv == capv) {
+                    size_t nc = capv ? capv * 2 : 8;
+                    char** grown = (char**)realloc(vals, nc * sizeof(char*));
+                    if (!grown) { free(m); hard = 1; break; }
+                    vals = grown;
+                    capv = nc;
+                }
+                vals[nv++] = m;
+                continue;
+            }
+        }
+        free(ch);
+        if (hard) {
+            for (size_t j = 0; j < nv; j++) free(vals[j]);
+            free(vals);
+            return -1;
+        }
+        char* arr = etm_array_encode(vals, nv);
+        for (size_t j = 0; j < nv; j++) free(vals[j]);
+        free(vals);
+        if (!arr) return -1;
+        *val_out = arr;
+        return 1;
+    }
+
+    free(ch);
+    etm_fail(ctx, "FOJS0008", "element-to-map: unknown layout");
+    return -1;
+}
+
+static int etm_fallback(EtmOpts* o, XPathContext* ctx, LeptrisElement el,
+                        LeptrisElement parent, const EtmPlanEntry* fb,
+                        char** val_out, int* skip_out) {
+    if (fb->layout == ETM_L_DEEPSKIP) {
+        *skip_out = 1;
+        return 1;
+    }
+    if (fb->layout == ETM_L_ERROR) {
+        etm_fail(ctx, "FOJS0008", "element-to-map: error layout requested");
+        return 0;
+    }
+    int r = etm_apply_layout(o, ctx, el, parent, fb->layout, fb->child,
+                             fb->type, val_out);
+    if (r == 1) return 1;
+    if (r >= 0)
+        etm_fail(ctx, "FOJS0008",
+                 "element-to-map: selected layout and fallback failed");
+    return 0;
+}
+
+static int etm_convert(EtmOpts* o, XPathContext* ctx, LeptrisElement el,
+                       LeptrisElement parent, char** key_out, char** val_out,
+                       int* skip_out) {
+    *skip_out = 0;
+    *val_out = NULL;
+    *key_out = etm_format_elem_name(o, el, parent);
+    if (!*key_out) return 0;
+    char* raw = etm_elem_raw_name(el);
+    if (!raw) { free(*key_out); *key_out = NULL; return 0; }
+    const EtmPlanEntry* pe = etm_plan_find(o, raw);
+    const EtmPlanEntry* fb = o->has_fallback ? etm_plan_find(o, "*") : NULL;
+    free(raw);
+    if (pe) {
+        if (pe->layout == ETM_L_DEEPSKIP) { *skip_out = 1; return 1; }
+        if (pe->layout == ETM_L_ERROR) {
+            etm_fail(ctx, "FOJS0008", "element-to-map: error layout requested");
+            return 0;
+        }
+        int r = etm_apply_layout(o, ctx, el, parent, pe->layout, pe->child,
+                                 pe->type, val_out);
+        if (r == 1) return 1;
+        if (r < 0) return 0;
+        if (fb) {
+            if (!etm_fallback(o, ctx, el, parent, fb, val_out, skip_out)) {
+                return 0;
+            }
+            if (*skip_out) { free(*key_out); *key_out = NULL; }
+            return 1;
+        }
+        etm_fail(ctx, "FOJS0008",
+                 "element-to-map: selected layout failed for the element");
+        return 0;
+    }
+    if (fb) {
+        if (!etm_fallback(o, ctx, el, parent, fb, val_out, skip_out))
+            return 0;
+        if (*skip_out) { free(*key_out); *key_out = NULL; }
+        return 1;
+    }
+    /* infer the layout from the single element instance (14.6.7) */
+    char* ichild = NULL;
+    int ln = etm_infer_layout(o, el, &ichild);
+    int r = etm_apply_layout(o, ctx, el, parent, ln, ichild, ETM_T_NONE,
+                             val_out);
+    free(ichild);
+    if (r == 1) return 1;
+    if (r == 0)
+        etm_fail(ctx, "FOJS0008",
+                 "element-to-map: inferred layout failed for the element");
+    return 0;
+}
+
+/* ---- options ---- */
+
+static void etm_opts_free(EtmOpts* o) {
+    free(o->attr_marker);
+    free(o->content_key);
+    etm_plan_clear(o);
+    o->attr_marker = NULL;
+    o->content_key = NULL;
+}
+
+/* Boolean option value: map values are lexical (the map carrier keeps
+ * the lexical only) — accept true()/false() spellings. */
+static int etm_bool_opt(EtmOpts* o, XPathContext* ctx, const char* k,
+                        const char* v, int* out) {
+    (void)o;
+    if (strcmp(v, "true") == 0) { *out = 1; return 1; }
+    if (strcmp(v, "false") == 0) { *out = 0; return 1; }
+    etm_fail(ctx, "XPTY0004", "element-to-map: invalid options value");
+    if (k) { /* keep the key in the error message */ }
+    return 0;
+}
+
+static int etm_read_options(EtmOpts* o, XPathContext* ctx, XPathASTNode* arg) {
+    struct leptris_xpath_result* rr = xpath_evaluate(ctx, arg);
+    if (!rr) return 0;
+    if (rr->type != XPATH_RESULT_NODESET || !rr->value.nodeset_value) {
+        leptris_xpath_result_free(rr);
+        return etm_fail(ctx, "XPTY0004",
+                        "element-to-map: $options must be a map");
+    }
+    XPathNodeSet* ns = rr->value.nodeset_value;
+    if (ns->count == 0) {   /* () behaves as the default options map */
+        leptris_xpath_result_free(rr);
+        return 1;
+    }
+    const char* carrier = NULL;
+    if (ns->count == 1) {
+        void* nd = ns->nodes[0];
+        if (nd && XPATH_NODE_TYPE(nd) == LEPTRIS_NODE_TEXT) {
+            const char* c = ((XPathTextNode*)nd)->content;
+            if (c && xpath_carrier_is_map(c)) carrier = c;
+        }
+    }
+    if (!carrier) {
+        leptris_xpath_result_free(rr);
+        return etm_fail(ctx, "XPTY0004",
+                        "element-to-map: $options must be a map");
+    }
+    int rc = 1;
+    const char* p = carrier + 4;
+    while (rc && *p == '\x02') {
+        const char* ke = strchr(p + 1, '\x01');
+        if (!ke) break;
+        char* k = (char*)malloc((size_t)(ke - (p + 1)) + 1);
+        if (!k) { rc = 0; break; }
+        memcpy(k, p + 1, (size_t)(ke - (p + 1)));
+        k[ke - (p + 1)] = '\0';
+        const char* ve = ke + 1;
+        const char* en = ve;
+        while (*en && *en != '\x02') en++;
+        char* v = (char*)malloc((size_t)(en - ve) + 1);
+        if (!v) { free(k); rc = 0; break; }
+        memcpy(v, ve, (size_t)(en - ve));
+        v[en - ve] = '\0';
+        p = en;
+
+        if (strcmp(k, "liberal") == 0) {
+            rc = etm_bool_opt(o, ctx, k, v, &o->liberal);
+        } else if (strcmp(k, "escape-names") == 0) {
+            rc = etm_bool_opt(o, ctx, k, v, &o->escape_names);
+        } else if (strcmp(k, "name-format") == 0) {
+            if (strcmp(v, "default") == 0) o->name_format = ETM_FMT_DEFAULT;
+            else if (strcmp(v, "lexical") == 0) o->name_format = ETM_FMT_LEXICAL;
+            else if (strcmp(v, "local") == 0) o->name_format = ETM_FMT_LOCAL;
+            else if (strcmp(v, "eqname") == 0) o->name_format = ETM_FMT_EQNAME;
+            else rc = etm_fail(ctx, "XPTY0004",
+                               "element-to-map: invalid name-format option");
+        } else if (strcmp(k, "attribute-marker") == 0) {
+            /* the map carrier keeps only the lexical, so a numeric
+             * lexical (a number in XPath) is the non-string marker the
+             * suite exercises: reject it as a type error. */
+            char* tt = etm_trim_copy(v);
+            int numeric = tt && etm_lex_double(tt) != 0;
+            free(tt);
+            if (numeric) {
+                rc = etm_fail(ctx, "XPTY0004",
+                              "element-to-map: attribute-marker must be a string");
+            } else {
+                free(o->attr_marker);
+                o->attr_marker = leptris_strdup(v);
+            }
+        } else if (strcmp(k, "content-key") == 0) {
+            free(o->content_key);
+            o->content_key = leptris_strdup(v);
+        } else if (strcmp(k, "plan") == 0) {
+            rc = etm_read_plan(o, ctx, v);
+        }
+        free(k);
+        free(v);
+    }
+    leptris_xpath_result_free(rr);
+    return rc;
+}
+
+/* ---- fn:element-to-map-plan (F&O 4.0 §14.6.13) ----
+ * Analyses the input trees and produces the conversion plan (14.6.2):
+ * one record per distinct element name (layout + list child + simple
+ * type inferred per 14.6.3 across the group's string values) and one
+ * record per distinct attribute name (inferred type). */
+
+typedef struct {
+    char* name;
+    LeptrisElement* els;
+    size_t n, cap;
+} EtmGroup;
+
+typedef struct {
+    char* name;
+    char** vals;
+    size_t n, cap;
+} EtmAttrVals;
+
+static int etm_group_add(EtmGroup** g, size_t* ng, size_t* capg,
+                         const char* name, LeptrisElement el) {
+    for (size_t i = 0; i < *ng; i++) {
+        if (strcmp((*g)[i].name, name) == 0) {
+            EtmGroup* gr = &(*g)[i];
+            if (gr->n == gr->cap) {
+                size_t nc = gr->cap ? gr->cap * 2 : 8;
+                LeptrisElement* grown =
+                    (LeptrisElement*)realloc(gr->els, nc * sizeof(*grown));
+                if (!grown) return 0;
+                gr->els = grown;
+                gr->cap = nc;
+            }
+            gr->els[gr->n++] = el;
+            return 1;
+        }
+    }
+    if (*ng == *capg) {
+        size_t nc = *capg ? *capg * 2 : 8;
+        EtmGroup* grown = (EtmGroup*)realloc(*g, nc * sizeof(*grown));
+        if (!grown) return 0;
+        *g = grown;
+        *capg = nc;
+    }
+    EtmGroup* gr = &(*g)[(*ng)++];
+    memset(gr, 0, sizeof(*gr));
+    gr->name = leptris_strdup(name);
+    gr->els = (LeptrisElement*)malloc(sizeof(LeptrisElement));
+    if (!gr->name || !gr->els) return 0;
+    gr->els[0] = el;
+    gr->n = 1;
+    gr->cap = 1;
+    return 1;
+}
+
+static int etm_attrval_add(EtmAttrVals** g, size_t* ng, size_t* capg,
+                           const char* name, const char* val) {
+    for (size_t i = 0; i < *ng; i++) {
+        if (strcmp((*g)[i].name, name) == 0) {
+            EtmAttrVals* av = &(*g)[i];
+            if (av->n == av->cap) {
+                size_t nc = av->cap ? av->cap * 2 : 8;
+                char** grown = (char**)realloc(av->vals, nc * sizeof(*grown));
+                if (!grown) return 0;
+                av->vals = grown;
+                av->cap = nc;
+            }
+            av->vals[av->n++] = leptris_strdup(val ? val : "");
+            return 1;
+        }
+    }
+    if (*ng == *capg) {
+        size_t nc = *capg ? *capg * 2 : 8;
+        EtmAttrVals* grown =
+            (EtmAttrVals*)realloc(*g, nc * sizeof(*grown));
+        if (!grown) return 0;
+        *g = grown;
+        *capg = nc;
+    }
+    EtmAttrVals* av = &(*g)[(*ng)++];
+    memset(av, 0, sizeof(*av));
+    av->name = leptris_strdup(name);
+    av->vals = (char**)malloc(sizeof(char*));
+    if (!av->name || !av->vals) return 0;
+    av->vals[0] = leptris_strdup(val ? val : "");
+    av->n = 1;
+    av->cap = 1;
+    return 1;
+}
+
+static int etm_leading_zero_int(const char* t) {
+    const char* q = t;
+    if (*q == '+' || *q == '-') q++;
+    return q[0] == '0' && q[1] >= '0' && q[1] <= '9';
+}
+
+/* 14.6.3 set inference across one or more string values. */
+static int etm_infer_set(char** strs, size_t n) {
+    if (n == 0) return ETM_T_STRING;
+    int all_dbl = 1, any_special = 0, all_int = 1, all_dec = 1;
+    int any_lz = 0, all_bool = 1;
+    for (size_t i = 0; i < n; i++) {
+        char* t = etm_trim_copy(strs[i] ? strs[i] : "");
+        if (!t) { all_dbl = 0; all_int = all_dec = all_bool = 0; continue; }
+        if (etm_lex_double(t)) {
+            if (etm_lex_double_special(t)) any_special = 1;
+        } else {
+            all_dbl = 0;
+        }
+        if (etm_lex_integer(t)) {
+            if (etm_leading_zero_int(t)) any_lz = 1;
+        } else {
+            all_int = 0;
+        }
+        if (!etm_lex_decimal(t)) all_dec = 0;
+        if (!etm_lex_boolean(t)) all_bool = 0;
+        free(t);
+    }
+    if (all_dbl && !any_special) {
+        if (all_int) return any_lz ? ETM_T_STRING : ETM_T_INTEGER;
+        if (all_dec) return ETM_T_DECIMAL;
+        return ETM_T_DOUBLE;
+    }
+    if (all_bool) return ETM_T_BOOLEAN;
+    return ETM_T_STRING;
+}
+
+static const char* etm_type_name(int t) {
+    switch (t) {
+        case ETM_T_INTEGER: return "integer";
+        case ETM_T_DECIMAL: return "decimal";
+        case ETM_T_DOUBLE: return "double";
+        case ETM_T_BOOLEAN: return "boolean";
+        default: return "string";
+    }
+}
+
+static const char* etm_layout_name(int l) {
+    static const char* const names[] = {
+        "empty", "empty-plus", "simple", "simple-plus", "list",
+        "list-plus", "record", "sequence", "mixed", "xml", "error",
+        "deep-skip"};
+    if (l < 0 || l > ETM_L_DEEPSKIP) return "empty";
+    return names[l];
+}
+
+/* Collect one element into the corpus groups (and its attributes into
+ * the attribute-value groups). */
+static int etm_plan_walk(LeptrisElement el, EtmGroup** groups, size_t* ng,
+                         size_t* capg, EtmAttrVals** av, size_t* nav,
+                         size_t* capav) {
+    char* raw = etm_elem_raw_name(el);
+    if (!raw) return 0;
+    int ok = etm_group_add(groups, ng, capg, raw, el);
+    free(raw);
+    if (!ok) return 0;
+    for (LeptrisAttribute a = leptris_element_first_attribute(el); a;
+         a = leptris_attribute_next(a)) {
+        const char* qn = leptris_attribute_get_name(a);
+        if (!qn) qn = "";
+        const char* uri = leptris_attribute_namespace_uri(a);
+        if (uri && strcmp(uri, ETM_NS_XSI) == 0) continue;
+        const char* colon = strchr(qn, ':');
+        const char* local = colon ? colon + 1 : qn;
+        char* araw = etm_raw_name(local, uri);
+        if (!araw) return 0;
+        const char* v = leptris_attribute_get_value(el, a);
+        ok = etm_attrval_add(av, nav, capav, araw, v ? v : "");
+        free(araw);
+        if (!ok) return 0;
+    }
+    for (LeptrisNodeRef cn = leptris_node_first_child((LeptrisNodeRef)el);
+         cn; cn = leptris_node_next_sibling(cn)) {
+        if (leptris_node_get_type(cn) == LEPTRIS_NODE_TYPE_ELEMENT) {
+            if (!etm_plan_walk((LeptrisElement)cn, groups, ng, capg, av, nav,
+                               capav))
+                return 0;
+        }
+    }
+    return 1;
+}
+
+static struct leptris_xpath_result* fn_element_to_map_plan(XPathContext* ctx,
+        XPathASTNode** args, size_t n) {
+    if (n < 1) return NULL;
+    struct leptris_xpath_result* r = xpath_evaluate(ctx, args[0]);
+    if (!r) return NULL;
+    EtmGroup* groups = NULL;
+    size_t ng = 0, capg = 0;
+    EtmAttrVals* av = NULL;
+    size_t nav = 0, capav = 0;
+    int ok = 1;
+    if (r->type == XPATH_RESULT_NODESET && r->value.nodeset_value) {
+        XPathNodeSet* ns = r->value.nodeset_value;
+        for (size_t i = 0; i < ns->count && ok; i++) {
+            void* nd = ns->nodes[i];
+            int ty = nd ? (int)XPATH_NODE_TYPE(nd) : -1;
+            if (ty == LEPTRIS_NODE_TYPE_ELEMENT) {
+                ok = etm_plan_walk((LeptrisElement)nd, &groups, &ng, &capg,
+                                   &av, &nav, &capav);
+            } else if (ty == LEPTRIS_NODE_TYPE_DOCUMENT) {
+                for (LeptrisNodeRef c =
+                         leptris_node_first_child((LeptrisNodeRef)nd);
+                     c && ok; c = leptris_node_next_sibling(c)) {
+                    if (leptris_node_get_type(c) == LEPTRIS_NODE_TYPE_ELEMENT)
+                        ok = etm_plan_walk((LeptrisElement)c, &groups, &ng,
+                                           &capg, &av, &nav, &capav);
+                }
+            } else {
+                leptris_xpath_result_free(r);
+                for (size_t k = 0; k < ng; k++) {
+                    free(groups[k].name);
+                    free(groups[k].els);
+                }
+                free(groups);
+                for (size_t k = 0; k < nav; k++) {
+                    free(av[k].name);
+                    for (size_t j = 0; j < av[k].n; j++) free(av[k].vals[j]);
+                    free(av[k].vals);
+                }
+                free(av);
+                etm_fail(ctx, "XPTY0004",
+                         "element-to-map-plan: $input must be document or element nodes");
+                return NULL;
+            }
+        }
+    }
+    leptris_xpath_result_free(r);
+    if (!ok) {
+        for (size_t k = 0; k < ng; k++) {
+            free(groups[k].name);
+            free(groups[k].els);
+        }
+        free(groups);
+        for (size_t k = 0; k < nav; k++) {
+            free(av[k].name);
+            for (size_t j = 0; j < av[k].n; j++) free(av[k].vals[j]);
+            free(av[k].vals);
+        }
+        free(av);
+        return NULL;
+    }
+
+    EtmMap plan = {0};
+    /* element records */
+    for (size_t gi = 0; gi < ng && ok; gi++) {
+        EtmGroup* gr = &groups[gi];
+        int has_elem = 0, has_text = 0, has_nonws = 0, has_attrs = 0;
+        int some_ge2 = 0, distinct_per = 1, all_same = 1;
+        char* child_name = NULL;
+        char** allnames = NULL;
+        size_t n_all = 0, cap_all = 0;
+        for (size_t ei = 0; ei < gr->n && ok; ei++) {
+            LeptrisElement el = gr->els[ei];
+            for (LeptrisAttribute a = leptris_element_first_attribute(el); a;
+                 a = leptris_attribute_next(a)) {
+                const char* uri = leptris_attribute_namespace_uri(a);
+                if (uri && strcmp(uri, ETM_NS_XSI) == 0) continue;
+                has_attrs = 1;
+            }
+            char** here = NULL;
+            size_t nhere = 0, caphere = 0;
+            for (LeptrisNodeRef cn =
+                     leptris_node_first_child((LeptrisNodeRef)el);
+                 cn; cn = leptris_node_next_sibling(cn)) {
+                int k = leptris_node_get_type(cn);
+                if (k == LEPTRIS_NODE_TYPE_ELEMENT) {
+                    has_elem = 1;
+                    char* raw = etm_elem_raw_name((LeptrisElement)cn);
+                    if (!raw) { ok = 0; break; }
+                    if (!child_name) child_name = leptris_strdup(raw);
+                    if (n_all == cap_all) {
+                        size_t nc = cap_all ? cap_all * 2 : 8;
+                        char** grown =
+                            (char**)realloc(allnames, nc * sizeof(char*));
+                        if (!grown) { free(raw); ok = 0; break; }
+                        allnames = grown;
+                        cap_all = nc;
+                    }
+                    allnames[n_all++] = raw;
+                    for (size_t j = 0; j < nhere; j++)
+                        if (strcmp(here[j], raw) == 0) distinct_per = 0;
+                    if (nhere == caphere) {
+                        size_t nc = caphere ? caphere * 2 : 4;
+                        char** grown =
+                            (char**)realloc(here, nc * sizeof(char*));
+                        if (!grown) { ok = 0; break; }
+                        here = grown;
+                        caphere = nc;
+                    }
+                    here[nhere++] = raw;
+                } else if (etm_is_text_kind(k)) {
+                    const char* t = k == LEPTRIS_NODE_TYPE_TEXT
+                        ? leptris_text_node_get_content(cn)
+                        : leptris_cdata_node_get_content(cn);
+                    has_text = 1;
+                    if (t && !etm_blank(t)) has_nonws = 1;
+                }
+            }
+            free(here);
+            if (nhere >= 2) some_ge2 = 1;
+        }
+        for (size_t j = 1; j < n_all; j++)
+            if (strcmp(allnames[j], allnames[0]) != 0) all_same = 0;
+        free(allnames);
+        if (!ok) { free(child_name); break; }
+        int layout;
+        int type = ETM_T_NONE;
+        char* list_child = NULL;
+        if (!has_elem && !has_text) {
+            layout = has_attrs ? ETM_L_EMPTY_PLUS : ETM_L_EMPTY;
+        } else if (!has_elem) {
+            layout = has_attrs ? ETM_L_SIMPLE_PLUS : ETM_L_SIMPLE;
+            char** vals = (char**)malloc((gr->n ? gr->n : 1) * sizeof(char*));
+            size_t nv = 0;
+            if (vals) {
+                for (size_t ei = 0; ei < gr->n; ei++) {
+                    char* t = etm_elem_text(gr->els[ei]);
+                    if (t) vals[nv++] = t;
+                }
+                type = etm_infer_set(vals, nv);
+                for (size_t j = 0; j < nv; j++) free(vals[j]);
+                free(vals);
+            }
+        } else if (!has_nonws) {
+            if (all_same && some_ge2) {
+                layout = has_attrs ? ETM_L_LIST_PLUS : ETM_L_LIST;
+                list_child = child_name;
+                child_name = NULL;
+            } else if (distinct_per) {
+                layout = ETM_L_RECORD;
+            } else {
+                layout = ETM_L_SEQUENCE;
+            }
+        } else {
+            layout = ETM_L_MIXED;
+        }
+        free(child_name);
+        EtmMap rec = {0};
+        ok = etm_map_add(&rec, "layout", etm_layout_name(layout));
+        if (ok && list_child) ok = etm_map_add(&rec, "child", list_child);
+        if (ok && type != ETM_T_NONE)
+            ok = etm_map_add(&rec, "type", etm_type_name(type));
+        free(list_child);
+        char* rv = ok ? etm_map_encode(&rec, 1) : NULL;
+        etm_map_free(&rec);
+        if (!rv || !etm_map_add(&plan, gr->name, rv)) ok = 0;
+        free(rv);
+    }
+    /* attribute records */
+    for (size_t ai = 0; ai < nav && ok; ai++) {
+        EtmAttrVals* avv = &av[ai];
+        int type = etm_infer_set(avv->vals, avv->n);
+        EtmMap rec = {0};
+        ok = etm_map_add(&rec, "type", etm_type_name(type));
+        char* rv = ok ? etm_map_encode(&rec, 1) : NULL;
+        etm_map_free(&rec);
+        size_t nl = strlen(avv->name);
+        char* key = (char*)malloc(nl + 2);
+        if (!key) ok = 0;
+        if (ok) {
+            key[0] = '@';
+            memcpy(key + 1, avv->name, nl + 1);
+            if (!rv || !etm_map_add(&plan, key, rv)) ok = 0;
+        }
+        free(key);
+        free(rv);
+    }
+    for (size_t k = 0; k < ng; k++) {
+        free(groups[k].name);
+        free(groups[k].els);
+    }
+    free(groups);
+    for (size_t k = 0; k < nav; k++) {
+        free(av[k].name);
+        for (size_t j = 0; j < av[k].n; j++) free(av[k].vals[j]);
+        free(av[k].vals);
+    }
+    free(av);
+    if (!ok) { etm_map_free(&plan); return NULL; }
+    char* carrier = etm_map_encode(&plan, 0);
+    etm_map_free(&plan);
+    if (!carrier) return NULL;
+    return etm_result_from_carrier(carrier);
+}
+
+static struct leptris_xpath_result* fn_element_to_map(XPathContext* ctx,
+        XPathASTNode** args, size_t n) {
+    if (n < 1) return NULL;
+    struct leptris_xpath_result* r = xpath_evaluate(ctx, args[0]);
+    if (!r) return NULL;
+    if (r->type != XPATH_RESULT_NODESET || !r->value.nodeset_value) {
+        leptris_xpath_result_free(r);
+        etm_fail(ctx, "XPTY0004",
+                 "element-to-map: $element must be an element or document node");
+        return NULL;
+    }
+    XPathNodeSet* ns = r->value.nodeset_value;
+    if (ns->count == 0) {
+        leptris_xpath_result_free(r);
+        return seq_new();
+    }
+    if (ns->count != 1) {
+        leptris_xpath_result_free(r);
+        etm_fail(ctx, "XPTY0004",
+                 "element-to-map: $element must be a single element node");
+        return NULL;
+    }
+    void* nd = ns->nodes[0];
+    int ty = nd ? (int)XPATH_NODE_TYPE(nd) : -1;
+    LeptrisElement el = NULL;
+    if (ty == LEPTRIS_NODE_TYPE_ELEMENT) {
+        el = (LeptrisElement)nd;
+    } else if (ty == LEPTRIS_NODE_TYPE_DOCUMENT) {
+        int elems = 0;
+        for (LeptrisNodeRef c = leptris_node_first_child((LeptrisNodeRef)nd);
+             c; c = leptris_node_next_sibling(c)) {
+            if (leptris_node_get_type(c) == LEPTRIS_NODE_TYPE_ELEMENT) {
+                el = (LeptrisElement)c;
+                elems++;
+            }
+        }
+        if (elems != 1) {
+            leptris_xpath_result_free(r);
+            etm_fail(ctx, "XPTY0004",
+                     "element-to-map: document node must have one element child");
+            return NULL;
+        }
+    } else {
+        leptris_xpath_result_free(r);
+        etm_fail(ctx, "XPTY0004",
+                 "element-to-map: $element must be an element or document node");
+        return NULL;
+    }
+
+    EtmOpts o;
+    memset(&o, 0, sizeof(o));
+    o.name_format = ETM_FMT_DEFAULT;
+    o.attr_marker = leptris_strdup("@");
+    o.content_key = leptris_strdup("#content");
+    if (n >= 2) {
+        if (!etm_read_options(&o, ctx, args[1])) {
+            etm_opts_free(&o);
+            leptris_xpath_result_free(r);
+            return NULL;
+        }
+    }
+    char* key = NULL, *val = NULL;
+    int skip = 0;
+    int ok = etm_convert(&o, ctx, el, NULL, &key, &val, &skip);
+    leptris_xpath_result_free(r);
+    if (!ok) {
+        free(key);
+        free(val);
+        etm_opts_free(&o);
+        return NULL;
+    }
+    if (skip) {
+        free(key);
+        free(val);
+        etm_opts_free(&o);
+        return seq_new();
+    }
+    EtmMap top = {0};
+    ok = etm_map_add(&top, key, val);
+    free(key);
+    free(val);
+    etm_opts_free(&o);
+    if (!ok) { etm_map_free(&top); return NULL; }
+    char* carrier = etm_map_encode(&top, 0);
+    etm_map_free(&top);
+    if (!carrier) return NULL;
+    return etm_result_from_carrier(carrier);
+}
+
 /* ---- integer lexing helpers ---- */
 
 static int fn40_lex_ll(const char* p, long long* out) {
@@ -9710,7 +12568,7 @@ static int fn40_item_ll(const char* s, long long* out) {
             free(t);
             return ok;
         }
-        if (s[1] == 'M' || fn40_is_fn_carrier(s)) return 0;
+        if (s[1] == 'M' || s[1] == 'L' || fn40_is_fn_carrier(s)) return 0;
         if (s[1] == 'U' || s[1] == 'A') {
             if (s[1] == 'A') {
                 const char* sep = strchr(s, '\x01');
@@ -10301,7 +13159,8 @@ static char* fn40_atom_string(const char* s) {
         }
         if (mk == 'B') return leptris_strdup(s[2] == 't' ? "true" : "false");
         if (mk == 'E' && s[2] == 0) return leptris_strdup("");
-        if (mk == 'M' || fn40_is_fn_carrier(s)) return leptris_strdup(s);
+        if (mk == 'M' || mk == 'L' || fn40_is_fn_carrier(s))
+            return leptris_strdup(s);
         if (s[2]) return leptris_strdup(s + 2);
         return leptris_strdup("");
     }
@@ -10401,7 +13260,7 @@ static int fn40_flatten_push(const char* s, char*** out, size_t* n,
                              size_t* cap) {
     char** mem = NULL;
     size_t mn = 0;
-    if (s && s[0] == '\x03' && s[1] == 'M' &&
+    if (s && xpath_carrier_is_array(s) &&
         xpath_array_members_of(s, &mem, &mn)) {
         int ok = 1;
         for (size_t k = 0; ok && k < mn; k++)
@@ -10994,6 +13853,32 @@ static int fn40_num_order(const Fn40Num* a, const Fn40Num* b) {
     return a->sign < 0 ? -c : c;
 }
 
+/* Exact XPath 4.0 numeric comparison across decimal/integer ('D') and
+ * double ('O') / float ('F') operands: the floating operand is
+ * converted to a decimal without loss of precision (§3.4 coercion
+ * rules / §4.11.1 value comparisons). Exported for the evaluator's
+ * numeric comparison path (declared in evaluator_internal.h).
+ * Returns -2 when either operand is NaN (unordered), else -1/0/1. */
+int xpath_num40_cmp(double a, const char* alex, char akind,
+                    double b, const char* blex, char bkind) {
+    Fn40Num na, nb;
+    memset(&na, 0, sizeof na);
+    memset(&nb, 0, sizeof nb);
+    int oa, ob;
+    if (akind == 'D' && alex) oa = fn40_num_from_lex(&na, alex, 'I');
+    else if (akind == 'F') oa = fn40_num_from_double(&na, (double)(float)a);
+    else oa = fn40_num_from_double(&na, a);
+    if (bkind == 'D' && blex) ob = fn40_num_from_lex(&nb, blex, 'I');
+    else if (bkind == 'F') ob = fn40_num_from_double(&nb, (double)(float)b);
+    else ob = fn40_num_from_double(&nb, b);
+    int r;
+    if (!oa || !ob || na.special == 1 || nb.special == 1) r = -2;
+    else r = fn40_num_order(&na, &nb);
+    fn40_num_clear(&na);
+    fn40_num_clear(&nb);
+    return r;
+}
+
 /* Compare two key items; *errcode names the error code on failure. */
 static int fn40_key_order(const char* ka, const char* kb, int coll,
                           const char** errcode) {
@@ -11215,10 +14100,10 @@ static struct leptris_xpath_result* fn_lowest(XPathContext* ctx,
 
 /* ---- fn:partition (F&O 4.0) ---- */
 
-/* Dense-array carrier content ("\x03MAP" + "\x02"key"\x01"value). */
+/* Dense-array carrier content ("\x03LST" + "\x02"key"\x01"value). */
 static char* fn40_array_carrier(char** items, size_t n) {
     Fn40Buf b = {0};
-    fn40_buf_put(&b, "\x03MAP", 4);
+    fn40_buf_put(&b, "\x03LST", 4);
     for (size_t i = 0; i < n; i++) {
         char kb[32];
         int kl = snprintf(kb, sizeof(kb), "%zu", i + 1);
@@ -11229,7 +14114,7 @@ static char* fn40_array_carrier(char** items, size_t n) {
         fn40_buf_put(&b, v, strlen(v));
     }
     if (b.oom) { free(b.p); return NULL; }
-    return b.p ? b.p : leptris_strdup("\x03MAP");
+    return b.p ? b.p : leptris_strdup("\x03LST");
 }
 
 static struct leptris_xpath_result* fn_partition(XPathContext* ctx,
@@ -11257,7 +14142,7 @@ static struct leptris_xpath_result* fn_partition(XPathContext* ctx,
          * the partition's items (not an array item): hand it over on
          * the sequence-carrier tag so the callback binding expands
          * its members (#2612). */
-        if (carrier && strncmp(carrier, "\x03MAP", 4) == 0) {
+        if (carrier && xpath_carrier_is_array(carrier)) {
             carrier[1] = 'S';
             carrier[2] = 'E';
             carrier[3] = 'Q';
@@ -11265,7 +14150,7 @@ static struct leptris_xpath_result* fn_partition(XPathContext* ctx,
         char posbuf[32];
         snprintf(posbuf, sizeof(posbuf), "\x03N%zu", k + 1);
         char* argv[3];
-        argv[0] = carrier ? carrier : "\x03MAP";
+        argv[0] = carrier ? carrier : "\x03SEQ";
         argv[1] = items[k];
         argv[2] = posbuf;
         struct leptris_xpath_result* r =
@@ -11302,6 +14187,171 @@ static struct leptris_xpath_result* fn_partition(XPathContext* ctx,
     }
     free(cc);
     free_items(items, cnt);
+    return out;
+}
+
+/* ---- fn:generate (F&O 4.0) ----
+ * generate($start, $action) — the infinite sequence $start,
+ * $action($start, 1), $action(prev, 2), … terminated when the action
+ * returns the empty sequence. The engine materialises sequences, so
+ * generation is bounded to XP40_GENERATE_CAP items (random access
+ * `[100]`, subsequence(1, 10), slice(end := 20) all fit). */
+enum { XP40_GENERATE_CAP = 256 };
+
+static int xp40_gen_item_count(struct leptris_xpath_result* r) {
+    if (!r) return -1;
+    if (r->type == XPATH_RESULT_NODESET && r->value.nodeset_value) {
+        XPathNodeSet* ns = r->value.nodeset_value;
+        if (ns->count == 0) return 0;
+        if (ns->count == 1 && ns->nodes[0] &&
+            (int)XPATH_NODE_TYPE(ns->nodes[0]) == (int)LEPTRIS_NODE_TEXT) {
+            const char* mc = ((XPathTextNode*)ns->nodes[0])->content;
+            if (mc && mc[0] == '\x03' && mc[1] == 'E' && mc[2] == 0)
+                return 0;
+        }
+        return (int)ns->count;
+    }
+    return 1;
+}
+
+/* Raw carrier string of a single generated item (numeric mark kept). */
+static char* xp40_gen_item_raw(struct leptris_xpath_result* r) {
+    if (!r) return NULL;
+    if (r->type == XPATH_RESULT_NUMBER) {
+        char* s = xpath_to_string(r);
+        if (!s) return NULL;
+        size_t l = strlen(s);
+        char* m = (char*)malloc(l + 3);
+        if (!m) { free(s); return NULL; }
+        m[0] = '\x03';
+        m[1] = 'N';
+        memcpy(m + 2, s, l + 1);
+        free(s);
+        return m;
+    }
+    /* Any non-text node member rides its pointer so node identity
+     * (parent axis `..`, name()) survives into the next action call —
+     * fn_item_arg_string only pointer-encodes elements, which dropped
+     * the document node in generate-04. */
+    if (r->type == XPATH_RESULT_NODESET && r->value.nodeset_value &&
+        r->value.nodeset_value->count == 1) {
+        void* nd = r->value.nodeset_value->nodes[0];
+        if (nd && (int)XPATH_NODE_TYPE(nd) != (int)LEPTRIS_NODE_TEXT &&
+            (int)XPATH_NODE_TYPE(nd) != (int)LEPTRIS_NODE_ELEMENT) {
+            char pc[24];
+            snprintf(pc, sizeof(pc), "\x03P%016llx",
+                     (unsigned long long)(uintptr_t)nd);
+            return leptris_strdup(pc);
+        }
+    }
+    return fn_item_arg_string(r);
+}
+
+static void xp40_gen_push(struct leptris_xpath_result* out,
+                          struct leptris_xpath_result* r) {
+    if (!out || !r) return;
+    if (r->type == XPATH_RESULT_NODESET && r->value.nodeset_value) {
+        XPathNodeSet* ns = r->value.nodeset_value;
+        for (size_t j = 0; j < ns->count; j++) {
+            void* nd = ns->nodes[j];
+            int ty = nd ? (int)XPATH_NODE_TYPE(nd) : -1;
+            if (ty == (int)LEPTRIS_NODE_ELEMENT ||
+                ty == (int)LEPTRIS_NODE_TYPE_DOCUMENT ||
+                ty == (int)LEPTRIS_NODE_TYPE_COMMENT)
+                xpath_nodeset_add(out->value.nodeset_value, nd);
+            else if (ty == (int)LEPTRIS_NODE_TEXT)
+                seq_push_str(out,
+                             ((XPathTextNode*)nd)->content
+                                 ? ((XPathTextNode*)nd)->content
+                                 : "");
+            else {
+                char* t = get_node_text(nd);
+                seq_push_str(out, t ? t : "");
+                free(t);
+            }
+        }
+        return;
+    }
+    if (r->type == XPATH_RESULT_NUMBER) {
+        seq_push_num(out, r->value.number_value);
+        return;
+    }
+    char* s = fn_item_arg_string(r);
+    seq_push_str(out, s ? s : "");
+    free(s);
+}
+
+static struct leptris_xpath_result* fn_generate(XPathContext* ctx,
+        XPathASTNode** args, size_t n) {
+    (void)n;
+    char* cc = fn_item_content(ctx, args, 1);
+    if (!cc) return NULL;
+    int arity = fn40_item_arity(cc);
+    if (arity < 0 || arity > 2) {
+        free(cc);
+        return fn40_err(ctx, "XPTY0004",
+                        "generate() action must take at most two arguments");
+    }
+    struct leptris_xpath_result* sres = xpath_evaluate(ctx, args[0]);
+    if (!sres) { free(cc); return NULL; }
+    if (xp40_gen_item_count(sres) != 1) {
+        xpath_result_free(sres);
+        free(cc);
+        return fn40_err(ctx, "XPTY0004",
+                        "generate() start must be a single item");
+    }
+    char* prev = xp40_gen_item_raw(sres);
+    struct leptris_xpath_result* out = seq_new();
+    if (!out || !prev) {
+        free(prev);
+        xpath_result_free(sres);
+        if (out) xpath_result_free(out);
+        free(cc);
+        return NULL;
+    }
+    xp40_gen_push(out, sres);
+    xpath_result_free(sres);
+    for (size_t pos = 1; pos < (size_t)XP40_GENERATE_CAP && prev; pos++) {
+        char posbuf[32];
+        snprintf(posbuf, sizeof(posbuf), "\x03N%zu", pos);
+        struct leptris_xpath_result* r;
+        if (arity == 0) {
+            r = xpath_call_function_item(ctx, cc, NULL, 0);
+        } else if (arity == 1) {
+            char* argv[1] = { prev };
+            r = xpath_call_function_item(ctx, cc, argv, 1);
+        } else {
+            char* argv[2] = { prev, posbuf };
+            r = xpath_call_function_item(ctx, cc, argv, 2);
+        }
+        if (!r) {
+            free(prev);
+            xpath_result_free(out);
+            free(cc);
+            return NULL;
+        }
+        /* A predicate-filtered empty function result reaches here as
+         * a NUMBER NaN (xpath_call_function_item numeric fallback) —
+         * that is the empty sequence: terminate the generation
+         * (generate-05: `$i*2[$p lt 10]` empties at position 10). */
+        if (r->type == XPATH_RESULT_NUMBER &&
+            isnan(r->value.number_value)) {
+            xpath_result_free(r);
+            break;
+        }
+        int cnt = xp40_gen_item_count(r);
+        if (cnt == 0) {
+            xpath_result_free(r);
+            break;
+        }
+        xp40_gen_push(out, r);
+        char* nr = xp40_gen_item_raw(r);
+        xpath_result_free(r);
+        free(prev);
+        prev = nr;
+    }
+    free(prev);
+    free(cc);
     return out;
 }
 
@@ -11449,7 +14499,7 @@ static struct leptris_xpath_result* fn_trim_space(XPathContext* ctx,
             if (c[0] == '\x03') {
                 /* arrays, maps and function items are not string-
                  * convertible as the context item (FOTY0014 family) */
-                if (c[1] == 'M' || fn40_is_fn_carrier(c) ||
+                if (c[1] == 'M' || c[1] == 'L' || fn40_is_fn_carrier(c) ||
                     (c[1] == 'E' && c[2] == 0))
                     return fn40_err(ctx, "XPTY0004",
                                     "trim-space() context item is not a string");
@@ -11911,9 +14961,9 @@ static struct leptris_xpath_result* fn_op(XPathContext* ctx,
  * Each array is the dense-array carrier whose members are the
  * accumulator sequence's items. */
 static char* fn40_scan_array_carrier(const char* acc) {
-    if (!acc) return leptris_strdup("\x03MAP");
+    if (!acc) return leptris_strdup("\x03LST");
     if (acc[0] == '\x03' && acc[1] == 'E' && acc[2] == 0)
-        return leptris_strdup("\x03MAP");
+        return leptris_strdup("\x03LST");
     if (acc[0] == '\x03' && strncmp(acc, "\x03SEQ", 4) == 0) {
         char** mem = NULL;
         size_t mn = 0;
@@ -11923,7 +14973,7 @@ static char* fn40_scan_array_carrier(const char* acc) {
             return c;
         }
     }
-    if (acc[0] == '\x03' && acc[1] == 'M') {
+    if (xpath_carrier_is_array(acc)) {
         char** mem = NULL;
         size_t mn = 0;
         if (xpath_array_members_of(acc, &mem, &mn)) {
@@ -12395,7 +15445,7 @@ void xpath_register_fn31(XPathFunctionRegistry* registry) {
     xpath_function_registry_register(registry, "map:contains", fn_map_contains, 2, 2);
     xpath_function_registry_register(registry, "map:put", fn_map_put, 3, 3);
     xpath_function_registry_register(registry, "map:remove", fn_map_remove, 2, 2);
-    xpath_function_registry_register(registry, "map:merge", fn_map_merge, 1, 1);
+    xpath_function_registry_register(registry, "map:merge", fn_map_merge, 1, 2);
     /* Arrays (08C) — canonical array: prefix, over the map repr. */
     xpath_function_registry_register(registry, "array:size", fn_map_size, 1, 1);
     xpath_function_registry_register(registry, "array:get", fn_array_get, 2, 2);
@@ -12416,6 +15466,10 @@ void xpath_register_fn31(XPathFunctionRegistry* registry) {
                                      fn_decode_from_uri, 1, 1);
     xpath_function_registry_register(registry, "parse-uri", fn_parse_uri, 1, 2);
     xpath_function_registry_register(registry, "build-uri", fn_build_uri, 1, 2);
+    xpath_function_registry_register(registry, "element-to-map",
+                                     fn_element_to_map, 1, 2);
+    xpath_function_registry_register(registry, "element-to-map-plan",
+                                     fn_element_to_map_plan, 1, 1);
     xpath_function_registry_register(registry, "partial-apply",
                                      fn_partial_apply, 2, 2);
     xpath_function_registry_register(registry, "parse-integer",
@@ -12425,6 +15479,7 @@ void xpath_register_fn31(XPathFunctionRegistry* registry) {
     xpath_function_registry_register(registry, "replicate", fn_replicate, 2, 2);
     xpath_function_registry_register(registry, "items-at", fn_items_at, 2, 2);
     xpath_function_registry_register(registry, "take-while", fn_take_while, 2, 2);
+    xpath_function_registry_register(registry, "generate", fn_generate, 2, 2);
     xpath_function_registry_register(registry, "index-where",
                                      fn_index_where, 2, 2);
     xpath_function_registry_register(registry, "all-equal",

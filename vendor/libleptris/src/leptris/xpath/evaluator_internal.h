@@ -61,6 +61,18 @@ int xpath_result_is_float(const struct leptris_xpath_result* r);
 /* From evaluator_operators.c — synthetic sequence members and the
  * storage-independent nodeset copy (let unwind safety). */
 XPathTextNode* xpath_synth_text(const char* content, size_t len);
+/* One-item atomic carrier: wrap a scalar result as the synthetic
+ * \x03-marked text node the sequence folds use, so a filter
+ * expression over a single atomic item (`1[. = 1]`) gives the
+ * predicate focus `.` the atom itself. NULL for non-atomic results. */
+XPathTextNode* xpath_atomic_carrier(XPathContext* ctx,
+                                    const struct leptris_xpath_result* r);
+/* From evaluator_path.c — evaluate one predicate for one candidate
+ * item (exported for the atomic-sequence filter path). */
+int xpath_eval_predicate_for_node(XPathContext* ctx, void* node,
+                                  XPathASTNode* predicate,
+                                  size_t proximity_position,
+                                  size_t context_size);
 XPathNodeSet* xpath_nodeset_deep_copy(const XPathNodeSet* src);
 XPathNodeSet* xpath_map_fn_over(XPathContext* ctx, XPathNodeSet* ns,
                                 XPathASTNode* fc);
@@ -158,6 +170,16 @@ struct leptris_xpath_result* evaluate_expr(XPathContext* ctx, XPathASTNode* ast)
 
 /* Marker-aware atomic eq over raw item strings (evaluator_operators.c). */
 int leptris_atom_seq_eq_n(const char* a, const char* b, int nan_equal);
+
+/* Exact XPath 4.0 numeric comparison across decimal/integer and
+ * double/float operands: the floating operand is converted to a
+ * decimal without loss of precision (XPath 4.0 §3.4 coercion rules /
+ * §4.11.1 value comparisons). kind: 'D' decimal/integer (lex may be
+ * NULL, then dval is used), 'O' double, 'F' float. Defined in
+ * functions_ext31.c. Returns -2 when either operand is NaN
+ * (unordered), otherwise -1/0/1. */
+int xpath_num40_cmp(double a, const char* alex, char akind,
+                    double b, const char* blex, char bkind);
 
 /* Typed-scalar carrier conversion for predicates (evaluator_path.c):
  * takes ownership; single numeric-marker carriers become NUMBER. */
