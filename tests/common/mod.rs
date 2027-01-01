@@ -384,5 +384,162 @@ macro_rules! wasm_face_tests {
                     .unwrap();
             assert_eq!(canonical, r#"<r a="1" b="2"><x>  t </x></r>"#);
         }
+
+        #[wasm_bindgen_test]
+        fn xslt_compile_apply_params_and_result_doc() {
+            use leptris::wasmface::{compile_xslt, WasmStylesheet};
+            let xsl = "<xsl:stylesheet xmlns:xsl=\"http://www.w3.org/1999/XSL/Transform\" \
+                version=\"1.0\"><xsl:output omit-xml-declaration=\"yes\"/>\
+                <xsl:param name=\"label\" select=\"'default'\"/>\
+                <xsl:template match=\"/\"><out label=\"{$label}\">\
+                <xsl:value-of select=\"count(//item)\"/></out></xsl:template>\
+                </xsl:stylesheet>";
+            let sheet: WasmStylesheet = compile_xslt(xsl).unwrap();
+            assert_eq!(
+                sheet.apply_string("<r><item/><item/></r>").unwrap(),
+                "<out label=\"default\">2</out>"
+            );
+            let params = js_sys::Object::new();
+            js_sys::Reflect::set(
+                &params,
+                &wasm_bindgen::JsValue::from("label"),
+                &wasm_bindgen::JsValue::from("X"),
+            )
+            .unwrap();
+            assert_eq!(
+                sheet
+                    .apply_string_with_params("<r><item/></r>", params.clone())
+                    .unwrap(),
+                "<out label=\"X\">1</out>"
+            );
+            let doc = sheet
+                .apply_to_with_params("<r><item/></r>", params)
+                .unwrap();
+            assert_eq!(doc.root_name().as_deref(), Some("out"));
+            assert_eq!(doc.root().unwrap().xpath("string(@label)").unwrap(), "X");
+            assert_eq!(doc.to_xml().unwrap(), "<out label=\"X\">1</out>");
+            assert!(compile_xslt("<xsl:stylesheet").is_err());
+        }
+
+        #[wasm_bindgen_test]
+        fn xslt_extension_functions_select_predicate_avt() {
+            use leptris::wasmface::compile_xslt;
+            let xsl = "<xsl:stylesheet xmlns:xsl=\"http://www.w3.org/1999/XSL/Transform\" \
+                xmlns:my=\"urn:test\" version=\"1.0\">\
+                <xsl:template match=\"/\"><out a=\"{my:shout('avt')}\">\
+                <xsl:value-of select=\"my:shout('hi')\"/>\
+                <xsl:if test=\"my:shout('yes') = 'YES'\">!</xsl:if>\
+                </out></xsl:template></xsl:stylesheet>";
+            let mut sheet = compile_xslt(xsl).unwrap();
+            let upper =
+                js_sys::Function::new_with_args("args", "return args[0].toUpperCase()");
+            sheet
+                .register_function("urn:test".into(), "shout".into(), 1, 1, upper)
+                .unwrap();
+            let out = sheet.apply_string("<r/>").unwrap();
+            assert!(out.contains("a=\"AVT\""), "avt: {out}");
+            assert!(out.contains("HI"), "value-of: {out}");
+            assert!(out.contains("!"), "if: {out}");
+            sheet
+                .unregister_function("urn:test".into(), "shout".into())
+                .unwrap();
+            assert!(
+                sheet.apply_string("<r/>").is_err(),
+                "an unregistered extension function fails the transform"
+            );
+            let boom =
+                js_sys::Function::new_with_args("args", "throw new Error('boom')");
+            sheet
+                .register_function("urn:test".into(), "shout".into(), 1, 1, boom)
+                .unwrap();
+            assert!(
+                sheet.apply_string("<r/>").is_err(),
+                "a throwing callback fails the transform"
+            );
+        }
+
+        #[wasm_bindgen_test]
+        fn xslt_streaming_result_and_sink() {
+            use leptris::wasmface::{compile_xslt, WasmXsltStreamOptions};
+            use wasm_bindgen::JsCast;
+            let xsl = "<xsl:stylesheet xmlns:xsl=\"http://www.w3.org/1999/XSL/Transform\" \
+                version=\"3.0\"><xsl:output omit-xml-declaration=\"yes\"/>\
+                <xsl:mode streamable=\"yes\"/>\
+                <xsl:template match=\"item\">\
+                <row id=\"{@id}\"><xsl:value-of select=\"name\"/></row>\
+                </xsl:template>\
+                <xsl:template match=\"/\"><out>\
+                <xsl:apply-templates select=\"r/item\"/></out></xsl:template>\
+                </xsl:stylesheet>";
+            let sheet = compile_xslt(xsl).unwrap();
+            sheet.check_streamable().unwrap();
+            let xml = "<r><item id=\"a\"><name>x</name></item>\
+                       <item id=\"b\"><name>y</name></item></r>";
+            let expected =
+                "<out><row id=\"a\">x</row><row id=\"b\">y</row></out>";
+            assert_eq!(sheet.apply_stream(xml).unwrap(), expected);
+            let mut opts = WasmXsltStreamOptions::new();
+            opts.require_streamable = true;
+            assert_eq!(
+                sheet.apply_stream_with_options(xml, &opts).unwrap(),
+                expected
+            );
+            let chunks = std::rc::Rc::new(std::cell::RefCell::new(Vec::<u8>::new()));
+            let sink_buf = chunks.clone();
+            let closure: wasm_bindgen::closure::Closure<
+                dyn FnMut(js_sys::Uint8Array),
+            > = wasm_bindgen::closure::Closure::wrap(Box::new(
+                move |chunk: js_sys::Uint8Array| {
+                    let mut buf = vec![0u8; chunk.length() as usize];
+                    chunk.copy_to(&mut buf);
+                    sink_buf.borrow_mut().extend_from_slice(&buf);
+                },
+            ));
+            let sink: js_sys::Function = closure
+                .as_ref()
+                .unchecked_ref::<js_sys::Function>()
+                .clone();
+            sheet.apply_stream_to_sink(xml, &opts, sink).unwrap();
+            drop(closure);
+            let got = String::from_utf8(chunks.borrow().clone()).unwrap();
+            assert_eq!(got, expected);
+        }
+
+        #[wasm_bindgen_test]
+        fn xslt_schema_aware_compile_and_validate() {
+            use leptris::wasmface::{
+                compile_xslt, compile_xslt_with_options, WasmXsltCompileOptions,
+            };
+            let xsl = "<xsl:stylesheet xmlns:xsl=\"http://www.w3.org/1999/XSL/Transform\" \
+                xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" exclude-result-prefixes=\"xs\" \
+                version=\"3.0\"><xsl:output omit-xml-declaration=\"yes\"/>\
+                <xsl:import-schema><xs:schema>\
+                <xs:element name=\"doc\"><xs:complexType><xs:sequence>\
+                <xs:element name=\"n\" type=\"xs:integer\"/>\
+                </xs:sequence></xs:complexType></xs:element>\
+                <xs:element name=\"n\" type=\"xs:integer\"/>\
+                </xs:schema></xsl:import-schema>\
+                <xsl:template match=\"/\"><out>\
+                <xsl:value-of select=\"data(/doc/n) instance of xs:integer\"/>\
+                <xsl:value-of select=\"data(/doc/n) + 1\"/>\
+                </out></xsl:template></xsl:stylesheet>";
+            let sheet =
+                compile_xslt_with_options(xsl, &WasmXsltCompileOptions::new()).unwrap();
+            assert!(sheet.is_schema_aware());
+            assert_eq!(
+                sheet.apply_string("<doc><n>7</n></doc>").unwrap(),
+                "<out>true8</out>"
+            );
+            assert!(sheet.validate_source("<doc><n>7</n></doc>").is_ok());
+            assert!(sheet.validate_source("<doc><n>oops</n></doc>").is_err());
+            let plain = compile_xslt(
+                "<xsl:stylesheet xmlns:xsl=\"http://www.w3.org/1999/XSL/Transform\" \
+                 version=\"1.0\"><xsl:template match=\"/\"><out/></xsl:template>\
+                 </xsl:stylesheet>",
+            )
+            .unwrap();
+            assert!(!plain.is_schema_aware());
+            assert!(plain.validate_source("<a/>").is_err());
+        }
     };
 }

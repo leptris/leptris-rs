@@ -8,7 +8,7 @@
 
 use crate::ffi;
 use std::ffi::{CStr, CString};
-use std::os::raw::{c_char, c_int};
+use std::os::raw::{c_char, c_int, c_void};
 use wasm_bindgen::prelude::*;
 
 extern "C" {
@@ -1409,5 +1409,766 @@ impl WasmDocument {
             walk_node_table(&root, None, &mut table);
         }
         Ok(table)
+    }
+}
+
+/* ---- XSLT face (leptris#2693 / #2684 / #2685) ----------------------
+ * Compiled stylesheets, top-level xsl:param overrides, transform-
+ * scoped extension functions, XSLT 3.0 streaming with a chunked
+ * output sink, and schema-aware compile/source validation. Every
+ * transform parses an ephemeral source document and frees it on
+ * return (or hands the result document back as a WasmDocument). */
+
+/// A compiled XSLT stylesheet (XSLT 1.0 through 3.0). Owns the engine
+/// handle; freed on drop.
+#[wasm_bindgen]
+pub struct WasmStylesheet {
+    raw: *mut ffi::LeptrisXslt,
+}
+
+impl Drop for WasmStylesheet {
+    fn drop(&mut self) {
+        if !self.raw.is_null() {
+            unsafe { ffi::leptris_xslt_free(self.raw) };
+        }
+    }
+}
+
+/// Compile options for the schema-aware XSLT 3.0 lane.
+#[wasm_bindgen]
+#[derive(Clone)]
+pub struct WasmXsltCompileOptions {
+    base_uri: String,
+    xsd11: bool,
+}
+
+#[wasm_bindgen]
+impl WasmXsltCompileOptions {
+    /// Engine defaults: no base URI, XSD 1.0 dialect.
+    #[wasm_bindgen(constructor)]
+    pub fn new() -> WasmXsltCompileOptions {
+        WasmXsltCompileOptions {
+            base_uri: String::new(),
+            xsd11: false,
+        }
+    }
+
+    /// Base URI for relative `schema-location` resolution; empty
+    /// string means none.
+    #[wasm_bindgen(getter)]
+    pub fn base_uri(&self) -> String {
+        self.base_uri.clone()
+    }
+
+    #[wasm_bindgen(setter)]
+    pub fn set_base_uri(&mut self, value: String) {
+        self.base_uri = value;
+    }
+
+    /// Compile imported schemas in the XSD 1.1 dialect.
+    #[wasm_bindgen(getter)]
+    pub fn xsd11(&self) -> bool {
+        self.xsd11
+    }
+
+    #[wasm_bindgen(setter)]
+    pub fn set_xsd11(&mut self, value: bool) {
+        self.xsd11 = value;
+    }
+}
+
+impl Default for WasmXsltCompileOptions {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Options for streaming XSLT 3.0 transforms.
+#[wasm_bindgen]
+#[derive(Clone, Copy)]
+pub struct WasmXsltStreamOptions {
+    /// Fail with XTSE3430 unless some `xsl:mode` declares
+    /// `streamable="yes"`.
+    pub require_streamable: bool,
+    /// Output sink flush threshold in bytes (0 = engine default 64 KiB).
+    pub output_chunk: u32,
+    /// Materialized-subtree capture limit in bytes (0 = engine default
+    /// 1 MiB).
+    pub capture_limit: u32,
+}
+
+#[wasm_bindgen]
+impl WasmXsltStreamOptions {
+    /// Engine defaults.
+    #[wasm_bindgen(constructor)]
+    pub fn new() -> WasmXsltStreamOptions {
+        WasmXsltStreamOptions {
+            require_streamable: false,
+            output_chunk: 0,
+            capture_limit: 0,
+        }
+    }
+}
+
+impl Default for WasmXsltStreamOptions {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+fn xslt_last_error_message() -> Option<String> {
+    unsafe {
+        let p = ffi::leptris_last_error();
+        if p.is_null() {
+            None
+        } else {
+            let s = CStr::from_ptr(p).to_string_lossy().into_owned();
+            if s.is_empty() {
+                None
+            } else {
+                Some(s)
+            }
+        }
+    }
+}
+
+fn xslt_failure(what: &str) -> JsError {
+    match xslt_last_error_message() {
+        Some(m) => JsError::new(&format!("{what}: {m}")),
+        None => JsError::new(what),
+    }
+}
+
+fn errbuf_str(buf: &[c_char]) -> Option<String> {
+    if buf.is_empty() || buf[0] == 0 {
+        return None;
+    }
+    let s = unsafe { CStr::from_ptr(buf.as_ptr()) }
+        .to_string_lossy()
+        .into_owned();
+    if s.is_empty() {
+        None
+    } else {
+        Some(s)
+    }
+}
+
+/// Parse an XML string into an engine document (caller owns the
+/// handle). Parse errors carry the engine's status and message.
+fn parse_source_doc(xml: &str) -> Result<*mut ffi::LeptrisDocument, JsError> {
+    let mut st: ffi::LeptrisStatus = ffi::LEPTRIS_OK;
+    let raw =
+        unsafe { ffi::leptris_parse_string(xml.as_ptr() as *const c_char, xml.len(), &mut st) };
+    if raw.is_null() {
+        return Err(parse_failure(st));
+    }
+    Ok(raw)
+}
+
+fn cstring_trunc(s: &str) -> CString {
+    let bytes: Vec<u8> = s.bytes().take_while(|&b| b != 0).collect();
+    CString::new(bytes).unwrap_or_default()
+}
+
+/// Quote a string value as an XPath 1.0 string literal (the
+/// libxslt/moxml convention for top-level `xsl:param` overrides).
+fn xpath_string_literal(value: &str) -> String {
+    if !value.contains('\'') {
+        format!("'{value}'")
+    } else if !value.contains('"') {
+        format!("\"{value}\"")
+    } else {
+        let parts: Vec<String> = value.split('\'').map(|part| format!("'{part}'")).collect();
+        format!("concat({})", parts.join(", \"'\", "))
+    }
+}
+
+/// Flatten a JS parameter object into engine name/expression C strings:
+/// names are the keys; values are plain strings quoted as XPath string
+/// literals.
+fn quoted_params(params: &js_sys::Object) -> Result<Vec<CString>, JsError> {
+    let mut flat: Vec<CString> = Vec::new();
+    let keys = js_sys::Object::keys(params);
+    let target: &JsValue = params.as_ref();
+    for i in 0..keys.length() {
+        let key = keys.get(i);
+        let name = key
+            .as_string()
+            .ok_or_else(|| JsError::new("xslt parameter name must be a string"))?;
+        let value = js_sys::Reflect::get(target, &key).map_err(|e| {
+            JsError::new(&format!(
+                "xslt parameter {name:?} could not be read: {}",
+                js_error_text(&e)
+            ))
+        })?;
+        let s = value
+            .as_string()
+            .ok_or_else(|| JsError::new(&format!("xslt parameter {name:?} must be a string")))?;
+        if name.contains('\0') || s.contains('\0') {
+            return Err(JsError::new("xslt parameter contains a NUL byte"));
+        }
+        flat.push(CString::new(name).map_err(|_| JsError::new("NUL in parameter name"))?);
+        flat.push(
+            CString::new(xpath_string_literal(&s))
+                .map_err(|_| JsError::new("NUL in parameter value"))?,
+        );
+    }
+    Ok(flat)
+}
+
+fn js_error_text(err: &JsValue) -> String {
+    if let Some(e) = err.dyn_ref::<js_sys::Error>() {
+        if let Some(m) = e.message().as_string() {
+            return m;
+        }
+    }
+    if let Some(s) = err.as_string() {
+        return s;
+    }
+    format!("{err:?}")
+}
+
+/// Compile a stylesheet (XSLT 1.0 or 3.0; the engine reads @version).
+#[wasm_bindgen]
+pub fn compile_xslt(stylesheet: &str) -> Result<WasmStylesheet, JsError> {
+    let raw =
+        unsafe { ffi::leptris_xslt_parse(stylesheet.as_ptr() as *const c_char, stylesheet.len()) };
+    if raw.is_null() {
+        return Err(xslt_failure("leptris xslt compile failed"));
+    }
+    Ok(WasmStylesheet { raw })
+}
+
+/// Compile a stylesheet with schema-aware compile options
+/// (`base_uri`, XSD 1.1 dialect). Schema documents must be registered
+/// first via [`register_file`] under the virtual paths the
+/// `schema-location` attributes resolve to.
+#[wasm_bindgen]
+pub fn compile_xslt_with_options(
+    stylesheet: &str,
+    options: &WasmXsltCompileOptions,
+) -> Result<WasmStylesheet, JsError> {
+    let base_uri = options.base_uri();
+    let c_base = if base_uri.is_empty() {
+        None
+    } else {
+        Some(
+            CString::new(base_uri.as_str())
+                .map_err(|_| JsError::new("base_uri contains a NUL byte"))?,
+        )
+    };
+    let c_opts = ffi::LeptrisXsltCompileOptions {
+        struct_size: std::mem::size_of::<ffi::LeptrisXsltCompileOptions>(),
+        base_uri: c_base.as_ref().map_or(std::ptr::null(), |c| c.as_ptr()),
+        resolve_schema: None,
+        schema_user_data: std::ptr::null_mut(),
+        flags: if options.xsd11() {
+            ffi::LEPTRIS_XSLT_COMPILE_XSD11
+        } else {
+            0
+        },
+    };
+    let raw = unsafe {
+        ffi::leptris_xslt_parse_ex(
+            stylesheet.as_ptr() as *const c_char,
+            stylesheet.len(),
+            &c_opts,
+        )
+    };
+    if raw.is_null() {
+        return Err(xslt_failure("leptris xslt compile failed"));
+    }
+    Ok(WasmStylesheet { raw })
+}
+
+/* ---- transform-scoped extension functions ---- */
+
+struct WasmXsltFnState {
+    callback: js_sys::Function,
+}
+
+unsafe extern "C" fn xslt_js_fn_free(user_data: *mut c_void) {
+    if !user_data.is_null() {
+        drop(Box::from_raw(user_data as *mut WasmXsltFnState));
+    }
+}
+
+unsafe fn xslt_js_fn_fail(call: ffi::LeptrisXsltFnCall, code: &str, message: &str) {
+    let c_code = cstring_trunc(code);
+    let c_message = cstring_trunc(message);
+    ffi::leptris_xslt_fn_fail(call, c_code.as_ptr(), c_message.as_ptr());
+}
+
+fn invoke_js_fn(call: ffi::LeptrisXsltFnCall, user_data: *mut c_void) -> c_int {
+    if user_data.is_null() {
+        return 1;
+    }
+    let state = unsafe { &*(user_data as *const WasmXsltFnState) };
+    let n = unsafe { ffi::leptris_xslt_fn_arg_count(call) };
+    let args = js_sys::Array::new();
+    for i in 0..n {
+        let p = unsafe { ffi::leptris_xslt_fn_arg_string(call, i) };
+        let s = if p.is_null() {
+            String::new()
+        } else {
+            unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned()
+        };
+        args.push(&JsValue::from(s));
+    }
+    let ctx = js_sys::Object::new();
+    let pos = unsafe { ffi::leptris_xslt_fn_context_position(call) };
+    let size = unsafe { ffi::leptris_xslt_fn_context_size(call) };
+    let _ = js_sys::Reflect::set(&ctx, &JsValue::from("position"), &JsValue::from_f64(pos));
+    let _ = js_sys::Reflect::set(&ctx, &JsValue::from("size"), &JsValue::from_f64(size));
+    match state
+        .callback
+        .call2(&JsValue::NULL, &args.into(), &ctx.into())
+    {
+        Ok(v) => {
+            if v.is_null() || v.is_undefined() {
+                return 0;
+            }
+            if let Some(s) = v.as_string() {
+                let c = cstring_trunc(&s);
+                unsafe { ffi::leptris_xslt_fn_return_string(call, c.as_ptr()) };
+                return 0;
+            }
+            if let Some(b) = v.as_bool() {
+                unsafe { ffi::leptris_xslt_fn_return_boolean(call, if b { 1 } else { 0 }) };
+                return 0;
+            }
+            if let Some(f) = v.as_f64() {
+                unsafe { ffi::leptris_xslt_fn_return_number(call, f) };
+                return 0;
+            }
+            unsafe {
+                xslt_js_fn_fail(
+                    call,
+                    "FOER0000",
+                    "extension function must return a string, number, boolean or undefined",
+                );
+            }
+            1
+        }
+        Err(e) => {
+            let msg = js_error_text(&e);
+            unsafe { xslt_js_fn_fail(call, "FOER0000", &msg) };
+            1
+        }
+    }
+}
+
+unsafe extern "C" fn xslt_js_fn_invoke(
+    call: ffi::LeptrisXsltFnCall,
+    user_data: *mut c_void,
+) -> c_int {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        invoke_js_fn(call, user_data)
+    })) {
+        Ok(rc) => rc,
+        Err(_) => {
+            xslt_js_fn_fail(call, "FOER0000", "extension function panicked");
+            1
+        }
+    }
+}
+
+/* ---- streaming output sink ---- */
+
+struct SinkCtx {
+    /// Non-null: deliver chunks to this JS callback; null: collect.
+    sink: *const js_sys::Function,
+    collect_chunks: bool,
+    bytes: Vec<u8>,
+    chunks: Vec<Vec<u8>>,
+    error: Option<String>,
+}
+
+unsafe extern "C" fn xslt_stream_sink_write(
+    user_data: *mut c_void,
+    data: *const c_char,
+    len: usize,
+) -> usize {
+    if user_data.is_null() {
+        return 0;
+    }
+    let ctx = &mut *(user_data as *mut SinkCtx);
+    let bytes: &[u8] = if len == 0 || data.is_null() {
+        &[]
+    } else {
+        std::slice::from_raw_parts(data as *const u8, len)
+    };
+    if ctx.sink.is_null() {
+        if len > 0 {
+            if ctx.collect_chunks {
+                ctx.chunks.push(bytes.to_vec());
+            } else {
+                ctx.bytes.extend_from_slice(bytes);
+            }
+        }
+        return len;
+    }
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let func = &*(ctx.sink);
+        let arr = js_sys::Uint8Array::from(bytes);
+        func.call1(&JsValue::NULL, &arr.into())
+    }));
+    match res {
+        Ok(Ok(_)) => len,
+        Ok(Err(e)) => {
+            ctx.error = Some(js_error_text(&e));
+            0
+        }
+        Err(_) => {
+            ctx.error = Some("output sink callback panicked".to_string());
+            0
+        }
+    }
+}
+
+fn stream_ffi_options(options: Option<&WasmXsltStreamOptions>) -> ffi::LeptrisXsltStreamOptions {
+    let mut out = ffi::LeptrisXsltStreamOptions {
+        struct_size: std::mem::size_of::<ffi::LeptrisXsltStreamOptions>(),
+        flags: 0,
+        output_chunk: 0,
+        capture_limit: 0,
+    };
+    if let Some(o) = options {
+        if o.require_streamable {
+            out.flags = ffi::LEPTRIS_XSLT_STREAM_REQUIRE_STREAMABLE;
+        }
+        out.output_chunk = o.output_chunk as usize;
+        out.capture_limit = o.capture_limit as usize;
+    }
+    out
+}
+
+#[wasm_bindgen]
+impl WasmStylesheet {
+    /// Apply the stylesheet to an XML string; returns the serialized
+    /// result (top-level text nodes and result fragments preserved).
+    pub fn apply_string(&self, xml: &str) -> Result<String, JsError> {
+        self.apply_string_with_params_inner(xml, None)
+    }
+
+    /// [`WasmStylesheet::apply_string`] with top-level `xsl:param`
+    /// overrides. Values are plain strings, bound as XPath string
+    /// literals (the moxml/libxslt convention).
+    pub fn apply_string_with_params(
+        &self,
+        xml: &str,
+        params: js_sys::Object,
+    ) -> Result<String, JsError> {
+        self.apply_string_with_params_inner(xml, Some(&params))
+    }
+
+    fn apply_string_with_params_inner(
+        &self,
+        xml: &str,
+        params: Option<&js_sys::Object>,
+    ) -> Result<String, JsError> {
+        let flat = match params {
+            Some(p) => quoted_params(p)?,
+            None => Vec::new(),
+        };
+        let doc = parse_source_doc(xml)?;
+        let out = if flat.is_empty() {
+            unsafe { ffi::leptris_xslt_apply_string(self.raw, doc) }
+        } else {
+            let ptrs: Vec<*const c_char> = flat.iter().map(|s| s.as_ptr()).collect();
+            unsafe {
+                ffi::leptris_xslt_apply_string_params(self.raw, doc, ptrs.as_ptr(), flat.len() / 2)
+            }
+        };
+        unsafe { ffi::leptris_document_free(doc) };
+        if out.is_null() {
+            return Err(xslt_failure("leptris xslt transform failed"));
+        }
+        unsafe { take_string(out) }
+            .map_err(|_| JsError::new("xslt result string materialization failed"))
+    }
+
+    /// Apply the stylesheet to a parsed document; returns the result
+    /// tree as a new document (source left untouched).
+    pub fn apply_doc(&self, doc: &WasmDocument) -> Result<WasmDocument, JsError> {
+        self.apply_doc_inner(doc, None)
+    }
+
+    /// [`WasmStylesheet::apply_doc`] with top-level param overrides.
+    pub fn apply_doc_with_params(
+        &self,
+        doc: &WasmDocument,
+        params: js_sys::Object,
+    ) -> Result<WasmDocument, JsError> {
+        self.apply_doc_inner(doc, Some(&params))
+    }
+
+    fn apply_doc_inner(
+        &self,
+        doc: &WasmDocument,
+        params: Option<&js_sys::Object>,
+    ) -> Result<WasmDocument, JsError> {
+        let flat = match params {
+            Some(p) => quoted_params(p)?,
+            None => Vec::new(),
+        };
+        let out = if flat.is_empty() {
+            unsafe { ffi::leptris_xslt_apply(self.raw, doc.raw) }
+        } else {
+            let ptrs: Vec<*const c_char> = flat.iter().map(|s| s.as_ptr()).collect();
+            unsafe {
+                ffi::leptris_xslt_apply_params(self.raw, doc.raw, ptrs.as_ptr(), flat.len() / 2)
+            }
+        };
+        if out.is_null() {
+            return Err(xslt_failure("leptris xslt transform failed"));
+        }
+        Ok(WasmDocument { raw: out })
+    }
+
+    /// Apply the stylesheet to an XML string and return the result tree
+    /// as a document (checks XML output; use `apply_string` for text).
+    pub fn apply_to(&self, xml: &str) -> Result<WasmDocument, JsError> {
+        let src = WasmDocument {
+            raw: parse_source_doc(xml)?,
+        };
+        self.apply_doc_inner(&src, None)
+    }
+
+    /// [`WasmStylesheet::apply_to`] with top-level param overrides.
+    pub fn apply_to_with_params(
+        &self,
+        xml: &str,
+        params: js_sys::Object,
+    ) -> Result<WasmDocument, JsError> {
+        let src = WasmDocument {
+            raw: parse_source_doc(xml)?,
+        };
+        self.apply_doc_inner(&src, Some(&params))
+    }
+
+    /// True when this stylesheet is schema-aware (`xsl:import-schema`
+    /// or the default mode with `typed="yes"`).
+    pub fn is_schema_aware(&self) -> bool {
+        unsafe { ffi::leptris_xslt_is_schema_aware(self.raw) != 0 }
+    }
+
+    /// Validate a source XML string against the imported schema(s).
+    /// Resolves Ok when valid; rejects with the engine diagnostic when
+    /// invalid or when the stylesheet imported no schema.
+    pub fn validate_source(&self, xml: &str) -> Result<(), JsError> {
+        let doc = parse_source_doc(xml)?;
+        let res = self.validate_doc_raw(doc);
+        unsafe { ffi::leptris_document_free(doc) };
+        res
+    }
+
+    /// Validate a parsed document against the imported schema(s).
+    pub fn validate_source_doc(&self, doc: &WasmDocument) -> Result<(), JsError> {
+        self.validate_doc_raw(doc.raw)
+    }
+
+    fn validate_doc_raw(&self, doc: *mut ffi::LeptrisDocument) -> Result<(), JsError> {
+        let mut errbuf = [0 as c_char; 512];
+        let st = unsafe {
+            ffi::leptris_xslt_validate_source(self.raw, doc, 0, errbuf.as_mut_ptr(), errbuf.len())
+        };
+        if st == ffi::LEPTRIS_OK {
+            return Ok(());
+        }
+        let detail = errbuf_str(&errbuf)
+            .or_else(xslt_last_error_message)
+            .unwrap_or_else(|| format!("status {st}"));
+        Err(JsError::new(&format!(
+            "leptris xslt source validation failed: {detail}"
+        )))
+    }
+
+    /// Static streamability check (XSLT 3.0 §19). Resolves Ok when the
+    /// stylesheet is streamable; rejects with the XTSE3430 diagnostic.
+    pub fn check_streamable(&self) -> Result<(), JsError> {
+        let mut errbuf = [0 as c_char; 512];
+        let st = unsafe {
+            ffi::leptris_xslt_check_streamable(self.raw, errbuf.as_mut_ptr(), errbuf.len())
+        };
+        if st == ffi::LEPTRIS_OK {
+            return Ok(());
+        }
+        let detail = errbuf_str(&errbuf)
+            .or_else(xslt_last_error_message)
+            .unwrap_or_else(|| format!("status {st}"));
+        Err(JsError::new(&format!(
+            "leptris xslt streamability check failed: {detail}"
+        )))
+    }
+
+    fn stream_collect(
+        &self,
+        xml: &str,
+        options: Option<&WasmXsltStreamOptions>,
+        sink: *const js_sys::Function,
+        collect_chunks: bool,
+    ) -> Result<(Vec<u8>, Vec<Vec<u8>>), JsError> {
+        let c_opts = stream_ffi_options(options);
+        let mut ctx = SinkCtx {
+            sink,
+            collect_chunks,
+            bytes: Vec::new(),
+            chunks: Vec::new(),
+            error: None,
+        };
+        let out = ffi::LeptrisXsltOutputStream {
+            write: Some(xslt_stream_sink_write),
+            user_data: (&mut ctx as *mut SinkCtx) as *mut c_void,
+        };
+        let mut errbuf = [0 as c_char; 512];
+        let st = unsafe {
+            ffi::leptris_xslt_apply_stream(
+                self.raw,
+                xml.as_ptr() as *const c_char,
+                xml.len(),
+                &out,
+                &c_opts,
+                errbuf.as_mut_ptr(),
+                errbuf.len(),
+            )
+        };
+        if let Some(msg) = ctx.error.take() {
+            return Err(JsError::new(&format!(
+                "leptris xslt stream sink failed: {msg}"
+            )));
+        }
+        if st != ffi::LEPTRIS_OK {
+            let detail = errbuf_str(&errbuf)
+                .or_else(xslt_last_error_message)
+                .unwrap_or_else(|| format!("status {st}"));
+            return Err(JsError::new(&format!(
+                "leptris xslt stream transform failed: {detail}"
+            )));
+        }
+        Ok((
+            std::mem::take(&mut ctx.bytes),
+            std::mem::take(&mut ctx.chunks),
+        ))
+    }
+
+    /// Apply the stylesheet in streaming mode (XSLT 3.0 §19) with the
+    /// engine default options; returns the serialized result.
+    pub fn apply_stream(&self, xml: &str) -> Result<String, JsError> {
+        let (bytes, _) = self.stream_collect(xml, None, std::ptr::null(), false)?;
+        String::from_utf8(bytes)
+            .map_err(|_| JsError::new("leptris xslt stream output is not UTF-8"))
+    }
+
+    /// [`WasmStylesheet::apply_stream`] with explicit stream options.
+    pub fn apply_stream_with_options(
+        &self,
+        xml: &str,
+        options: &WasmXsltStreamOptions,
+    ) -> Result<String, JsError> {
+        let (bytes, _) = self.stream_collect(xml, Some(options), std::ptr::null(), false)?;
+        String::from_utf8(bytes)
+            .map_err(|_| JsError::new("leptris xslt stream output is not UTF-8"))
+    }
+
+    /// Apply the stylesheet in streaming mode and deliver the result
+    /// to `sink` as consecutive `Uint8Array` chunks (sized by
+    /// `output_chunk`). A JS exception thrown by the sink aborts the
+    /// transform and is rethrown as this call's error.
+    pub fn apply_stream_to_sink(
+        &self,
+        xml: &str,
+        options: &WasmXsltStreamOptions,
+        sink: js_sys::Function,
+    ) -> Result<(), JsError> {
+        let sink_ptr: *const js_sys::Function = &sink;
+        self.stream_collect(xml, Some(options), sink_ptr, false)?;
+        Ok(())
+    }
+
+    /// Register a transform-scoped extension function (callable from
+    /// XSLT select expressions, predicates, AVTs and match patterns).
+    ///
+    /// Resolution is by namespace URI + local name: a prefixed call
+    /// `prefix:local(...)` resolves `prefix` through the stylesheet's
+    /// in-scope bindings and matches `(ns_uri, local_name)`. The JS
+    /// `callback` receives `(args, context)`: `args` is the array of
+    /// stringified XPath arguments; `context` carries the 1-based
+    /// `position` and the focus `size`. A returned string (or number /
+    /// boolean) is the XPath result; `undefined` yields the empty
+    /// string. A thrown exception or an unsupported return value fails
+    /// the transform through the XPath error channel (catchable by
+    /// `xsl:try`).
+    pub fn register_function(
+        &mut self,
+        ns_uri: String,
+        local_name: String,
+        min_args: i32,
+        max_args: i32,
+        callback: js_sys::Function,
+    ) -> Result<(), JsError> {
+        let c_ns = CString::new(ns_uri.as_str())
+            .map_err(|_| JsError::new("ns_uri contains a NUL byte"))?;
+        let c_local = CString::new(local_name.as_str())
+            .map_err(|_| JsError::new("local_name contains a NUL byte"))?;
+        let state = Box::into_raw(Box::new(WasmXsltFnState { callback }));
+        let hooks = ffi::LeptrisXsltFnHooks {
+            struct_size: std::mem::size_of::<ffi::LeptrisXsltFnHooks>(),
+            free_user_data: Some(xslt_js_fn_free),
+            init_state: None,
+            free_state: None,
+            flags: 0,
+        };
+        let ns_ptr = if ns_uri.is_empty() {
+            std::ptr::null()
+        } else {
+            c_ns.as_ptr()
+        };
+        let st = unsafe {
+            ffi::leptris_xslt_register_function_ex(
+                self.raw,
+                ns_ptr,
+                c_local.as_ptr(),
+                min_args,
+                max_args,
+                Some(xslt_js_fn_invoke),
+                state as *mut c_void,
+                &hooks,
+            )
+        };
+        if st != ffi::LEPTRIS_OK {
+            unsafe { drop(Box::from_raw(state)) };
+            let detail = xslt_last_error_message().unwrap_or_else(|| format!("status {st}"));
+            return Err(JsError::new(&format!(
+                "leptris xslt register_function failed: {detail}"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Remove a transform-scoped extension function registration.
+    pub fn unregister_function(
+        &mut self,
+        ns_uri: String,
+        local_name: String,
+    ) -> Result<(), JsError> {
+        let c_ns = CString::new(ns_uri.as_str())
+            .map_err(|_| JsError::new("ns_uri contains a NUL byte"))?;
+        let c_local = CString::new(local_name.as_str())
+            .map_err(|_| JsError::new("local_name contains a NUL byte"))?;
+        let ns_ptr = if ns_uri.is_empty() {
+            std::ptr::null()
+        } else {
+            c_ns.as_ptr()
+        };
+        let st =
+            unsafe { ffi::leptris_xslt_unregister_function(self.raw, ns_ptr, c_local.as_ptr()) };
+        if st != ffi::LEPTRIS_OK {
+            let detail = xslt_last_error_message().unwrap_or_else(|| format!("status {st}"));
+            return Err(JsError::new(&format!(
+                "leptris xslt unregister_function failed: {detail}"
+            )));
+        }
+        Ok(())
     }
 }
