@@ -36,6 +36,7 @@ mod guards;
 // XSLT (1.0 through 3.0), XQuery, tree diff and the descriptor plan.
 pub mod diff;
 pub mod plan;
+pub mod sax;
 pub mod schematron;
 pub mod writer;
 pub mod xquery;
@@ -1090,220 +1091,6 @@ impl Drop for XPathResult<'_> {
     }
 }
 
-pub mod sax {
-    //! Event-driven parsing with closures — a Rust-flavored veneer
-    //! over `leptris_sax_parse`.
-
-    use super::ffi;
-    use std::ffi::CStr;
-    use std::os::raw::{c_char, c_int};
-
-    /// A SAX start/end-document callback.
-    pub type DocumentCallback<'a> = Box<dyn FnMut() + 'a>;
-    /// A SAX start-element callback: local name and the element's
-    /// attributes as `(name, value)` pairs.
-    pub type StartElementCallback<'a> = Box<dyn FnMut(&str, &[(String, String)]) + 'a>;
-    /// A SAX callback receiving one string: end element, characters,
-    /// comment, CDATA and end prefix mapping.
-    pub type StrCallback<'a> = Box<dyn FnMut(&str) + 'a>;
-    /// A SAX callback receiving two strings: processing instruction
-    /// (target, data) and start prefix mapping (prefix, uri).
-    pub type StrPairCallback<'a> = Box<dyn FnMut(&str, &str) + 'a>;
-    /// The SAX error callback: message, line and column.
-    pub type ErrorCallback<'a> = Box<dyn FnMut(&str, i32, i32) + 'a>;
-
-    /// Callbacks for SAX events; every field is optional. The
-    /// lifetime lets closures borrow local state for the duration of
-    /// the parse.
-    #[derive(Default)]
-    pub struct Handler<'a> {
-        pub start_document: Option<DocumentCallback<'a>>,
-        pub end_document: Option<DocumentCallback<'a>>,
-        pub start_element: Option<StartElementCallback<'a>>,
-        pub end_element: Option<StrCallback<'a>>,
-        pub characters: Option<StrCallback<'a>>,
-        pub comment: Option<StrCallback<'a>>,
-        pub cdata: Option<StrCallback<'a>>,
-        pub processing_instruction: Option<StrPairCallback<'a>>,
-        pub start_prefix_mapping: Option<StrPairCallback<'a>>,
-        pub end_prefix_mapping: Option<StrCallback<'a>>,
-        pub error: Option<ErrorCallback<'a>>,
-    }
-
-    /* Trampolines: user_data is a *mut Handler. */
-    unsafe fn ud<'h>(data: *mut core::ffi::c_void) -> &'h mut Handler<'h> {
-        &mut *(data as *mut Handler)
-    }
-    fn s<'a>(p: *const c_char) -> &'a str {
-        if p.is_null() {
-            ""
-        } else {
-            unsafe { CStr::from_ptr(p).to_str().unwrap_or("") }
-        }
-    }
-
-    unsafe extern "C" fn tr_start_document(data: *mut core::ffi::c_void) {
-        if let Some(f) = ud(data).start_document.as_mut() {
-            f()
-        }
-    }
-    unsafe extern "C" fn tr_end_document(data: *mut core::ffi::c_void) {
-        if let Some(f) = ud(data).end_document.as_mut() {
-            f()
-        }
-    }
-    unsafe extern "C" fn tr_start_element(
-        data: *mut core::ffi::c_void,
-        name: *const c_char,
-        attrs: *const *const c_char,
-    ) {
-        let mut pairs = Vec::new();
-        let mut p = attrs;
-        while !(*p).is_null() {
-            let k = CStr::from_ptr(*p).to_string_lossy().into_owned();
-            let v = CStr::from_ptr(*p.add(1)).to_string_lossy().into_owned();
-            pairs.push((k, v));
-            p = p.add(2);
-        }
-        if let Some(f) = ud(data).start_element.as_mut() {
-            f(s(name), &pairs)
-        }
-    }
-    unsafe extern "C" fn tr_end_element(data: *mut core::ffi::c_void, name: *const c_char) {
-        if let Some(f) = ud(data).end_element.as_mut() {
-            f(s(name))
-        }
-    }
-    unsafe extern "C" fn tr_characters(
-        data: *mut core::ffi::c_void,
-        text: *const c_char,
-        len: usize,
-    ) {
-        if let Some(f) = ud(data).characters.as_mut() {
-            let slice = std::slice::from_raw_parts(text as *const u8, len);
-            f(&String::from_utf8_lossy(slice))
-        }
-    }
-    unsafe extern "C" fn tr_comment(data: *mut core::ffi::c_void, comment: *const c_char) {
-        if let Some(f) = ud(data).comment.as_mut() {
-            f(s(comment))
-        }
-    }
-    unsafe extern "C" fn tr_cdata(data: *mut core::ffi::c_void, cdata: *const c_char) {
-        if let Some(f) = ud(data).cdata.as_mut() {
-            f(s(cdata))
-        }
-    }
-    unsafe extern "C" fn tr_pi(
-        data: *mut core::ffi::c_void,
-        target: *const c_char,
-        d: *const c_char,
-    ) {
-        if let Some(f) = ud(data).processing_instruction.as_mut() {
-            f(s(target), s(d))
-        }
-    }
-    unsafe extern "C" fn tr_start_ns(
-        data: *mut core::ffi::c_void,
-        prefix: *const c_char,
-        uri: *const c_char,
-    ) {
-        if let Some(f) = ud(data).start_prefix_mapping.as_mut() {
-            f(s(prefix), s(uri))
-        }
-    }
-    unsafe extern "C" fn tr_end_ns(data: *mut core::ffi::c_void, prefix: *const c_char) {
-        if let Some(f) = ud(data).end_prefix_mapping.as_mut() {
-            f(s(prefix))
-        }
-    }
-    unsafe extern "C" fn tr_error(
-        data: *mut core::ffi::c_void,
-        message: *const c_char,
-        line: c_int,
-        column: c_int,
-    ) {
-        if let Some(f) = ud(data).error.as_mut() {
-            f(s(message), line, column)
-        }
-    }
-
-    /// Parse `xml` with the given callbacks. Returns `Err` on a
-    /// parse failure (the `error` callback, when set, also fires).
-    pub fn parse(xml: &[u8], handler: &mut Handler<'_>) -> super::Result<()> {
-        let c_handler = ffi::LeptrisSAXHandler {
-            start_document: if handler.start_document.is_some() {
-                Some(tr_start_document)
-            } else {
-                None
-            },
-            end_document: if handler.end_document.is_some() {
-                Some(tr_end_document)
-            } else {
-                None
-            },
-            start_element: if handler.start_element.is_some() {
-                Some(tr_start_element)
-            } else {
-                None
-            },
-            end_element: if handler.end_element.is_some() {
-                Some(tr_end_element)
-            } else {
-                None
-            },
-            characters: if handler.characters.is_some() {
-                Some(tr_characters)
-            } else {
-                None
-            },
-            comment: if handler.comment.is_some() {
-                Some(tr_comment)
-            } else {
-                None
-            },
-            cdata: if handler.cdata.is_some() {
-                Some(tr_cdata)
-            } else {
-                None
-            },
-            processing_instruction: if handler.processing_instruction.is_some() {
-                Some(tr_pi)
-            } else {
-                None
-            },
-            start_prefix_mapping: if handler.start_prefix_mapping.is_some() {
-                Some(tr_start_ns)
-            } else {
-                None
-            },
-            end_prefix_mapping: if handler.end_prefix_mapping.is_some() {
-                Some(tr_end_ns)
-            } else {
-                None
-            },
-            error: if handler.error.is_some() {
-                Some(tr_error)
-            } else {
-                None
-            },
-        };
-        let rc = unsafe {
-            ffi::leptris_sax_parse(
-                xml.as_ptr() as *const c_char,
-                xml.len(),
-                &c_handler as *const ffi::LeptrisSAXHandler as *mut ffi::LeptrisSAXHandler,
-                handler as *mut Handler<'_> as *mut core::ffi::c_void,
-            )
-        };
-        if rc == 0 {
-            Ok(())
-        } else {
-            Err(super::Error::Parse)
-        }
-    }
-}
-
 #[cfg(test)]
 mod serialize_c14n_tests {
     use super::*;
@@ -1430,7 +1217,8 @@ impl Default for ParseOptions {
     }
 }
 
-/// Details of the most recent failed document parse on this thread.
+/// Details of the most recent failed parse on this thread (a document
+/// parse, or an incremental SAX parse via [`sax::last_error`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParseError {
     pub message: String,
