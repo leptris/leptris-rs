@@ -145,6 +145,11 @@ typedef struct {
 
 typedef struct leptris_pull_parser* LeptrisPullParser;
 
+/* Structural index (flat, DOM-free array view of a document) — the
+ * opaque handle; the records and accessors live in
+ * leptris/index/index.h. */
+typedef struct leptris_index LeptrisIndex;
+
 /* ============================================================================
  * SAX event recorder (issue #585)
  * ============================================================================
@@ -295,7 +300,29 @@ typedef enum {
      * <!DOCTYPE before the internal subset is processed, so no entity
      * expansion can even start. OFF by default (DOCTYPE parses as
      * before). Append-only flag bit. */
-    LEPTRIS_PARSE_REJECT_DOCTYPE = 256u
+    LEPTRIS_PARSE_REJECT_DOCTYPE = 256u,
+    /* leptris#2607: strict XML 1.0 well-formedness + Namespaces in XML
+     * 1.0 pre-validation. When set, the parse FAILS (status
+     * LEPTRIS_ERROR_PARSE; leptris_last_error() + position naming the
+     * offending byte) on violations the lenient default lanes admit:
+     *   - XML 1.0 §2.2 Char: C0 controls other than TAB/LF/CR,
+     *     surrogates, U+FFFE/U+FFFF, out-of-range code points and
+     *     invalid UTF-8;
+     *   - XML 1.0 §2.3 Name / Namespaces §3 QName: a leading, trailing
+     *     or repeated ':' in an element or attribute name;
+     *   - Namespaces in XML 1.0 §2/§3: unbound element or attribute
+     *     prefixes; the xml and xmlns prefixes reserved (xmlns:xmlns
+     *     forbidden, xml: only bound to its own namespace, xmlns NS
+     *     never bound, xmlns:p="" forbidden, default xmlns never the
+     *     xml/xmlns NS, prefix xmlns never on an element or attribute);
+     *   - Namespaces §6.3: duplicate expanded-name attributes (two
+     *     attributes resolving to the same namespace URI + local name);
+     *   - XML 1.0 §4.1: character references whose target is not a
+     *     legal Char, and entity references to an undeclared entity
+     *     when no external subset can supply it.
+     * Runs before every parse lane, so RECOVER cannot soften it.
+     * OFF by default — default parses are unchanged. Append-only bit. */
+    LEPTRIS_PARSE_STRICT_WF = 512u
 } LeptrisParseFlags;
 
 /* ============================================================================
@@ -382,7 +409,10 @@ typedef struct {
      * #2548: a failure after a root element was parsed salvages the
      * partial tree instead (status OK). Policy caps stay fatal (empty
      * document + PARSE): max_depth, max_entity_expansion,
-     * REJECT_DOCTYPE, allocation failure. */
+     * REJECT_DOCTYPE, allocation failure. #2607: a
+     * LEPTRIS_PARSE_STRICT_WF violation is a verdict, not recoverable —
+     * it always returns NULL with status PARSE (never an empty or
+     * partial document). */
     int recover;
     /* Issue #2386: total expanded-bytes budget for entity expansion.
      * 0 = engine default (max(1,000,000 bytes, 5 x the input size));
@@ -458,7 +488,7 @@ typedef struct {
 
 typedef enum {
     LEPTRIS_C14N_1_0 = 0,      /* Canonical XML 1.0 */
-    LEPTRIS_C14N_1_1 = 1       /* Canonical XML 1.1 */
+    LEPTRIS_C14N_1_1 = 1       /* Canonical XML 1.1 (REC-xml-c14n11) */
 } LeptrisC14NVersion;
 
 /* C14N mode (issue #183).
@@ -575,7 +605,11 @@ enum {
     /* LEPTRIS_PARSE_KEEP_ENTITY_REFS yields entity references as
      * first-class ENTITY_REF nodes (segments split around the five
      * built-ins and custom named references; leptris#1904). */
-    LEPTRIS_CAP_ENTITY_REF_NODES = 1ULL << 24
+    LEPTRIS_CAP_ENTITY_REF_NODES = 1ULL << 24,
+    /* Batch subtree/tree construction (leptris#2609):
+     * leptris_build_subtree / _packed and leptris_document_build /
+     * _packed — flat preorder row table in one call. */
+    LEPTRIS_CAP_BATCH_BUILD = 1ULL << 25
 };
 
 /* Descriptor shape version: 1. Bump when the STRUCT changes or a

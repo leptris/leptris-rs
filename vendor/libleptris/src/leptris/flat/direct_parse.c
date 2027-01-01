@@ -113,19 +113,19 @@ int leptris_element_add_namespace(struct leptris_element* elem,
  * cost is one bulk memcpy of the document instead of a log entry
  * plus a pool copy per borrowed string. */
 
-/* #2511/#2591: DROP_WS_TEXT blank classification state — the libxml2
- * areBlanks `space` stack (parser.c: spaceTab / spacePush / areBlanks).
- * areBlanks returns 0 (not ignorable) for PRESERVE and MIXED; every
+/* #2511/#2591/#2605: DROP_WS_TEXT blank classification state — the
+ * libxml2 areBlanks `space` stack (parser.c: spaceTab / spacePush /
+ * areBlanks). areBlanks returns 0 (not ignorable) in PRESERVE; every
  * other state is decided by the element-content heuristic:
- *   UNSET    inherited default: heuristic, and the first emitted
- *            character data flips the state to MIXED.
- *   DEFAULT  explicit xml:space="default": heuristic, and it never
- *            flips to MIXED.
+ *   UNSET    inherited default: heuristic.
+ *   DEFAULT  explicit xml:space="default": heuristic.
  *   PRESERVE xml:space="preserve": blank runs are always content;
  *            descendants inherit it until overridden.
- *   MIXED    character data was emitted in UNSET state: blank runs
- *            are content; a child element restarts at UNSET. */
-#define DP_SPACE_MIXED    (-2)
+ * The heuristic (#2605, areBlanks' "Otherwise, heuristic" block) has
+ * no sticky mixed-content state: a whitespace-only run is kept iff it
+ * is the element's only content before its end tag, the last kept
+ * child is XML_TEXT_NODE, or the first kept child is XML_TEXT_NODE
+ * (CDATA and comments are not text; dropped blanks are not children). */
 #define DP_SPACE_UNSET    (-1)
 #define DP_SPACE_DEFAULT  0
 #define DP_SPACE_PRESERVE 1
@@ -173,11 +173,10 @@ typedef struct {
      * the most recently wired child of open_stack[i], or NULL when
      * no child has been wired yet at that depth. */
     LeptrisNode* last_child_stack_buf[DP_MAX_DEPTH];
-    /* #2511/#2591: per-depth DROP_WS_TEXT space state (DP_SPACE_*,
-     * the libxml2 areBlanks `space` stack): a blank run is content
-     * once the element has emitted character data (MIXED), carries
-     * xml:space="preserve" (PRESERVE), or the element-content
-     * heuristic keeps it. */
+    /* #2511/#2591/#2605: per-depth DROP_WS_TEXT space state
+     * (DP_SPACE_*, the libxml2 areBlanks `space` stack): a blank run
+     * is content under xml:space="preserve" or when the
+     * element-content heuristic keeps it. */
     int8_t drop_space_buf[DP_MAX_DEPTH];
     /* Depth-stack indirection (leptris#1577): the in-struct buffers
      * serve the default DP_MAX_DEPTH cap; a configured max depth
@@ -230,6 +229,10 @@ typedef struct {
     const char* dup_fail_name;
     size_t dup_fail_len;
     int had_declaration;
+    /* leptris#2607: XML declaration said version="1.1" — character
+     * references accept the XML 1.1 Char production (restricted chars
+     * via refs, no #x0). */
+    int xml11;
     /* First content byte after an optional BOM: the only position an
      * XML declaration may occupy (XML 1.0 §2.8, #2537). */
     char* doc_start;
@@ -2759,7 +2762,8 @@ static LEPTRIS_ALWAYS_INLINE size_t dp_fast_budget(
  * samples in prologue spill traffic). Own frame = own allocation —
  * the hot fields stay in registers; the call cost is one frame per
  * TAG, not per attribute. */
-static int dp_ref_invalid_msg(const char* s, size_t len, const char** msg);
+static int dp_ref_invalid_msg(const char* s, size_t len, const char** msg,
+                              int xml11);
 
 static LEPTRIS_NOINLINE LEPTRIS_HOT int dp_parse_attrs(DParser* p,
                                            LeptrisElement elem) {
@@ -3427,7 +3431,8 @@ static LEPTRIS_NOINLINE LEPTRIS_HOT int dp_parse_attrs(DParser* p,
         if (has_amp && !p->recover) {
             const char* rmsg = NULL;
             if (dp_ref_invalid_msg(val_start,
-                                   (size_t)(val_end - val_start), &rmsg)) {
+                                   (size_t)(val_end - val_start), &rmsg,
+                                   p->xml11)) {
                 snprintf(p->strict_fail_msg, sizeof(p->strict_fail_msg),
                          "%s", rmsg ? rmsg : "malformed entity reference");
                 return -1;
@@ -4041,13 +4046,23 @@ static int dp_is_xml_char(unsigned long cp) {
            (cp >= 0x10000 && cp <= 0x10FFFF);
 }
 
+/* XML 1.1 §2.2 Char production (leptris#2607): #x1–#xD7FF, #xE000–
+ * #xFFFD, #x10000–#x10FFFF — restricted characters are legal targets of
+ * character references. */
+static int dp_is_xml11_char(unsigned long cp) {
+    return (cp >= 0x1 && cp <= 0xD7FF) ||
+           (cp >= 0xE000 && cp <= 0xFFFD) ||
+           (cp >= 0x10000 && cp <= 0x10FFFF);
+}
+
 /* #2537: strict reference-syntax validation shared by text runs and
  * attribute values. Rejects malformed character references (missing
  * digits / semicolon, invalid XML Char) and malformed entity references
  * (no name, missing semicolon). Well-formed unknown named references
  * stay accepted (leptris's documented lenient decode, disposition
  * libxml2-fatal:1:26). Returns 1 with *msg naming the libxml2 class. */
-static int dp_ref_invalid_msg(const char* s, size_t len, const char** msg) {
+static int dp_ref_invalid_msg(const char* s, size_t len, const char** msg,
+                              int xml11) {
     size_t i = 0;
     while (i < len) {
         if (s[i] != '&') { i++; continue; }
@@ -4077,7 +4092,7 @@ static int dp_ref_invalid_msg(const char* s, size_t len, const char** msg) {
                                : "CharRef: invalid decimal value";
                 return 1;
             }
-            if (!dp_is_xml_char(cp)) {
+            if (!(xml11 ? dp_is_xml11_char(cp) : dp_is_xml_char(cp))) {
                 if (msg) *msg = "xmlParseCharRef: invalid xmlChar value";
                 return 1;
             }
@@ -4099,7 +4114,7 @@ static int dp_ref_invalid_msg(const char* s, size_t len, const char** msg) {
     return 0;
 }
 
-static int dp_text_amp_malformed(const char* s, size_t len);
+static int dp_text_amp_malformed(const char* s, size_t len, int xml11);
 
 /* ========================================================================
  * #2544: internal entity replacement text parsed as content
@@ -4323,7 +4338,7 @@ static int dp_emit_entity_prefix(DParser* p, char* s, size_t len,
     LeptrisTextNode* tn = NULL;
     if (memchr(s, '&', len) != NULL) {
         const char* amp_src = collapsed ? collapsed : s;
-        if (!p->recover && dp_text_amp_malformed(amp_src, clen)) {
+        if (!p->recover && dp_text_amp_malformed(amp_src, clen, p->xml11)) {
             snprintf(p->strict_fail_msg, sizeof(p->strict_fail_msg),
                      "xmlParseEntityRef: malformed entity reference");
             return -1;
@@ -4346,8 +4361,6 @@ static int dp_emit_entity_prefix(DParser* p, char* s, size_t len,
     if (!tn) return -1;
     tn->base.line = line_off;
     dp_wire_text_merged(p, p->open_stack[p->depth - 1], tn);
-    if (p->drop_ws_text && p->drop_space[p->depth - 1] == DP_SPACE_UNSET)
-        p->drop_space[p->depth - 1] = DP_SPACE_MIXED;
     return 0;
 }
 
@@ -4486,8 +4499,8 @@ static int dp_pop_entity_frame(DParser* p) {
     return 0;
 }
 
-static int dp_text_amp_malformed(const char* s, size_t len) {
-    return dp_ref_invalid_msg(s, len, NULL);
+static int dp_text_amp_malformed(const char* s, size_t len, int xml11) {
+    return dp_ref_invalid_msg(s, len, NULL, xml11);
 }
 
 /* Internal: parse from a writable, NUL-terminated buffer.
@@ -5296,27 +5309,30 @@ static int dp_commit_doc(DParser* p, struct leptris_document* doc,
                          LeptrisMemoryPool* pool, LeptrisArena* arena,
                          int apply_dtd_attrs) {
     /* encoding/xml_version arrive as scratch views (NUL-terminated in
-     * the scratch by the declaration scan) and are re-materialized
-     * into POOL storage (#2459: the heap strdup + free pair per parse
-     * was ~8% of a small document's parse). Pool ownership is marked
-     * in meta_pool_owned; every release goes through
-     * leptris_doc_release_{encoding,version}. */
+     * the scratch by the declaration scan). The scratch is document-
+     * owned and never restored (dp_nul's contract), so the views live
+     * exactly as long as the document — point the metadata straight at
+     * them instead of copying each value into pool storage (#2604:
+     * two strlen + pool_alloc + memcpy per parse for two short fixed
+     * strings, ~10% of a small document's parse). The meta_pool_owned
+     * bits still mark "not heap" so every release skips the free. */
     if (p->encoding) {
-        doc->encoding = leptris_pool_strdup(pool, p->encoding);
-        if (!doc->encoding) return -1;
+        doc->encoding = p->encoding;
         doc->meta_pool_owned |= 1;
     }
     if (p->version) {
-        doc->xml_version = leptris_pool_strdup(pool, p->version);
-        if (!doc->xml_version) return -1;
+        doc->xml_version = p->version;
         doc->meta_pool_owned |= 2;
     }
 
     /* 6. Commit to doc. */
     doc->new_dom_root = p->root;
-    /* TODO 155 Phase A: register root→doc mapping in the thread-local
-     * hash so non-root elements can reach the doc via walk + lookup. */
-    leptris_root_doc_register(p->root, doc);
+    /* TODO 155 Phase A: attach root→doc mapping so non-root elements
+     * can reach the doc via walk + lookup. #2604: the namebp stamp is
+     * the authoritative, lock-free resolution for a parse-built root;
+     * the locked map entry would only repeat it (falls back to the
+     * map itself when the stamp declines). */
+    leptris_root_doc_attach_parse_root(p->root, doc);
     /* Tree is eagerly built — no FlatDoc, no lazy promote. */
     doc->doc_children_head = p->dc_head;
     doc->doc_children_tail = p->dc_tail;
@@ -5487,9 +5503,9 @@ static LEPTRIS_HOT struct leptris_document* direct_parse_internal(char* buf, siz
      * tab/LF/CR (valws census == 0) has no newlines to lose and no
      * line breaks to resolve: the scratch itself answers every line
      * query (line 1 everywhere), so the carve + full-buffer memcpy
-     * drop for that class. doc->encoding/xml_version are
-     * heap-strdup'd at finalize (the comment below was stale — they
-     * never borrow xml_buffer at rest), so nothing else reads it. */
+     * drop for that class. doc->encoding/xml_version are scratch
+     * views (dp_commit_doc, #2604), not copies of xml_buffer, so
+     * nothing else reads the pristine copy. */
     int can_skip_pristine = (valws_count_in == 0);
     /* #2132: fused-copy census verdicts (bounded lane only). */
     int census_saw_high = 0;
@@ -5751,6 +5767,7 @@ static LEPTRIS_HOT struct leptris_document* direct_parse_internal(char* buf, siz
     p.encoding = NULL;
     p.standalone = -1;
     p.had_declaration = 0;
+    p.xml11 = 0;
     p.elem_cursor = NULL;
     p.elem_end = NULL;
     p.raw_elem_cursor = NULL;
@@ -5887,15 +5904,15 @@ static LEPTRIS_HOT struct leptris_document* direct_parse_internal(char* buf, siz
              * delimiter is whitespace; otherwise the text path sees
              * the leading whitespace untouched.
              *
-             * #2511: libxml2's blank classification is per-ELEMENT,
-             * not per-run. A blank run is ignorable only while the
-             * parent element is element-only content: once the
-             * element has emitted character data (libxml2 areBlanks'
-             * `space == -2` mixed-content state) blank runs are
-             * content and survive. A whitespace-only element — no
-             * children yet and the markup is its closing tag — keeps
-             * its blanks too (areBlanks' children==NULL && "</"
-             * rule).
+             * #2511/#2605: libxml2's blank classification is per-ELEMENT,
+             * not per-run, and is areBlanks' "Otherwise, heuristic"
+             * block (no sticky mixed-content state): a blank run
+             * survives only when it is the element's only content
+             * before its end tag (no kept children, next markup
+             * starts with "</"), when the last kept child is an
+             * XML_TEXT_NODE, or when the first kept child is an
+             * XML_TEXT_NODE. CDATA and comments are not text nodes;
+             * dropped blank runs are not children.
              *
              * #2591: areBlanks also returns 0 (keep) in the
              * xml:space="preserve" state, inherited by descendants
@@ -5917,9 +5934,8 @@ static LEPTRIS_HOT struct leptris_document* direct_parse_internal(char* buf, siz
                     if (p.depth > 0) {
                         const int d = p.depth - 1;
                         const int sp = p.drop_space[d];
-                        if (sp == DP_SPACE_PRESERVE ||
-                            sp == DP_SPACE_MIXED) {
-                            /* xml:space="preserve" / mixed content */
+                        if (sp == DP_SPACE_PRESERVE) {
+                            /* xml:space="preserve" */
                             keep = 1;
                         } else {
                             LeptrisNode* last = p.last_child_stack[d];
@@ -5929,9 +5945,6 @@ static LEPTRIS_HOT struct leptris_document* direct_parse_internal(char* buf, siz
                                      LEPTRIS_NODE_TYPE_TEXT)
                                 keep = 1;
                             else {
-                                /* areBlanks keeps blank runs after a
-                                 * text first child in the explicit
-                                 * xml:space="default" state. */
                                 LeptrisNode* first =
                                     leptris_elem_first_child(
                                         p.open_stack[d]);
@@ -6202,9 +6215,6 @@ static LEPTRIS_HOT struct leptris_document* direct_parse_internal(char* buf, siz
                         if (!rt->base.frozen) rt->base.frozen = 1;
                         dp_wire_child(&p, p.open_stack[p.depth - 1],
                                       (LeptrisNode*)rt);
-                        if (ho_drop_ws_text &&
-                            p.drop_space[p.depth - 1] == DP_SPACE_UNSET)
-                            p.drop_space[p.depth - 1] = DP_SPACE_MIXED;
                     }
                     LeptrisEntityRefNode* er = leptris_entity_ref_create(
                         tq + 1, (size_t)(nm - tq - 1), pool);
@@ -6237,9 +6247,6 @@ static LEPTRIS_HOT struct leptris_document* direct_parse_internal(char* buf, siz
                     if (!rt->base.frozen) rt->base.frozen = 1;
                     dp_wire_text(&p, p.open_stack[p.depth - 1],
                                    rt);
-                    if (ho_drop_ws_text &&
-                        p.drop_space[p.depth - 1] == DP_SPACE_UNSET)
-                        p.drop_space[p.depth - 1] = DP_SPACE_MIXED;
                 }
                 continue;
             }
@@ -6308,7 +6315,7 @@ static LEPTRIS_HOT struct leptris_document* direct_parse_internal(char* buf, siz
                 const char* amp_src = collapsed ? collapsed : text_start;
                 char* expanded;
                 if (!p.recover &&
-                    dp_text_amp_malformed(amp_src, clen)) {
+                    dp_text_amp_malformed(amp_src, clen, p.xml11)) {
                     /* #2428: strict mode rejects a malformed entity
                      * reference (a bare '&' etc.) like libxml2. */
                     snprintf(p.strict_fail_msg,
@@ -6358,9 +6365,6 @@ static LEPTRIS_HOT struct leptris_document* direct_parse_internal(char* buf, siz
              * dp_text_create_pool) — the per-node test is gone (#2279
              * wave 3). */
             dp_wire_text_merged(&p, p.open_stack[p.depth - 1], tn);
-            if (ho_drop_ws_text &&
-                p.drop_space[p.depth - 1] == DP_SPACE_UNSET)
-                p.drop_space[p.depth - 1] = DP_SPACE_MIXED;
             continue;
         }
 
@@ -6607,13 +6611,11 @@ static LEPTRIS_HOT struct leptris_document* direct_parse_internal(char* buf, siz
                 /* Initialize last_child_stack for the new depth. */
                 p.last_child_stack[p.depth - 1] = NULL;
                 /* #2511/#2591: libxml2 spacePush — the child inherits
-                 * the parent's space state (a mixed parent restarts
-                 * at unset); this element's xml:space then overrides
-                 * it. */
+                 * the parent's space state; this element's xml:space
+                 * then overrides it. */
                 if (ho_drop_ws_text) {
                     int sp = (p.depth >= 2)
                         ? p.drop_space[p.depth - 2] : DP_SPACE_UNSET;
-                    if (sp == DP_SPACE_MIXED) sp = DP_SPACE_UNSET;
                     const int xs = dp_elem_xml_space(&p, elem);
                     if (xs != DP_SPACE_UNSET) sp = xs;
                     p.drop_space[p.depth - 1] = (int8_t)sp;
@@ -7226,13 +7228,21 @@ static LEPTRIS_HOT struct leptris_document* direct_parse_internal(char* buf, siz
                     goto fail;
                 }
             } else if (xml_decl_ok) {
+                p.had_declaration = 1;
+                /* #2604: the canonical fast shapes are valid XMLDecls
+                 * by construction (grammar order, exact single-space
+                 * separators, version 1.0) — try the table before the
+                 * grammar walk so the common
+                 * `version="1.0" encoding="UTF-8"` declaration costs
+                 * one memcmp instead of being validated byte-wise and
+                 * then matched again. The tokenizer path keeps the
+                 * strict grammar check. */
+                if (dp_decl_canonical(data_start, data_len, &p)) continue;
                 if (!p.recover && !dp_xml_decl_valid(data_start, data_len)) {
                     snprintf(p.strict_fail_msg, sizeof(p.strict_fail_msg),
                              "Malformed XML declaration");
                     goto fail;
                 }
-                p.had_declaration = 1;
-                if (dp_decl_canonical(data_start, data_len, &p)) continue;
                 /* Parse version/encoding/standalone from data. Values
                  * are NUL-terminated in-place by overwriting the
                  * closing quote; the final heap-strdup is required
@@ -7259,6 +7269,7 @@ static LEPTRIS_HOT struct leptris_document* direct_parse_internal(char* buf, siz
 
                     if (pname_len == 7 && memcmp(pname, "version", 7) == 0) {
                         p.version = pval;
+                        if (strcmp(pval, "1.1") == 0) p.xml11 = 1;
                     } else if (pname_len == 8 && memcmp(pname, "encoding", 8) == 0) {
                         p.encoding = pval;
                     } else if (pname_len == 10 && memcmp(pname, "standalone", 10) == 0) {
@@ -7662,11 +7673,9 @@ static int il_scan_body(char* s, size_t len, int drop_ws, IlCtx* c,
             c->last_child[c->depth] = IL_NONE;
             if (drop_ws) {
                 /* #2591: libxml2 spacePush — inherit the parent's
-                 * state (a mixed parent restarts at unset); the
-                 * element's xml:space overrides it. */
+                 * state; the element's xml:space overrides it. */
                 int sp = (c->depth == 0)
                     ? DP_SPACE_UNSET : c->space[c->depth - 1];
-                if (sp == DP_SPACE_MIXED) sp = DP_SPACE_UNSET;
                 if (attr_space != DP_SPACE_UNSET) sp = attr_space;
                 c->space[c->depth] = (int8_t)sp;
             }
@@ -7711,16 +7720,16 @@ static int il_scan_body(char* s, size_t len, int drop_ws, IlCtx* c,
             j = (size_t)(tend - s);
             int keep_text = 1;
             if (tl > 0 && drop_ws && il_ws_only(s + t0, tl)) {
-                /* #2511/#2591: libxml2 areBlanks per-element
-                 * classification — a blank run is content while the
-                 * element is in PRESERVE or MIXED state; otherwise
-                 * the element-content heuristic decides: a
-                 * whitespace-only element (no children yet, markup is
-                 * the closing tag) keeps its blanks, as does a run
-                 * after a text child (last or first). */
+                /* #2511/#2591/#2605: libxml2 areBlanks heuristic —
+                 * a blank run is content in PRESERVE state;
+                 * otherwise it survives only as a whitespace-only
+                 * element's closing content (no kept children yet,
+                 * markup is the closing tag), after a text child
+                 * (last kept child), or when the first kept child is
+                 * text. Dropped blank runs are not children. */
                 int d = c->depth - 1;
                 int sp = c->space[d];
-                if (sp == DP_SPACE_PRESERVE || sp == DP_SPACE_MIXED) {
+                if (sp == DP_SPACE_PRESERVE) {
                     keep_text = 1;
                 } else if (c->last_child[d] == IL_NONE) {
                     keep_text = (j + 1 < len && s[j + 1] == '/');
@@ -7728,7 +7737,7 @@ static int il_scan_body(char* s, size_t len, int drop_ws, IlCtx* c,
                     keep_text = 1;
                 } else {
                     /* Records are pre-order: an element with children
-                     * has its first child at open + 1. */
+                     * has its first kept child at open + 1. */
                     keep_text = (c->recs[c->open[d] + 1].kind == 1);
                 }
             }
@@ -7752,8 +7761,6 @@ static int il_scan_body(char* s, size_t len, int drop_ws, IlCtx* c,
                 if (c->last_child[c->depth - 1] != IL_NONE)
                     c->recs[c->last_child[c->depth - 1]].next_sib = ti;
                 c->last_child[c->depth - 1] = ti;
-                if (drop_ws && c->space[c->depth - 1] == DP_SPACE_UNSET)
-                    c->space[c->depth - 1] = DP_SPACE_MIXED;
             }
             if (j + 1 >= len) return 0;
             char ck = s[j + 1];
@@ -8202,7 +8209,7 @@ static struct leptris_document* dp_il_build(
         (void)trail_off; (void)trail_len;
     }
 
-    leptris_root_doc_register(doc->root, doc);
+    leptris_root_doc_attach_parse_root(doc->root, doc);
     dp_stacks_release(&pp);
     free(smap); free(rdepth); free(lc);
     return doc;
@@ -8662,6 +8669,16 @@ struct leptris_document* direct_parse(const char* xml, size_t len) {
 struct leptris_document* direct_parse_flags(const char* xml, size_t len,
                                            unsigned parse_flags) {
     if (!xml || len == 0) return dp_fail_empty();
+    /* leptris#2607: strict well-formedness + Namespaces in XML 1.0
+     * pre-validation (LEPTRIS_PARSE_STRICT_WF). Runs ahead of every
+     * lane — bounded, interleaved, recover — so the verdict does not
+     * depend on which lane would have taken the input, and RECOVER
+     * cannot soften it. Errors land on the normal channel
+     * (leptris_last_error / leptris_last_error_position). */
+    if ((parse_flags & LEPTRIS_PARSE_STRICT_WF) &&
+        !leptris_strict_wf_validate(xml, len,
+                                    !dp_declares_non_utf8(xml, len)))
+        return NULL;
     /* #2132 bounded-census lane (see direct_parse): keep_ent/dtdattr
      * docs bail dp_il_try, so they are fast-lane eligible; RECOVER is
      * too (the lane's internal gate honors it). */

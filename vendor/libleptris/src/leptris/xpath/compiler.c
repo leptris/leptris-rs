@@ -399,7 +399,8 @@ static int union_branch_plain_name(XPathASTNode* ast, const char** out) {
     const XPathASTNode* ds = steps[0]->children[0];
     int ds_node = (ds && ds->type == XPATH_AST_NODE_TEST_TYPE && ds->value &&
                    strcmp(ds->value, "node") == 0);
-    int ds_wild = (ds && ds->type == XPATH_AST_NODE_TEST_ALL && !ds->prefix);
+    int ds_wild = (ds && ds->type == XPATH_AST_NODE_TEST_ALL && !ds->prefix &&
+                   !ds->local_name);
     if (!ds_node && !ds_wild) return 0;
 
     /* child::name — unprefixed, no predicates */
@@ -663,7 +664,8 @@ static int try_compile_specialized_axis(CompilerState* st, XPathASTNode* step) {
     int has_name = (test->type == XPATH_AST_NODE_TEST_NAME);
     /* prefix:* is namespace-scoped, not a plain wildcard — the
      * matcher (literal or URI-bound) must see it, so no fusion. */
-    int has_wild = (test->type == XPATH_AST_NODE_TEST_ALL && !test->prefix);
+    int has_wild = (test->type == XPATH_AST_NODE_TEST_ALL && !test->prefix &&
+                    !test->local_name);
     if (!has_name && !has_wild) return 0;
     /* Prefixed name tests fuse too (issue #564): the VM matcher is
      * namespace-aware — it resolves the test prefix through the
@@ -903,7 +905,7 @@ static void compile_step_sequence(CompilerState* st, XPathASTNode** children,
                 XPathASTNode* dstest = child->children[0];
                 int ds_ok = (dstest &&
                              ((dstest->type == XPATH_AST_NODE_TEST_ALL &&
-                               !dstest->prefix) ||
+                               !dstest->prefix && !dstest->local_name) ||
                               (dstest->type == XPATH_AST_NODE_TEST_TYPE &&
                                dstest->value &&
                                strcmp(dstest->value, "node") == 0)));
@@ -919,7 +921,7 @@ static void compile_step_sequence(CompilerState* st, XPathASTNode** children,
                      * must see it, so no fusion (leptris-ruby #368). */
                     int c_wild = (ctest &&
                                   ctest->type == XPATH_AST_NODE_TEST_ALL &&
-                                  !ctest->prefix);
+                                  !ctest->prefix && !ctest->local_name);
                     /* Attribute and child-num-cmp predicates are
                      * per-element (context-independent), so they apply
                      * identically before or after the fusion — the same
@@ -1063,7 +1065,8 @@ static int try_compile_absolute_root_step(CompilerState* st, XPathASTNode* step)
     int has_name = (test->type == XPATH_AST_NODE_TEST_NAME);
     /* prefix:* is namespace-scoped, not a plain wildcard — the
      * matcher (literal or URI-bound) must see it, so no fusion. */
-    int has_wild = (test->type == XPATH_AST_NODE_TEST_ALL && !test->prefix);
+    int has_wild = (test->type == XPATH_AST_NODE_TEST_ALL && !test->prefix &&
+                    !test->local_name);
     if (!has_name && !has_wild) return 0;
     /* Prefixed names fuse too (issue #564): the VM's name matcher
      * resolves the test prefix through the evaluation context's ns
@@ -1166,7 +1169,7 @@ static void compile_absolute_path(CompilerState* st, XPathASTNode* node) {
         XPathASTNode* dstest = first_step->children[0];
         /* descendant-or-self::node()  OR  descendant-or-self::* */
         int ds_is_wild = (dstest && dstest->type == XPATH_AST_NODE_TEST_ALL &&
-                          !dstest->prefix);
+                          !dstest->prefix && !dstest->local_name);
         int ds_is_node = (dstest && dstest->type == XPATH_AST_NODE_TEST_TYPE &&
                           dstest->value && strcmp(dstest->value, "node") == 0);
         if (ds_is_wild || ds_is_node) {
@@ -1181,7 +1184,7 @@ static void compile_absolute_path(CompilerState* st, XPathASTNode* node) {
                 int c_has_name = (ctest && ctest->type == XPATH_AST_NODE_TEST_NAME &&
                                   ctest->value);
                 int c_has_wild = (ctest && ctest->type == XPATH_AST_NODE_TEST_ALL &&
-                                 !ctest->prefix);
+                                  !ctest->prefix && !ctest->local_name);
                 int c_has_type = (ctest && ctest->type == XPATH_AST_NODE_TEST_TYPE &&
                                   ctest->value &&
                                   (strcmp(ctest->value, "node") == 0 ||
@@ -1388,7 +1391,7 @@ static void compile_absolute_path(CompilerState* st, XPathASTNode* node) {
         XPathASTNode* dstest = first_step->children[0];
         int ds_ok2 = (dstest &&
                       ((dstest->type == XPATH_AST_NODE_TEST_ALL &&
-                        !dstest->prefix) ||
+                        !dstest->prefix && !dstest->local_name) ||
                        (dstest->type == XPATH_AST_NODE_TEST_TYPE &&
                         dstest->value &&
                         strcmp(dstest->value, "node") == 0)));
@@ -1397,7 +1400,7 @@ static void compile_absolute_path(CompilerState* st, XPathASTNode* node) {
          * elements including the root — the existing fused opcode
          * serves it exactly. */
         if (ds_ok2 && dstest->type == XPATH_AST_NODE_TEST_ALL &&
-            !second_step && rest_count == 0) {
+            !dstest->local_name && !second_step && rest_count == 0) {
             emit_op(st, XPATH_BC_ABSOLUTE_DESCENDANT_OR_SELF_WILD);
             return;
         }
@@ -1546,7 +1549,19 @@ static void compile_node(CompilerState* st, XPathASTNode* node) {
                 op == XPATH_OP_ARRAY_OF ||
                 op == XPATH_OP_IS || op == XPATH_OP_NODE_BEFORE ||
                 op == XPATH_OP_NODE_AFTER ||
-                op == XPATH_OP_INTERSECT || op == XPATH_OP_EXCEPT) {
+                op == XPATH_OP_INTERSECT || op == XPATH_OP_EXCEPT ||
+                /* XPath 4.0 (QT4CG): otherwise is lazy (short-circuit),
+                 * string templates build a string from N parts, and the
+                 * 4.0 GNode comparisons answer the empty sequence on an
+                 * empty operand — AST interpreter. */
+                op == XPATH_OP_OTHERWISE ||
+                op == XPATH_OP_STRING_TEMPLATE ||
+                op == XPATH_OP_IS_NOT ||
+                op == XPATH_OP_PRECEDES_OR_IS ||
+                op == XPATH_OP_FOLLOWS_OR_IS ||
+                /* 4.0 pipeline `->`: rebinds the context value for
+                 * the RHS — AST interpreter. */
+                op == XPATH_OP_PIPELINE) {
                 emit_op_u16(st, XPATH_BC_FALLBACK_EVAL,
                             add_const_ast(st, node));
                 break;

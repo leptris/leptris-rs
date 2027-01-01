@@ -286,9 +286,51 @@ static struct leptris_document* xpath_context_document(
     return nd ? nd : ctx->document;
 }
 
+/* XPath 4.0 EQName `Q{uri}local`: returns the closing-brace pointer or
+ * NULL. The braced URI is a literal namespace URI (no prefix binding);
+ * Q{}local is the no-namespace test. */
+static inline const char* vm_eqname_brace(const char* name) {
+    if (name && name[0] == 'Q' && name[1] == '{') {
+        const char* b = strchr(name + 2, '}');
+        if (b && b[1]) return b;
+    }
+    return NULL;
+}
+
+/* Local-name part of a name-test string: after the '}' for an EQName,
+ * after the ':' for a prefixed QName, else the whole name. */
+static inline const char* vm_test_local_name(const char* name) {
+    if (!name) return name;
+    const char* b = vm_eqname_brace(name);
+    if (b) return b + 1;
+    const char* colon = strchr(name, ':');
+    return colon ? colon + 1 : name;
+}
+
+/* #2604: inline name decode for the name-match hot path — the public
+ * leptris_element_get_name is an out-of-line call + node-type check
+ * per visited element; the walkers here only pass elements. */
+static inline const char* vm_elem_name(LeptrisElement e) {
+    if (!e || ((LeptrisNode*)e)->type != LEPTRIS_NODE_TYPE_ELEMENT)
+        return NULL;
+    return elem_name(e);
+}
+
 static inline int vm_unprefixed_name_matches(XPathContext* ctx,
                                              LeptrisElement e,
                                              const char* name) {
+    /* XPath 4.0 EQName name test `Q{uri}local`: compare the element's
+     * namespace URI with the braced URI literally (Q{} = no namespace). */
+    const char* eqb = vm_eqname_brace(name);
+    if (eqb) {
+        const char* en = vm_elem_name(e);
+        if (!en || strcmp(en, eqb + 1) != 0) return 0;
+        size_t ulen = (size_t)(eqb - (name + 2));
+        const char* uri = leptris_element_get_namespace_uri(e);
+        if (ulen == 0) return !uri || !uri[0];
+        return uri && strlen(uri) == ulen &&
+               strncmp(uri, name + 2, ulen) == 0;
+    }
     /* Prefixed QNames (issue #564): resolve through the context's
      * namespace bindings — the same semantics as the interpreter's
      * matches_node_test. A bound prefix matches by namespace URI
@@ -298,7 +340,7 @@ static inline int vm_unprefixed_name_matches(XPathContext* ctx,
     if (colon) {
         size_t plen = (size_t)(colon - name);
         const char* local = colon + 1;
-        const char* en = leptris_element_get_name(e);
+        const char* en = vm_elem_name(e);
         if (!en || strcmp(en, local) != 0) return 0;
         const char* test_uri =
             xpath_expr_prefix_uri(ctx, name, plen);
@@ -311,7 +353,7 @@ static inline int vm_unprefixed_name_matches(XPathContext* ctx,
                strlen(node_prefix) == plen &&
                strncmp(node_prefix, name, plen) == 0;
     }
-    const char* en = leptris_element_get_name(e);
+    const char* en = vm_elem_name(e);
     if (!en || strcmp(en, name) != 0) return 0;
     if (!ctx || !ctx->document || !ctx->document->has_namespaces) return 1;
     const char* uri = leptris_element_get_namespace_uri(e);
@@ -389,10 +431,13 @@ static void vm_add_prefixed_bucket(XPathContext* ctx,
                                    struct leptris_element_index* idx,
                                    const char* qname,
                                    XPathNodeSet* out) {
-    const char* colon = strchr(qname, ':');
-    if (!colon) return;
+    /* Local-name part: after ':' for a prefixed QName, after '}' for
+     * an EQName `Q{uri}local` (whose string contains ':' inside the
+     * URI). */
+    const char* local = vm_test_local_name(qname);
+    if (!local || local == qname) return;
     const LeptrisElementIndexBucket* bucket =
-        leptris_element_index_lookup(idx, colon + 1);
+        leptris_element_index_lookup(idx, local);
     if (!bucket) return;
     for (size_t i = 0; i < bucket->count; i++) {
         LeptrisElement m = (LeptrisElement)bucket->matches[i];
@@ -468,8 +513,9 @@ static struct leptris_xpath_result* vm_apply_absolute(XPathContext* ctx,
                     out->capacity = n;
                 }
             }
-        } else if (strchr(name, ':')) {
-            /* Prefixed test: local-name bucket + ns verification. */
+        } else if (vm_test_local_name(name) != name) {
+            /* Prefixed QName or EQName test: local-name bucket + ns
+             * verification. */
             vm_add_prefixed_bucket(ctx, idx, name, out);
         } else {
             const LeptrisElementIndexBucket* bucket =
@@ -830,8 +876,10 @@ struct leptris_xpath_result* vm_apply_axis_attribute(XPathContext* ctx, XPathVM*
 
     /* A prefixed name test resolves through the binding set and
      * matches (URI, local) — the attribute's own spelling may use a
-     * different prefix for the same namespace (libxslt bug-97). */
-    const char* tcolon = name ? strchr(name, ':') : NULL;
+     * different prefix for the same namespace (libxslt bug-97). An
+     * EQName test `Q{uri}local` compares the literal URI instead. */
+    const char* eqb = (name && !wild) ? vm_eqname_brace(name) : NULL;
+    const char* tcolon = (name && !eqb) ? strchr(name, ':') : NULL;
     const char* test_uri = NULL;
     if (tcolon) {
         test_uri = xpath_expr_prefix_uri(ctx, name,
@@ -852,6 +900,23 @@ struct leptris_xpath_result* vm_apply_axis_attribute(XPathContext* ctx, XPathVM*
             int matches = 0;
             if (wild) {
                 matches = 1;
+            } else if (eqb && nv.length > 0 && nv.data) {
+                /* EQName `Q{uri}local`: literal URI + local name. */
+                const char* ac =
+                    (const char*)memchr(nv.data, ':', nv.length);
+                const char* alocal = ac ? ac + 1 : nv.data;
+                size_t all = ac ? nv.length - (size_t)(ac - nv.data) - 1
+                                : nv.length;
+                const char* local = eqb + 1;
+                size_t tl = strlen(local);
+                size_t ulen = (size_t)(eqb - (name + 2));
+                if (all == tl && memcmp(alocal, local, tl) == 0) {
+                    const char* ans = leptris_attribute_namespace_uri(
+                        (LeptrisAttribute)attr);
+                    if (ulen == 0) matches = !ans || !ans[0];
+                    else matches = ans && strlen(ans) == ulen &&
+                                   memcmp(ans, name + 2, ulen) == 0;
+                }
             } else if (test_uri && nv.length > 0 && nv.data) {
                 const char* ac =
                     (const char*)memchr(nv.data, ':', nv.length);
@@ -1064,6 +1129,20 @@ static inline void descendant_visit(XPathContext* ctx, XPathNodeSet* out,
  * `include_self`: if 1, visit `elem` itself before descending; if 0,
  * skip `elem` (it's been handled by the caller, e.g., vm_apply_absolute
  * adds root separately for descendant-or-self). */
+/* #2604 tiny-doc fixed row: a fresh nodeset's inline buffer holds
+ * XPATH_NODESET_INLINE_CAPACITY members. A document that has at most
+ * that many elements (the parse position journal's count is exact for
+ * an unmutated parsed doc; `> 0` excludes docs without a journal) can
+ * never overflow the inline buffer, so the 32-slot pre-grow malloc in
+ * the descendant walkers below would only add an allocator pair per
+ * walk. Larger docs keep the pre-grow; xpath_nodeset_add_fast still
+ * grows at 17 if a gated doc turns out bigger. */
+static inline int vm_walk_small_doc(const XPathContext* ctx) {
+    const struct leptris_document* d = ctx ? ctx->document : NULL;
+    return d && d->mutation_version == 0 && d->elem_pos_count > 0 &&
+           d->elem_pos_count <= XPATH_NODESET_INLINE_CAPACITY;
+}
+
 static void descendant_walk(XPathContext* ctx, XPathNodeSet* out, LeptrisElement elem,
                               const char* name, int wild, int include_self) {
     if (!elem) return;
@@ -1071,7 +1150,7 @@ static void descendant_walk(XPathContext* ctx, XPathNodeSet* out, LeptrisElement
     /* Pre-grow the output nodeset to skip the inline→heap transition
      * that would otherwise trigger on the 17th add. For typical
      * medium docs (~50 elements) this avoids 1-2 grow operations. */
-    if (out->capacity < 32) {
+    if (out->capacity < 32 && !vm_walk_small_doc(ctx)) {
         void** new_nodes = (void**)malloc(32 * sizeof(void*));
         if (new_nodes) {
             if (out->count > 0) {
@@ -1119,7 +1198,7 @@ static void descendant_walk_two_names(XPathContext* ctx, XPathNodeSet* out,
                                       LeptrisElement elem,
                                       const char* name_a, const char* name_b) {
     if (!elem) return;
-    if (out->capacity < 32) {
+    if (out->capacity < 32 && !vm_walk_small_doc(ctx)) {
         void** new_nodes = (void**)malloc(32 * sizeof(void*));
         if (new_nodes) {
             if (out->count > 0) {
@@ -1169,11 +1248,12 @@ struct leptris_xpath_result* vm_apply_axis_descendant(XPathContext* ctx, XPathVM
     if (!input) return NULL;
 
     /* The element index keys buckets on LOCAL names; a prefixed test
-     * (issue #630: .//ns:x from element context) resolves the local
-     * bucket and filters each match namespace-aware — the raw
-     * qualified lookup missed every bucket and returned empty. */
-    const char* name_colon = (!wild && name) ? strchr(name, ':') : NULL;
-    const char* bucket_key = name_colon ? name_colon + 1 : name;
+     * (issue #630: .//ns:x from element context) or an EQName test
+     * `Q{uri}local` resolves the local bucket and filters each match
+     * namespace-aware — the raw qualified lookup missed every bucket
+     * and returned empty. */
+    const char* bucket_key = (!wild && name) ? vm_test_local_name(name) : name;
+    const int name_filtered = (!wild && name && bucket_key != name);
 
     XPathNodeSet* out = xpath_nodeset_new_ctx(ctx);
     if (!out) { xpath_nodeset_free_ctx(ctx,input); return NULL; }
@@ -1224,7 +1304,7 @@ struct leptris_xpath_result* vm_apply_axis_descendant(XPathContext* ctx, XPathVM
             } else {
                 const LeptrisElementIndexBucket* bucket =
                     leptris_element_index_lookup(idx, bucket_key);
-                if (name_colon) {
+                if (name_filtered) {
                     /* Prefixed test: filter the local bucket's matches
                      * namespace-aware (issue #630). */
                     if (bucket) {
@@ -1364,7 +1444,7 @@ struct leptris_xpath_result* vm_apply_axis_descendant(XPathContext* ctx, XPathVM
                                         bucket->match_positions[j] == lo2) {
                                         continue;
                                     }
-                                    if (name_colon &&
+                                    if (name_filtered &&
                                         !vm_unprefixed_name_matches(
                                             ctx,
                                             (LeptrisElement)bucket->matches[j],
@@ -1794,7 +1874,13 @@ static int vm_apply_binary_op(XPathVM* vm, XPathContext* ctx,
                         free(a);
                     }
                 } else {
-                    char* scalar = xpath_to_string(l_is_ns ? right : left);
+                    struct leptris_xpath_result* sc =
+                        l_is_ns ? right : left;
+                    char* scalar =
+                        (sc->type == XPATH_RESULT_STRING &&
+                         sc->decimal_lex)
+                            ? leptris_strdup(sc->decimal_lex)
+                            : xpath_to_string(sc);
                     for (size_t i = 0; !matches && ns && scalar &&
                              i < ns->count; i++) {
                         char* a = get_node_text(ns->nodes[i]);
@@ -1818,10 +1904,17 @@ static int vm_apply_binary_op(XPathVM* vm, XPathContext* ctx,
         if (both_str &&
             (op == XPATH_OP_EQUAL || op == XPATH_OP_NOT_EQUAL ||
              ctx->xquery_spelling)) {
-            const char* ls = left->value.string_value
-                                 ? left->value.string_value : "";
-            const char* rs = right->value.string_value
-                                 ? right->value.string_value : "";
+            /* Canonical comparison lexical: QName atoms keep the
+             * lexical in string_value and the resolved expanded name
+             * in decimal_lex — compare the expanded form. */
+            const char* ls = left->decimal_lex
+                                 ? left->decimal_lex
+                                 : (left->value.string_value
+                                        ? left->value.string_value : "");
+            const char* rs = right->decimal_lex
+                                 ? right->decimal_lex
+                                 : (right->value.string_value
+                                        ? right->value.string_value : "");
             int cmp = strcmp(ls, rs);
             switch (op) {
                 case XPATH_OP_EQUAL:         matches = (cmp == 0); break;

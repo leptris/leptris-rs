@@ -935,11 +935,14 @@ struct leptris_xpath_result {
      * round-trip E form instead of the libxml2-parity XPath
      * spelling. Cleared in result_new (free-list recycle). */
     int xq_spelling;
-    /* Canonical decimal lexical: set by the xs:decimal ctor — the
+    /* Canonical comparison lexical: set by the xs:decimal ctor — the
      * double carrier cannot hold 30 significant digits, so
      * eq-based functions (distinct-values, index-of, deep-equal)
-     * key on the canonical form instead (decimal-lex slice). OWNED
-     * — freed in result_free, cleared in result_new (recycle). */
+     * key on the canonical form instead (decimal-lex slice) — and by
+     * the xs:QName / resolve-QName constructors, which store the
+     * resolved "{uri}local" expanded name here while string_value
+     * keeps the lexical QName (the F&O string value). OWNED — freed
+     * in result_free, cleared in result_new (recycle). */
     char* decimal_lex;
     /* The synthetic members a result handed to a caller frees —
      * set by xpath_result_publish when the nodeset also carries
@@ -1101,6 +1104,12 @@ typedef struct xpath_context {
      * Borrowed (query-owned). */
     const char* xquery_base_uri;
 
+    /* XQuery `declare default collation` — the query's default
+     * collation URI (XPath 4.0 §2.1 / F&O 4.0, #2612): the F&O 4.0
+     * collation-aware functions use it when no explicit collation
+     * argument is given. Borrowed (query-owned). */
+    const char* xquery_default_collation;
+
     /* XSD 1.1 §3.13.4.1 cl. 1.3 subtree scoping (#2183): when set,
      * the eval runs in the assert lane — the data model contains
      * only this element and its subtree, so '/' and '//' select
@@ -1114,6 +1123,20 @@ typedef struct xpath_context {
      * document node of the scratch document carrying the copy. Set
      * only by the CONTEXT_IS_ROOT eval flag. */
     int xquery_context_is_root;
+
+    /* XPath 4.0 context value (PR #368): a sequence-capable context
+     * value set by the pipeline operator `->` and focus functions
+     * `fn { … }`. Borrowed XPathNodeSet*; NULL in the classic
+     * single-item model (then ctx->context_node is the context item).
+     * When set, `.` (and a relative path's starting step) reads its
+     * members instead of ctx->context_node. */
+    void* context_value;
+
+    /* Declared-function call depth: the closure thunk increments it
+     * around the body evaluation; past the implementation limit the
+     * call fails with XPDY0130 instead of overflowing the C stack
+     * (runaway recursion). Zeroed by xpath_context_init. */
+    int xquery_fn_depth;
 } XPathContext;
 
 /* XPath operator types - From ext/leptris/xpath.h */
@@ -1234,7 +1257,32 @@ typedef enum {
     /* XQuery 3.0 computed array constructor `array { E }` (#692):
      * members are the ITEMS of E (the [..] square form's members
      * are its comma-separated expressions). */
-    XPATH_OP_ARRAY_OF
+    XPATH_OP_ARRAY_OF,
+    /* ---- XPath 4.0 (QT4CG drafts) ---- */
+    /* `A otherwise B`: the value of A unless it is the empty
+     * sequence, in which case the value of B. Short-circuit: B is
+     * not evaluated when A is non-empty. Precedence: tighter than
+     * every comparison, looser than `||`. */
+    XPATH_OP_OTHERWISE,
+    /* String template `lit {expr} lit`: children are the fixed-part
+     * literal nodes (XPATH_AST_STRING, already unescaped) and the
+     * variable-part expression nodes. A variable part expands as
+     * its atomized items cast to string and joined with single
+     * spaces; an empty sequence expands to the zero-length string. */
+    XPATH_OP_STRING_TEMPLATE,
+    /* 4.0 GNode comparisons: `is-not` (identity negation) and the
+     * union forms `precedes-or-is` / `follows-or-is`. The keyword
+     * synonyms `precedes` / `follows` of `<<` / `>>` reuse
+     * XPATH_OP_NODE_BEFORE / XPATH_OP_NODE_AFTER. All 4.0 GNode
+     * comparisons return the empty sequence when either operand is
+     * the empty sequence. */
+    XPATH_OP_IS_NOT,
+    XPATH_OP_PRECEDES_OR_IS,
+    XPATH_OP_FOLLOWS_OR_IS,
+    /* 4.0 pipeline operator `E1 -> E2`: E1's result sequence becomes
+     * the context value for evaluating E2 in a fixed focus (context
+     * position 1, size 1). children[0] = E1, children[1] = E2. */
+    XPATH_OP_PIPELINE
 } XPathOperatorType;
 
 /* XPathAxisType defined above (near XPathASTType) so it's in scope
@@ -1343,6 +1391,15 @@ int leptris_set_parse_error_nul(const char* buf, size_t len);
 /* leptris#2293: a conversion failure names the encoding it attempted. */
 void leptris_set_parse_error_convert(const char* buf, size_t len,
                                      const char* encoding);
+
+/* leptris#2607: strict XML 1.0 well-formedness + Namespaces in XML 1.0
+ * pre-validation (LEPTRIS_PARSE_STRICT_WF). utf8_input is 0 when the
+ * document declares a non-UTF-8 encoding: the byte-level character and
+ * Name checks are relaxed for it while the structural / namespace rules
+ * still apply. Returns 1 when the document passes (or the pass defers
+ * to the parser for malformed structure), 0 after writing the error
+ * channel via leptris_set_parse_error_at. */
+int leptris_strict_wf_validate(const char* xml, size_t len, int utf8_input);
 
 /* Set error with full context (message, input, position, snippet) */
 void leptris_set_error_with_context(

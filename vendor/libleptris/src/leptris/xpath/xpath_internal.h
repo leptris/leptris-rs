@@ -64,12 +64,16 @@ typedef enum {
     TOK_ASSIGN,  /* := — XPath 3.1 let bindings */
     TOK_BANG,   /* ! — XPath 3.0 simple map */
     TOK_ARROW,  /* => — XPath 3.1 arrow operator */
+    TOK_MAPPING_ARROW, /* =!> — XPath 4.0 mapping arrow */
+    TOK_PIPELINE, /* -> — XPath 4.0 pipeline operator */
     TOK_CONCAT, /* || — XPath 3.0 string concatenation */
     TOK_LBRACE, /* { — XPath 3.1 switch bodies */
     TOK_RBRACE, /* } */
     TOK_NODE_BEFORE, /* << — XPath 2.0 node comparison */
     TOK_NODE_AFTER,  /* >> — XPath 2.0 node comparison */
-    TOK_VARIABLE_REFERENCE  /* Variable name after $ */
+    TOK_VARIABLE_REFERENCE, /* Variable name after $ */
+    TOK_STRING_TEMPLATE  /* XPath 4.0 `...` string template (raw, with
+                            the delimiting back-ticks) */
 } XPathTokenType;
 
 /* Token type names for debugging */
