@@ -258,6 +258,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Security/support policies and release SBOM ([#2613](https://github.com/leptris/leptris-rs/pull/2613)) ([#200](https://github.com/leptris/leptris-rs/pull/200)) by @[object]
 - Record the engine-surface parity baseline and enforce the gate (leptris/.github#37) ([#199](https://github.com/leptris/leptris-rs/pull/199)) by @[object]
 
+### Other
+
+- Engine v1.10.35 — refresh vendored libleptris snapshot and SSOT engine pin ([#207](https://github.com/leptris/leptris-rs/pull/207)) by @[object]
+
 ## [1.6.2] - 2026-11-02
 
 ### Added
