@@ -259,7 +259,28 @@ static XPathNodeSet* axis_parent(XPathContext* ctx, LeptrisElement node,
     LeptrisElement parent = leptris_node_parent_inline(
         (LeptrisNodeRef)node);
 
-    if (!parent) return result;
+    if (!parent) {
+        /* XPath Data Model: the root element's parent IS the document
+         * node (generate-04 walks up past the root element). Resolve
+         * the node's OWN document — a parse-xml()/fragment tree is not
+         * ctx->document. Under the XSD 1.1 CTA data model
+         * (xquery_context_is_root) the context element IS the root
+         * node and has no parent (XPath20Ledger.RootFunction pins
+         * `empty(..)`). */
+        struct leptris_document* ndoc =
+            (ctx && !ctx->xquery_context_is_root && node)
+                ? leptris_element_get_document(node)
+                : NULL;
+        if (!ndoc && ctx && !ctx->xquery_context_is_root)
+            ndoc = ctx->document;
+        if (ndoc && ((LeptrisElement)ndoc->new_dom_root == node ||
+                     (LeptrisElement)ndoc->root == node)) {
+            LeptrisNode* dn = leptris_document_get_node(ndoc);
+            if (dn && matches_node_test(ctx, dn, test))
+                xpath_nodeset_add(result, dn);
+        }
+        return result;
+    }
 
     if (matches_node_test(ctx, (LeptrisNode*)parent, test)) {
         xpath_nodeset_add(result, parent);
@@ -782,6 +803,89 @@ static XPathNodeSet* axis_namespace(XPathContext* ctx, LeptrisElement node,
     return result;
 }
 
+/* XPath 4.0 axes: the four *-or-self axes. Each axis contains the
+ * origin together with the contents of its base axis (XPath 4.0
+ * §3.3.2.1): preceding-or-self = $node/(. | preceding::node()) and
+ * so on. The FINAL result of a step is always in document order
+ * (XPath 4.0 §3.2.1); a reverse axis only assigns predicate
+ * proximity positions in reverse document order — merge_step_axis_
+ * result reverses the doc-order set for predicates on the reverse
+ * axes here and restores doc order afterwards. */
+static XPathNodeSet* axis_preceding_sibling_or_self(XPathContext* ctx,
+                                                    LeptrisElement node,
+                                                    XPathASTNode* test) {
+    XPathNodeSet* result = xpath_nodeset_new_ctx(ctx);
+    if (!result) return result;
+    XPathNodeSet* sib = axis_preceding_sibling(ctx, node, test);
+    if (sib) {
+        /* axis_preceding_sibling returns reverse document order;
+         * walk it backwards for the step's document-order result,
+         * then the origin (which follows its preceding siblings). */
+        for (size_t i = xpath_nodeset_count(sib); i > 0; i--)
+            xpath_nodeset_add(result, xpath_nodeset_get(sib, i - 1));
+        xpath_nodeset_free_ctx(ctx, sib);
+    }
+    if (node && matches_node_test(ctx, (LeptrisNode*)node, test))
+        xpath_nodeset_add(result, (LeptrisNode*)node);
+    return result;
+}
+
+static XPathNodeSet* axis_following_sibling_or_self(XPathContext* ctx,
+                                                    LeptrisElement node,
+                                                    XPathASTNode* test) {
+    XPathNodeSet* result = xpath_nodeset_new_ctx(ctx);
+    if (!result) return result;
+    if (node && matches_node_test(ctx, (LeptrisNode*)node, test))
+        xpath_nodeset_add(result, (LeptrisNode*)node);
+    XPathNodeSet* sib = axis_following_sibling(ctx, node, test);
+    if (sib) {
+        for (size_t i = 0; i < xpath_nodeset_count(sib); i++)
+            xpath_nodeset_add(result, xpath_nodeset_get(sib, i));
+        xpath_nodeset_free_ctx(ctx, sib);
+    }
+    return result;
+}
+
+static XPathNodeSet* axis_preceding_or_self(XPathContext* ctx,
+                                            LeptrisElement node,
+                                            XPathASTNode* test) {
+    XPathNodeSet* result = xpath_nodeset_new_ctx(ctx);
+    if (!result) return result;
+    if (node && matches_node_test(ctx, (LeptrisNode*)node, test))
+        xpath_nodeset_add(result, (LeptrisNode*)node);
+    if (node && ((LeptrisNode*)node)->type == LEPTRIS_NODE_TYPE_ELEMENT) {
+        XPathNodeSet* pre = axis_preceding(ctx, node, test);
+        if (pre) {
+            for (size_t i = 0; i < xpath_nodeset_count(pre); i++)
+                xpath_nodeset_add(result, xpath_nodeset_get(pre, i));
+            xpath_nodeset_free_ctx(ctx, pre);
+        }
+        if (result->count > 1)
+            xpath_nodeset_sort_doc_order(ctx, result, 0);
+    }
+    return result;
+}
+
+static XPathNodeSet* axis_following_or_self(XPathContext* ctx,
+                                            LeptrisElement node,
+                                            XPathASTNode* test) {
+    XPathNodeSet* result = xpath_nodeset_new_ctx(ctx);
+    if (!result) return result;
+    if (node && matches_node_test(ctx, (LeptrisNode*)node, test))
+        xpath_nodeset_add(result, (LeptrisNode*)node);
+    if (node && ((LeptrisNode*)node)->type == LEPTRIS_NODE_TYPE_ELEMENT) {
+        XPathNodeSet* fol = axis_following(ctx, node, test);
+        if (fol) {
+            for (size_t i = 0; i < xpath_nodeset_count(fol); i++)
+                xpath_nodeset_add(result, xpath_nodeset_get(fol, i));
+            xpath_nodeset_free_ctx(ctx, fol);
+        }
+        if (result->count > 1)
+            xpath_nodeset_sort_doc_order(ctx, result, 0);
+    }
+    return result;
+}
+
 /* Map an axis name string to its enum (TODO 113 Phase 1 perf).
  * Called once at parse time so apply_axis can switch on the enum
  * instead of strcmp'ing the name on every axis dispatch. */
@@ -807,6 +911,8 @@ XPathAxisType xpath_axis_from_name(const char* name) {
         case 'f':
             if (strcmp(name, "following") == 0) return XPATH_AXIS_FOLLOWING;
             if (strcmp(name, "following-sibling") == 0) return XPATH_AXIS_FOLLOWING_SIBLING;
+            if (strcmp(name, "following-or-self") == 0) return XPATH_AXIS_FOLLOWING_OR_SELF;
+            if (strcmp(name, "following-sibling-or-self") == 0) return XPATH_AXIS_FOLLOWING_SIBLING_OR_SELF;
             break;
         case 'n':
             if (strcmp(name, "namespace") == 0) return XPATH_AXIS_NAMESPACE;
@@ -815,6 +921,8 @@ XPathAxisType xpath_axis_from_name(const char* name) {
             if (strcmp(name, "parent") == 0) return XPATH_AXIS_PARENT;
             if (strcmp(name, "preceding") == 0) return XPATH_AXIS_PRECEDING;
             if (strcmp(name, "preceding-sibling") == 0) return XPATH_AXIS_PRECEDING_SIBLING;
+            if (strcmp(name, "preceding-or-self") == 0) return XPATH_AXIS_PRECEDING_OR_SELF;
+            if (strcmp(name, "preceding-sibling-or-self") == 0) return XPATH_AXIS_PRECEDING_SIBLING_OR_SELF;
             break;
         case 's':
             if (strcmp(name, "self") == 0) return XPATH_AXIS_SELF;
@@ -902,6 +1010,14 @@ LEPTRIS_CACHELINE_ALIGNED XPathNodeSet* apply_axis(XPathContext* ctx,
             return axis_following(ctx, elem, test);
         case XPATH_AXIS_PRECEDING:
             return axis_preceding(ctx, elem, test);
+        case XPATH_AXIS_PRECEDING_OR_SELF:
+            return axis_preceding_or_self(ctx, elem, test);
+        case XPATH_AXIS_PRECEDING_SIBLING_OR_SELF:
+            return axis_preceding_sibling_or_self(ctx, elem, test);
+        case XPATH_AXIS_FOLLOWING_OR_SELF:
+            return axis_following_or_self(ctx, elem, test);
+        case XPATH_AXIS_FOLLOWING_SIBLING_OR_SELF:
+            return axis_following_sibling_or_self(ctx, elem, test);
         case XPATH_AXIS_ATTRIBUTE:
             return axis_attribute(ctx, elem, test);
         case XPATH_AXIS_NAMESPACE:

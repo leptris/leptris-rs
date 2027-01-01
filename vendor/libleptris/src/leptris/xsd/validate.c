@@ -144,7 +144,10 @@ static char* xsd_dup_str(const char* s);
  * Fold the high pointer bits down, multiply, then xor-shift the
  * product so every bucket sees the full pointer. */
 static size_t xsd_type_rec_bucket(LeptrisElement e) {
-    uintptr_t q = (uintptr_t)e;
+    /* 64-bit type so the >> 36 fold is well-defined on 32-bit targets
+     * (wasm32 / ILP32: shifting a uintptr_t by 36 is a
+     * -Wshift-count-overflow warning; the high half is simply zero). */
+    uint64_t q = (uint64_t)(uintptr_t)e;
     uint32_t h = (uint32_t)((q >> 4) ^ (q >> 36));
     h *= 2654435761u;
     h ^= h >> 16;
@@ -480,20 +483,28 @@ static int text_valid(struct xsd_validator* v,
     char* collapsed = NULL;
     const char* value = lexical;
     if (type_collapses_ws(s, type, ns) && lexical) {
-        collapsed = strdup(lexical);
-        if (collapsed) {
-            char* out = collapsed;
-            const char* p = lexical;
-            while (*p && (*p == ' ' || *p == '\t' || *p == '\n' ||
-                          *p == '\r'))
-                p++;
-            int spaced = 0;
-            while (*p) {
-                if (*p == ' ' || *p == '\t' || *p == '\n' ||
-                    *p == '\r') {
-                    spaced = 1;
+        const char* ws = lexical;
+        while (*ws && *ws != ' ' && *ws != '\t' && *ws != '\n' &&
+               *ws != '\r')
+            ws++;
+        if (*ws) {
+            collapsed = strdup(lexical);
+            if (collapsed) {
+                char* out = collapsed;
+                const char* p = lexical;
+                while (*p && (*p == ' ' || *p == '\t' || *p == '\n' ||
+                              *p == '\r'))
                     p++;
-                    continue;
+                int spaced = 0;
+                while (*p) {
+                    if (*p == ' ' || *p == '\t' || *p == '\n' ||
+                        *p == '\r') {
+                        spaced = 1;
+                        p++;
+                        continue;
+                    }
+                    if (spaced) { *out++ = ' '; spaced = 0; }
+                    *out++ = *p++;
                 }
                 *out = 0;
                 value = collapsed;
