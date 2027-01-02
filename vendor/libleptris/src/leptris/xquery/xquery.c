@@ -20,6 +20,7 @@
 #include "../xpath/evaluator_internal.h"
 #include "../xpath/functions.h"
 #include "../xpath/parser.h"
+#include "../xpath/lexer.h"
 #include "../xpath/xpath_variables.h"
 
 extern struct leptris_xpath_result* evaluate_expr(XPathContext*,
@@ -42,7 +43,7 @@ extern XPathNodeSet* xpath_nodeset_deep_copy(const XPathNodeSet* src);
 
 typedef enum { XQ_DECL_VAR, XQ_DECL_NS, XQ_DECL_FN, XQ_DECL_DEFAULT_NS,
                  XQ_DECL_BASE_URI, XQ_DECL_DEFAULT_COLLATION,
-                 XQ_DECL_DECIMAL_FORMAT,
+                 XQ_DECL_DECIMAL_FORMAT, XQ_DECL_ORDERING, XQ_DECL_OPTION,
                  XQ_DECL_SKIP } XqDeclKind;
 
 typedef struct {
@@ -670,6 +671,17 @@ static XPathASTNode* parse_expr_span(const char* a, const char* b) {
         return NULL;
     }
     XPathASTNode* ast = xpath_parse(parser);
+    /* Lexer diagnostics (e.g. an unterminated XQuery comment
+     * `(: …` that runs to EOF) truncate tokenization to EOF; the
+     * parse can still "succeed" on the prefix — fail it here
+     * (K-XQueryComment-14/15, K2-XQueryComment-1/2). */
+    if (ast && parser->lexer) {
+        const char* lerr = xpath_lexer_error(parser->lexer);
+        if (lerr && lerr[0]) {
+            ast_node_free(ast);
+            ast = NULL;
+        }
+    }
     xpath_parser_free(parser);
     free(translated);
     free(stripped);
@@ -1232,7 +1244,13 @@ static int parse_decl(struct LeptrisXQueryInternal* q, Scan* s,
          * implementation-defined; a prefixed option name must use a
          * prefix that is declared (or predeclared) in the prolog
          * (XPST0081 otherwise); an unprefixed option name is accepted
-         * in XQ 3.0+ (K-OptionDeclarationProlog-2/3/4). */
+         * in XQ 3.0+ (K-OptionDeclarationProlog-2/3/4).
+         *
+         * Serialization options (the output namespace, predeclared as
+         * `output` in XQuery 4.0): the parameter must be a known
+         * serialization parameter (XQST0109 — use-character-maps is
+         * not settable from the prolog) and each parameter may be
+         * declared only once (XQST0110) — checked at parse time. */
         scan_ws(s);
         const char* qs = s->p;
         const char* qw;
@@ -1240,6 +1258,8 @@ static int parse_decl(struct LeptrisXQueryInternal* q, Scan* s,
         if (!qwl) return 0;
         const char* prefix_c = qs;
         size_t prefix_l = qwl;
+        const char* local_c = qw;
+        size_t local_l = qwl;
         int has_prefix = 0;
         s->p = qw + qwl;
         if (s->p < s->end && *s->p == ':') {
@@ -1247,10 +1267,13 @@ static int parse_decl(struct LeptrisXQueryInternal* q, Scan* s,
             const char* lw;
             size_t lwl = scan_word(s, &lw);
             if (!lwl) return 0;               /* localpartmissing: */
+            local_c = lw;
+            local_l = lwl;
             s->p = lw + lwl;
             if (s->p < s->end && *s->p == ':') return 0;
             has_prefix = 1;
         }
+        const char* resolved_uri = NULL;
         if (has_prefix) {
             char* prefix = span_dup(prefix_c, prefix_c + prefix_l);
             if (!prefix) return 0;
@@ -1259,12 +1282,18 @@ static int parse_decl(struct LeptrisXQueryInternal* q, Scan* s,
                 strcmp(prefix, "xml") == 0 || strcmp(prefix, "xs") == 0 ||
                 strcmp(prefix, "xsi") == 0 || strcmp(prefix, "fn") == 0 ||
                 strcmp(prefix, "math") == 0 || strcmp(prefix, "map") == 0 ||
-                strcmp(prefix, "array") == 0 || strcmp(prefix, "err") == 0;
-            for (size_t di = 0; !declared && di < q->ndecls; di++) {
+                strcmp(prefix, "array") == 0 || strcmp(prefix, "err") == 0 ||
+                strcmp(prefix, "output") == 0;
+            for (size_t di = 0; !resolved_uri && di < q->ndecls; di++) {
                 if (q->decls[di].kind == XQ_DECL_NS && q->decls[di].name &&
-                    strcmp(q->decls[di].name, prefix) == 0)
+                    strcmp(q->decls[di].name, prefix) == 0) {
                     declared = 1;
+                    resolved_uri = q->decls[di].uri;
+                }
             }
+            if (!resolved_uri && strcmp(prefix, "output") == 0)
+                resolved_uri =
+                    "http://www.w3.org/2010/xslt-xquery-serialization";
             free(prefix);
             if (!declared) return 0;          /* XPST0081 */
         }
@@ -1274,6 +1303,39 @@ static int parse_decl(struct LeptrisXQueryInternal* q, Scan* s,
         scan_string(s);
         scan_ws(s);
         if (s->p < s->end && *s->p == ';') s->p++;
+        if (has_prefix && resolved_uri &&
+            strcmp(resolved_uri,
+                   "http://www.w3.org/2010/xslt-xquery-serialization") ==
+                0) {
+            char* local = span_dup(local_c, local_c + local_l);
+            if (!local) return 0;
+            static const char* const k_ser_ok[] = {
+                "allow-duplicate-names", "byte-order-mark",
+                "cdata-section-elements", "doctype-public",
+                "doctype-system", "encoding", "escape-uri-attributes",
+                "html-version", "include-content-type", "indent",
+                "item-separator", "json-node-output-method", "media-type",
+                "method", "normalization-form", "omit-xml-declaration",
+                "parameter-document", "standalone", "suppress-indentation",
+                "undeclare-prefixes", "version", NULL};
+            int known = 0;
+            for (int si = 0; k_ser_ok[si]; si++)
+                if (strcmp(local, k_ser_ok[si]) == 0) known = 1;
+            if (!known) {
+                free(local);
+                return 0;   /* XQST0109: unknown / forbidden parameter */
+            }
+            for (size_t di = 0; di < q->ndecls; di++)
+                if (q->decls[di].kind == XQ_DECL_OPTION &&
+                    q->decls[di].name &&
+                    strcmp(q->decls[di].name, local) == 0) {
+                    free(local);
+                    return 0;   /* XQST0110: duplicate serialization option */
+                }
+            out->kind = XQ_DECL_OPTION;
+            out->name = local;
+            return 1;
+        }
         out->kind = XQ_DECL_SKIP;
         return 1;
     }
@@ -1474,7 +1536,12 @@ static int parse_decl(struct LeptrisXQueryInternal* q, Scan* s,
         /* `declare ordering ordered;|unordered;` (XQ10+ prolog):
          * accepted as a no-op — evaluation is order-preserving over
          * the document-order model either way (fn/reverse
-         * K2-SeqReverseFunc-6). */
+         * K2-SeqReverseFunc-6). A second ordering-mode declaration
+         * in the same prolog is a static error (XQST0065:
+         * orderDecl-1 / K-DefaultOrderingProlog-3) — rejected at
+         * parse time. */
+        for (size_t di = 0; di < q->ndecls; di++)
+            if (q->decls[di].kind == XQ_DECL_ORDERING) return 0;
         scan_ws(s);
         wl = scan_word(s, &w);
         s->p = w + wl;
@@ -1483,7 +1550,7 @@ static int parse_decl(struct LeptrisXQueryInternal* q, Scan* s,
             return 0;
         scan_ws(s);
         if (s->p < s->end && *s->p == ';') s->p++;
-        out->kind = XQ_DECL_SKIP;
+        out->kind = XQ_DECL_ORDERING;
         return 1;
     }
     if (word_is(w, wl, "namespace")) {
@@ -2977,7 +3044,21 @@ LEPTRIS_API LeptrisXQuery leptris_xquery_parse(const char* query,
                         break;
                     }
                 } else if (word_is(kw, kwl, "return")) {
-                    if (xq_return_tail_has_comma(s.p, s.end)) {
+                    /* A nested clause expression at the head of the
+                     * return tail (let/for) carries its own comma-
+                     * separated bindings at depth 0 (return let
+                     * $a := 1, $b := 2 return ...) — the bare-tail
+                     * comma check applies only when the tail is not
+                     * a clause chain. */
+                    Scan rs = s;
+                    scan_ws(&rs);
+                    const char* rw;
+                    size_t rwl = scan_word(&rs, &rw);
+                    int nested_clause =
+                        rwl && (word_is(rw, rwl, "let") ||
+                                word_is(rw, rwl, "for"));
+                    if (!nested_clause &&
+                        xq_return_tail_has_comma(s.p, s.end)) {
                         xq_free(q);
                         return NULL;
                     }

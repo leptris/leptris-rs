@@ -1793,7 +1793,8 @@ static void add_template(SheetParser* sp, LeptrisElement e) {
                 free(alts[i]);
                 continue;
             }
-            p->expr = leptris_xpath_compile(trimmed);
+            p->expr = leptris_xpath_compile(
+                xslt_pattern_skip_leading_desc(trimmed));
             if (!p->expr) {
                 /* Bad pattern: fail the whole stylesheet. */
                 sp->errors = 1;

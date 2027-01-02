@@ -37,6 +37,19 @@ void leptris_exslt_register(XPathFunctionRegistry* registry);
 /* XPath 3.1 pack (functions_ext31.c) + helpers shared with the
  * evaluator/xquery TUs. */
 void xpath_register_fn31(XPathFunctionRegistry* registry);
+/* Resolve a QName prefix from the context's namespace mappings or the
+ * built-in fn/xs/xml/xsi/math/map/array/err/local bindings. */
+const char* xpath_qname_prefix_uri(XPathContext* ctx, const char* pfx,
+                                   size_t pl);
+/* Binary value space (xs:hexBinary / xs:base64Binary) helpers shared
+ * with the comparison evaluator, deep-equal, distinct-values and map
+ * keys (XPath 4.0 PR2168: both types compare by octets). */
+int xpath_binary_decode(int is_b64, const char* s, size_t n,
+                        unsigned char** out, size_t* outn);
+int xpath_binary_lexical_equal(int b64_a, const char* a, int b64_b,
+                               const char* b);
+int xpath_binary_compare(int b64_a, const char* a, int b64_b,
+                         const char* b);
 char* ctor_member_markup(void* node);
 char* xpath_seq_carrier_of(struct leptris_xpath_result* vr);
 char* xpath_item_arg_string(struct leptris_xpath_result* vr);

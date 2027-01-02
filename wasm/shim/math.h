@@ -11,6 +11,7 @@ int isfinite(double);
 double fabs(double);
 double floor(double);
 double ceil(double);
+long double floorl(long double);
 double fmod(double, double);
 double pow(double, double);
 double sqrt(double);

@@ -1256,6 +1256,9 @@ typedef enum {
      * children[1..] = args. */
     XPATH_OP_INLINE_FN,
     XPATH_OP_FN_REF,
+    /* XPath 4.0 QName literal `#QName` (value = the lexical QName:
+     * `local`, `prefix:local` or `Q{uri}local`); zero children. */
+    XPATH_OP_QNAME_LITERAL,
     XPATH_OP_DYN_CALL,
     /* XQuery 1.0 constructors (TODO.xslt-full/11; value-level —
      * the result is the serialized XML string). ELEMENT_CTOR:
@@ -1503,6 +1506,13 @@ const char* xslt_type_map_lookup(const void* map, const void* node);
  * element pointer + attribute local name), or NULL. */
 const char* xslt_type_map_lookup_attr(const void* map, const void* owner,
                                       const char* local);
+
+/* #2784: schema-aware typed kind tests element(name, T) /
+ * attribute(name, T) — does the assessed type derive from the tested
+ * type QName (base_local in base_uri)? */
+int xslt_type_map_type_matches(const void* map, const char* assessed,
+                               const char* base_local,
+                               const char* base_uri);
 
 /* #2685 S5: substitution-group-aware schema-element() support — 1 when
  * (local, uri) is the declaration (decl_local, decl_uri) or one of its

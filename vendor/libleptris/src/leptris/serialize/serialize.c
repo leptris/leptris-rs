@@ -1703,6 +1703,22 @@ static int ser_compact_anc_defns(LeptrisElement e) {
     return 0;
 }
 
+/* Top-level standalone serialization: a prefixed element whose
+ * prefix binding lives only on an ancestor in the source tree has
+ * no own nsDef — return its in-scope URI so the serializer can emit
+ * `xmlns:pfx="uri"` and keep the subtree well-formed (XQueryComment02). */
+static const char* ser_top_undeclared_prefix_uri(
+    LeptrisElement e, const char* epfx, size_t epl,
+    struct leptris_namespace* ns_decls) {
+    if (!epl || !epfx) return NULL;
+    for (struct leptris_namespace* ns = ns_decls; ns; ns = ns->next)
+        if (ns->prefix && strlen(ns->prefix) == epl - 1 &&
+            memcmp(ns->prefix, epfx, epl - 1) == 0)
+            return NULL;
+    const char* uri = leptris_element_get_namespace_uri(e);
+    return (uri && uri[0]) ? uri : NULL;
+}
+
 /* #2352 compact-XML serializer fast path: dedicated register-promoted
  * walker for the default compact XML mode (no indent, no HTML/XHTML, no
  * cdata-section-elements, no expand-empty). Uses a stack-local frame
@@ -1793,19 +1809,42 @@ static LEPTRIS_HOT void serialize_element_compact(LeptrisElement root_elem,
                 LeptrisTextNode* tn0 = (LeptrisTextNode*)fc;
                 const char* tc0 = ser_text_content_fast(tn0);
                 size_t tl0 = tc0 ? tn0->content_len : 0;
-                SER_RESERVE(2 * (epl + nl) + 6);
+                const char* top_uri =
+                    sp == 0 ? ser_top_undeclared_prefix_uri(
+                                  e, epfx, epl, ns_decls)
+                            : NULL;
+                size_t top_ul = top_uri ? strlen(top_uri) : 0;
+                SER_RESERVE(2 * (epl + nl) + 6 +
+                            (top_uri ? 9 + epl + 6 * top_ul : 0));
                 *out++ = '<';
                 if (epl) {
                     out = ser_copy_prefix(out, epfx, epl - 1);
                     *out++ = ':';
                 }
                 out = ser_copy_short(out, name, nl);
-                *out++ = '>';
                 /* #2569: the close tag re-uses the qualified name
                  * bytes just emitted in the open tag — one short copy
                  * instead of prefix + ':' + name copies again. */
                 size_t body_len = epl + nl;
-                size_t body_off = (size_t)(out - buf->data) - 1 - body_len;
+                size_t body_off = (size_t)(out - buf->data) - body_len;
+                if (top_uri) {
+                    memcpy(out, " xmlns:", 7);
+                    out += 7;
+                    out = ser_copy_short(out, epfx, epl - 1);
+                    *out++ = '=';
+                    *out++ = '"';
+                    for (size_t i = 0; i < top_ul; i++) {
+                        switch (top_uri[i]) {
+                            case '<': memcpy(out, "&lt;", 4); out += 4; break;
+                            case '>': memcpy(out, "&gt;", 4); out += 4; break;
+                            case '&': memcpy(out, "&amp;", 5); out += 5; break;
+                            case '"': memcpy(out, "&quot;", 6); out += 6; break;
+                            default: *out++ = top_uri[i]; break;
+                        }
+                    }
+                    *out++ = '"';
+                }
+                *out++ = '>';
                 if (tc0 && tl0) {
                     if (tn0->base.raw) {
                         /* §16.4 disable-output-escaping: raw text is
@@ -1864,6 +1903,33 @@ static LEPTRIS_HOT void serialize_element_compact(LeptrisElement root_elem,
                 }
             }
             *out++ = '"';
+        }
+
+        /* Top-level prefixed element with no own nsDef for its prefix
+         * (binding inherited from an ancestor in the source tree):
+         * declare it so the standalone serialization is well-formed. */
+        if (sp == 0 && epl) {
+            const char* top_uri =
+                ser_top_undeclared_prefix_uri(e, epfx, epl, ns_decls);
+            if (top_uri) {
+                size_t ul = strlen(top_uri);
+                SER_RESERVE(7 + epl + 2 + 6 * ul + 2);
+                memcpy(out, " xmlns:", 7);
+                out += 7;
+                out = ser_copy_short(out, epfx, epl - 1);
+                *out++ = '=';
+                *out++ = '"';
+                for (size_t i = 0; i < ul; i++) {
+                    switch (top_uri[i]) {
+                        case '<': memcpy(out, "&lt;", 4); out += 4; break;
+                        case '>': memcpy(out, "&gt;", 4); out += 4; break;
+                        case '&': memcpy(out, "&amp;", 5); out += 5; break;
+                        case '"': memcpy(out, "&quot;", 6); out += 6; break;
+                        default: *out++ = top_uri[i]; break;
+                    }
+                }
+                *out++ = '"';
+            }
         }
 
         /* Default namespace undeclaration check. */

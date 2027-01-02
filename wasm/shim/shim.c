@@ -150,6 +150,14 @@ char* strcat(char* d, const char* s) {
     return r;
 }
 
+char* strncat(char* d, const char* s, size_t n) {
+    char* r = d;
+    while (*d) d++;
+    while (n-- && *s) *d++ = *s++;
+    *d = '\0';
+    return r;
+}
+
 int strcmp(const char* a, const char* b) {
     while (*a && *a == *b) { a++; b++; }
     return (unsigned char)*a - (unsigned char)*b;
@@ -382,6 +390,10 @@ double strtod(const char* s, char** end) {
     return neg ? -v : v;
 }
 
+long double strtold(const char* s, char** end) {
+    return (long double)strtod(s, end);
+}
+
 int abs(int x) { return x < 0 ? -x : x; }
 long labs(long x) { return x < 0 ? -x : x; }
 
@@ -470,6 +482,9 @@ int signbit(double x) { return __builtin_signbit(x); }
 double fabs(double x) { return __builtin_fabs(x); }
 double floor(double x) { return __builtin_floor(x); }
 double ceil(double x) { return __builtin_ceil(x); }
+long double floorl(long double x) {
+    return (long double)__builtin_floor((double)x);
+}
 double sqrt(double x) { return __builtin_sqrt(x); }
 
 double fmod(double x, double y) {

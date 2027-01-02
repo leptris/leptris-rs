@@ -212,7 +212,13 @@ static struct leptris_xpath_result* xslt_fn_generate_id(
             target = (LeptrisElement)r->value.nodeset_value->nodes[0];
         if (r) leptris_xpath_result_free(r);
     } else {
-        target = ex ? ex->current_node : NULL;
+        /* XSLT 1.0 §12.5: generate-id() with no argument identifies
+         * the CONTEXT node of the expression being evaluated — which
+         * advances to each candidate node inside a step predicate.
+         * ex->current_node is the template/for-each node of current(),
+         * not the context item (leptris#2799). */
+        target = ctx ? (LeptrisElement)ctx->context_node
+                     : (ex ? ex->current_node : NULL);
     }
     char buf[32];
     if (!target || !ex) buf[0] = '\0';

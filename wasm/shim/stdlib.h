@@ -21,6 +21,7 @@ long long strtoll(const char *, char **, int);
 unsigned long long strtoull(const char *, char **, int);
 unsigned long strtoul(const char *, char **, int);
 double strtod(const char *, char **);
+long double strtold(const char *, char **);
 int abs(int);
 long labs(long);
 void qsort(void *, size_t, size_t, int (*)(const void *, const void *));
