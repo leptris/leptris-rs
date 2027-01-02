@@ -3522,16 +3522,23 @@ LEPTRIS_API LeptrisXPathResult leptris_xpath_eval(
 
 /**
  * Evaluate an XPath expression under a pinned language version
- * (lane 15). LEPTRIS_XPATH_10 keeps the strict XPath 1.0 surface
- * (3.x-only syntax — arrow, bang, lookup, let, inline functions,
- * string templates — is rejected with LEPTRIS_ERROR_INVALID_ARG);
- * LEPTRIS_XPATH_31 evaluates the full grammar (identical to
- * leptris_xpath_eval).
+ * (lane 15). The grammar gate rejects constructs above the pinned
+ * level with LEPTRIS_ERROR_INVALID_ARG:
+ * - LEPTRIS_XPATH_10: strict XPath 1.0 (2.0+ surface rejected —
+ *   let, arrow/bang/lookup, inline functions, string templates,
+ *   map/array constructors, dynamic calls, named references, errors);
+ * - LEPTRIS_XPATH_20: XPath 2.0 (3.0+ surface rejected — inline/focus
+ *   functions, named function references, simple map !, string concat
+ *   ||, dynamic function calls; 3.1 constructors/lookup/arrow too);
+ * - LEPTRIS_XPATH_30: XPath 3.0 (3.1+ surface rejected — map/array
+ *   constructors incl. square arrays, lookup ?, arrow =>, 4.0 string
+ *   templates);
+ * - LEPTRIS_XPATH_31: the full grammar (identical to leptris_xpath_eval).
  *
  * @param doc Document to evaluate against
  * @param context Context element (NULL = the document node)
  * @param expression Expression text
- * @param version LEPTRIS_XPATH_10 or LEPTRIS_XPATH_31
+ * @param version LEPTRIS_XPATH_10 / _20 / _30 / _31
  * @param status Optional status out-param
  * @return Result handle, or NULL on error
  * Memory: Caller owns the result (leptris_xpath_result_free).
@@ -3548,18 +3555,20 @@ LEPTRIS_API LeptrisXPathResult leptris_xpath_eval_versioned(
  * Evaluate an XPath expression with variables, namespaces, a pinned
  * language version and evaluation options (injected clock/timezone).
  *
- * `variables` and `namespaces` may be NULL. `version` is
- * LEPTRIS_XPATH_10 or LEPTRIS_XPATH_31. `options` (may be NULL) carries
- * the injected evaluation clock (moxml #136): current-dateTime(),
- * current-date(), current-time() and fn:implicit-timezone() then read
- * the supplied instant/offset instead of the system clock.
+ * `variables` and `namespaces` may be NULL. `version` is one of
+ * LEPTRIS_XPATH_10, LEPTRIS_XPATH_20, LEPTRIS_XPATH_30 or
+ * LEPTRIS_XPATH_31 (same grammar gate as leptris_xpath_eval_versioned).
+ * `options` (may be NULL) carries the injected evaluation clock
+ * (moxml #136): current-dateTime(), current-date(), current-time()
+ * and fn:implicit-timezone() then read the supplied instant/offset
+ * instead of the system clock.
  *
  * @param doc Document to evaluate against
  * @param context Context node (NULL = document root)
  * @param expression Expression text
  * @param variables Variable set (can be NULL)
  * @param namespaces Namespace set (can be NULL)
- * @param version LEPTRIS_XPATH_10 or LEPTRIS_XPATH_31
+ * @param version LEPTRIS_XPATH_10 / _20 / _30 / _31
  * @param options Evaluation options (can be NULL)
  * @param status Optional status out-param
  * @return Result handle, or NULL on error (free with
@@ -4884,6 +4893,81 @@ LEPTRIS_API LeptrisStatus leptris_xpath_variable_set_number(LeptrisXPathVariable
  */
 LEPTRIS_API LeptrisStatus leptris_xpath_variable_set_string(LeptrisXPathVariableSet set, const char* name, const char* value);
 
+/* ---- Sequence-valued external variables (#136) -------------------- */
+
+/**
+ * Create an empty item-sequence builder for an external XPath
+ * variable (XPath 2.0/3.1 sequences, typed atoms, maps, arrays,
+ * function items and node references).
+ *
+ * Memory: free with leptris_xpath_seq_free.
+ */
+LEPTRIS_API LeptrisXPathSeq leptris_xpath_seq_new(void);
+
+/** Free a sequence builder (can be NULL). */
+LEPTRIS_API void leptris_xpath_seq_free(LeptrisXPathSeq seq);
+
+/** Number of items appended to the sequence builder. */
+LEPTRIS_API size_t leptris_xpath_seq_count(const LeptrisXPathSeq seq);
+
+/** Append an untyped string item (xs:string). */
+LEPTRIS_API LeptrisStatus leptris_xpath_seq_add_string(
+    LeptrisXPathSeq seq, const char* value);
+
+/**
+ * Append a typed atomic item with an XSD type name ("xs:date",
+ * "xs:dateTime", "xs:time", "xs:duration", "xs:decimal",
+ * "xs:integer", "xs:boolean", "xs:QName", "xs:untypedAtomic",
+ * "xs:double", "xs:float", "xs:hexBinary", "xs:base64Binary", the
+ * Gregorian family, ...) and its lexical form. An xs:string-family
+ * name appends an untyped string item.
+ */
+LEPTRIS_API LeptrisStatus leptris_xpath_seq_add_typed_string(
+    LeptrisXPathSeq seq, const char* type_name, const char* lexical);
+
+/** Append an xs:boolean item. */
+LEPTRIS_API LeptrisStatus leptris_xpath_seq_add_boolean(
+    LeptrisXPathSeq seq, int value);
+
+/** Append an xs:integer item. */
+LEPTRIS_API LeptrisStatus leptris_xpath_seq_add_int(
+    LeptrisXPathSeq seq, long long value);
+
+/** Append an xs:double item. */
+LEPTRIS_API LeptrisStatus leptris_xpath_seq_add_number(
+    LeptrisXPathSeq seq, double value);
+
+/**
+ * Append a document node reference (the node must outlive every
+ * evaluation that reads the variable; the sequence builder does not
+ * take ownership).
+ */
+LEPTRIS_API LeptrisStatus leptris_xpath_seq_add_node(
+    LeptrisXPathSeq seq, LeptrisNodeRef node);
+
+/**
+ * Append an item in the engine's raw carrier encoding — the bytes
+ * returned by leptris_xpath_result_item_raw (maps, arrays, function
+ * items, typed atoms, or a pointer carrier "\x03P<16 hex>" for a
+ * node). A plain untyped string is also accepted.
+ */
+LEPTRIS_API LeptrisStatus leptris_xpath_seq_add_raw(
+    LeptrisXPathSeq seq, const char* raw);
+
+/**
+ * Bind the built sequence to `name` in `set` as an external variable
+ * (replacing any previous binding of that name). The sequence is
+ * copied; the builder may be freed afterwards.
+ *
+ * @param set Variable set
+ * @param name Variable name
+ * @param seq Sequence builder
+ * @return LEPTRIS_OK or an error status
+ */
+LEPTRIS_API LeptrisStatus leptris_xpath_variable_set_sequence(
+    LeptrisXPathVariableSet set, const char* name,
+    const LeptrisXPathSeq seq);
+
 /**
  * Evaluate XPath expression with variables
  *
@@ -5336,8 +5420,8 @@ LEPTRIS_API const char* leptris_xinclude_get_encoding(LeptrisElement include_ele
  * CI's export-surface gate diffs the header against the binary. */
 #define LIBLEPTRIS_VERSION_MAJOR 1
 #define LIBLEPTRIS_VERSION_MINOR 10
-#define LIBLEPTRIS_VERSION_PATCH 44
-#define LIBLEPTRIS_VERSION_STRING "1.10.44"
+#define LIBLEPTRIS_VERSION_PATCH 45
+#define LIBLEPTRIS_VERSION_STRING "1.10.45"
 
 /**
  * Get libleptris version string
