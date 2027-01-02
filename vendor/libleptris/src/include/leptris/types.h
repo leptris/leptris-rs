@@ -76,8 +76,11 @@ typedef enum {
  * ========================================================================== */
 
 typedef enum {
-    LEPTRIS_XPATH_10 = 1,   /* strict XPath 1.0: 3.x surface off */
-    LEPTRIS_XPATH_31 = 3    /* full 3.1 grammar */
+    LEPTRIS_XPATH_10 = 1,   /* strict XPath 1.0: 2.0+ surface off */
+    LEPTRIS_XPATH_20 = 2,   /* XPath 2.0 grammar: 3.0+ surface off */
+    LEPTRIS_XPATH_31 = 3,   /* full 3.1 grammar (and 4.0 extensions) */
+    LEPTRIS_XPATH_30 = 4    /* XPath 3.0 grammar: 3.1+/4.0 surface off
+                               (value 4 keeps 3.1's ABI number) */
 } LeptrisXPathVersion;
 
 /* Kind of one item in the typed result view
@@ -588,6 +591,10 @@ typedef enum {
 
 /* Opaque variable set type */
 typedef struct leptris_xpath_variable_set* LeptrisXPathVariableSet;
+
+/* Opaque item-sequence builder for external variable values
+ * (leptris_xpath_seq_* / leptris_xpath_variable_set_sequence). */
+typedef struct leptris_xpath_seq* LeptrisXPathSeq;
 
 /* External namespace bindings for XPath/XPointer evaluation
  * (leptris_xpath_ns_set_* below). */
