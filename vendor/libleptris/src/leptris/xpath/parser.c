@@ -637,6 +637,24 @@ static char* parse_sequence_type(XPathParser* parser) {
         buf[len] = '\0';
         (void)args;
     }
+    /* Typed function test `function(T...) as R` (XPath 3.0 §2.5.3):
+     * the return type follows the parameter list. Zero-argument
+     * tests only for now — non-empty typed signatures keep their
+     * established parse behaviour (EnumerationType enum-024). */
+    if (strcmp(buf, "function()") == 0 &&
+        ncname_is(current_token(parser), "as", 2)) {
+        advance_token(parser);
+        char* rty = parse_sequence_type(parser);
+        if (!rty) return NULL;
+        size_t rl = strlen(rty);
+        if (len + rl + 8 >= sizeof(buf)) { free(rty); return NULL; }
+        memcpy(buf + len, " as ", 4);
+        len += 4;
+        memcpy(buf + len, rty, rl);
+        len += rl;
+        buf[len] = '\0';
+        free(rty);
+    }
     return sequence_type_tail(parser, buf, len, sizeof(buf));
 }
 
@@ -1526,7 +1544,22 @@ static XPathASTNode* parse_union_expr(XPathParser* parser) {
     XPathASTNode* left = parse_intersect_except_expr(parser);
     if (!left) return NULL;
 
-    while (current_token_is(parser, TOK_PIPE)) {
+    while (1) {
+        int is_union_kw = 0;
+        if (current_token_is(parser, TOK_PIPE)) {
+            is_union_kw = 0;
+        } else {
+            XPathToken* t = current_token(parser);
+            if (t && t->type == TOK_NCNAME && t->value_len == 5 &&
+                memcmp(t->value, "union", 5) == 0) {
+                XPathToken* nx =
+                    parser->token_pos + 1 < parser->token_count
+                        ? &parser->tokens[parser->token_pos + 1]
+                        : NULL;
+                if (token_starts_path(nx)) is_union_kw = 1;
+            }
+            if (!is_union_kw) break;
+        }
         advance_token(parser);
         XPathASTNode* right = parse_intersect_except_expr(parser);
         if (!right) {
@@ -1712,6 +1745,19 @@ static const XPathKeywordSig k_xpath_keyword_sigs[] = {
     {"build", 4, {"input", "key|keys", "value", "options"}, 0},
     /* F&O 4.0 map:get($map, $key, $default) (PR289/PR1901). */
     {"get", 3, {"map", "key", "default", NULL}, 0},
+    /* F&O 4.0 array:split($array). */
+    {"split", 1, {"array", NULL, NULL, NULL}, 0},
+    /* F&O 4.0 short function sets (slice 36). */
+    {"seconds", 1, {"value", NULL, NULL, NULL}, 0},
+    {"duration-to-seconds", 1, {"value", NULL, NULL, NULL}, 0},
+    {"days-in-month", 1, {"value", NULL, NULL, NULL}, 0},
+    {"collation-available", 1, {"collation", NULL, NULL, NULL}, 0},
+    {"contains-token", 3, {"input", "token", "collation", NULL}, 0},
+    {"contains", 3, {"input", "substring", "collation", NULL}, 0},
+    {"starts-with", 3, {"input", "substring", "collation", NULL}, 0},
+    {"ends-with", 3, {"input", "substring", "collation", NULL}, 0},
+    {"QName", 2, {"uri", "qname", NULL, NULL}, 0},
+    {"parse-QName", 1, {"value", NULL, NULL, NULL}, 0},
 };
 
 /* A keyword-signature parameter entry may list aliases separated by
@@ -1822,6 +1868,7 @@ static const XPathKeywordSig* xpath_keyword_sig(const char* fname) {
     if (!fname) return NULL;
     if (strncmp(fname, "fn:", 3) == 0) fname += 3;
     else if (strncmp(fname, "map:", 4) == 0) fname += 4;
+    else if (strncmp(fname, "array:", 6) == 0) fname += 6;
     for (size_t i = 0;
          i < sizeof(k_xpath_keyword_sigs) / sizeof(k_xpath_keyword_sigs[0]);
          i++)
@@ -2055,10 +2102,16 @@ static XPathASTNode* parse_arrow_dynamic_callee(XPathParser* parser) {
         if (nx && nx->type == TOK_HASH) {
             /* NamedFunctionRef: name#arity (e.g. `(-3, 3) =!> abs#1()`) */
             char name[128];
-            size_t nl = t->value_len;
-            if (nl >= sizeof(name)) return NULL;
-            memcpy(name, t->value, nl);
-            name[nl] = 0;
+            char* eqn = xpath_eqname_canonical(t->value, t->value_len);
+            if (eqn) {
+                snprintf(name, sizeof name, "%s", eqn);
+                free(eqn);
+            } else {
+                size_t nl0 = t->value_len;
+                if (nl0 >= sizeof(name)) return NULL;
+                memcpy(name, t->value, nl0);
+                name[nl0] = 0;
+            }
             advance_token(parser);   /* name */
             advance_token(parser);   /* # */
             XPathToken* at = current_token(parser);
@@ -2474,10 +2527,18 @@ static XPathASTNode* parse_path_expr(XPathParser* parser) {
                   current_token(parser)->type == TOK_QNAME) &&
                  next && next->type == TOK_HASH) {
             char name[128];
-            size_t nl = current_token(parser)->value_len;
-            if (nl >= sizeof(name)) return NULL;
-            memcpy(name, current_token(parser)->value, nl);
-            name[nl] = 0;
+            XPathToken* ntk = current_token(parser);
+            char* neqn = xpath_eqname_canonical(ntk->value,
+                                                ntk->value_len);
+            if (neqn) {
+                snprintf(name, sizeof name, "%s", neqn);
+                free(neqn);
+            } else {
+                size_t nl0 = ntk->value_len;
+                if (nl0 >= sizeof(name)) return NULL;
+                memcpy(name, ntk->value, nl0);
+                name[nl0] = 0;
+            }
             advance_token(parser);
             advance_token(parser);
             XPathToken* at = current_token(parser);
@@ -3576,6 +3637,95 @@ static char* for_encode_binding(int kind, int allow_empty,
     return out;
 }
 
+/* XQuery 3.0 `group by` grouping spec list:
+ *   $var [as Type] [:= ExprSingle]  ("," ...)*  [collation "..."] */
+typedef struct {
+    char** names;
+    XPathASTNode** keys;
+    size_t n, cap;
+} ForGroupSpecs;
+
+static void for_group_specs_free(ForGroupSpecs* g) {
+    if (!g) return;
+    for (size_t i = 0; g->names && i < g->n; i++) free(g->names[i]);
+    free(g->names);
+    for (size_t i = 0; g->keys && i < g->n; i++) ast_node_free(g->keys[i]);
+    free(g->keys);
+    memset(g, 0, sizeof(*g));
+}
+
+static int for_parse_group_specs(XPathParser* parser, ForGroupSpecs* gs) {
+    memset(gs, 0, sizeof(*gs));
+    for (;;) {
+        XPathToken* d = current_token(parser);
+        if (!d || d->type != TOK_DOLLAR) {
+            snprintf(parser->error_msg, sizeof(parser->error_msg),
+                     "Expected '$' grouping variable after group by");
+            return 0;
+        }
+        advance_token(parser);
+        XPathToken* vt = current_token(parser);
+        if (!vt || (vt->type != TOK_NCNAME && vt->type != TOK_QNAME)) {
+            snprintf(parser->error_msg, sizeof(parser->error_msg),
+                     "Expected grouping variable name");
+            return 0;
+        }
+        char* gname = token_to_string(vt);
+        if (!gname) return 0;
+        advance_token(parser);
+        if (ncname_is(current_token(parser), "as", 2)) {
+            advance_token(parser);
+            char* ty = parse_sequence_type(parser);
+            if (!ty) { free(gname); return 0; }
+            free(ty);
+        }
+        XPathASTNode* key = NULL;
+        if (current_token_is(parser, TOK_ASSIGN)) {
+            advance_token(parser);
+            key = parse_expr(parser);
+            if (!key) { free(gname); return 0; }
+        } else {
+            key = ast_node_new(XPATH_AST_VARIABLE_REFERENCE);
+            if (!key) { free(gname); return 0; }
+            key->value = leptris_strdup(gname);
+            if (!key->value) {
+                free(gname);
+                ast_node_free(key);
+                return 0;
+            }
+        }
+        if (gs->n == gs->cap) {
+            size_t nc = gs->cap ? gs->cap * 2 : 4;
+            char** nn = (char**)realloc(gs->names, nc * sizeof(char*));
+            if (nn) gs->names = nn;
+            XPathASTNode** nk = (XPathASTNode**)realloc(
+                gs->keys, nc * sizeof(XPathASTNode*));
+            if (nk) gs->keys = nk;
+            if (!nn || !nk) {
+                free(gname);
+                ast_node_free(key);
+                return 0;
+            }
+            gs->cap = nc;
+        }
+        gs->names[gs->n] = gname;
+        gs->keys[gs->n] = key;
+        gs->n++;
+        if (current_token_is(parser, TOK_COMMA)) {
+            advance_token(parser);
+            continue;
+        }
+        break;
+    }
+    /* Optional `collation "uri"` following the grouping specs. */
+    if (ncname_is(current_token(parser), "collation", 9)) {
+        advance_token(parser);
+        XPathToken* lit = current_token(parser);
+        if (lit && lit->type == TOK_STRING) advance_token(parser);
+    }
+    return 1;
+}
+
 static XPathASTNode* parse_for_expr(XPathParser* parser) {
     /* Extra bindings (multi-binding clause); declared up front so
      * every error path below can free them uniformly. */
@@ -4029,6 +4179,47 @@ static XPathASTNode* parse_for_expr(XPathParser* parser) {
         }
     }
 
+    /* XQuery 3.0 `group by $k := K, ...` grouping spec list. */
+    ForGroupSpecs gs;
+    memset(&gs, 0, sizeof(gs));
+    int has_group = 0;
+    {
+        XPathToken* gt = current_token(parser);
+        if (gt && gt->type == TOK_NCNAME && gt->value_len == 5 &&
+            memcmp(gt->value, "group", 5) == 0) {
+            XPathToken* gt2 = peek_token(parser, 1);
+            if (gt2 && gt2->type == TOK_NCNAME && gt2->value_len == 2 &&
+                memcmp(gt2->value, "by", 2) == 0) {
+                advance_token(parser);
+                advance_token(parser);
+                if (!for_parse_group_specs(parser, &gs)) {
+                    for_group_specs_free(&gs);
+                    ast_node_free(domain);
+                    if (where_ast) ast_node_free(where_ast);
+                    free(var_name);
+                    free(var2_name);
+                    free(pos_name);
+                    xq_free_extra_bindings(x_names, x_poss, x_domains,
+                                           n_x);
+                    return NULL;
+                }
+                has_group = 1;
+            }
+        }
+    }
+    if (has_group && n_x > 0) {
+        snprintf(parser->error_msg, sizeof(parser->error_msg),
+                 "group by with multi-binding for is not supported");
+        for_group_specs_free(&gs);
+        ast_node_free(domain);
+        if (where_ast) ast_node_free(where_ast);
+        free(var_name);
+        free(var2_name);
+        free(pos_name);
+        xq_free_extra_bindings(x_names, x_poss, x_domains, n_x);
+        return NULL;
+    }
+
     /* XQuery 3.0 `order by` — order spec list before RETURN. The
      * keys append to the FOR node AFTER the return child, each
      * followed by a NUMBER flag child: 0 asc / 1 desc, +2 when
@@ -4065,6 +4256,7 @@ static XPathASTNode* parse_for_expr(XPathParser* parser) {
                 free(pos_name);
                 free(ob_keys);
                 free(ob_flags);
+                for_group_specs_free(&gs);
                 xq_free_extra_bindings(x_names, x_poss, x_domains, n_x);
                 return NULL;
             }
@@ -4080,6 +4272,7 @@ static XPathASTNode* parse_for_expr(XPathParser* parser) {
                         ast_node_free(ob_keys[i]);
                     free(ob_keys);
                     free(ob_flags);
+                    for_group_specs_free(&gs);
                     xq_free_extra_bindings(x_names, x_poss, x_domains, n_x);
                     return NULL;
                 }
@@ -4134,6 +4327,7 @@ static XPathASTNode* parse_for_expr(XPathParser* parser) {
                         ast_node_free(ob_keys[i]);
                     free(gk ? gk : ob_keys);
                     free(gf ? gf : ob_flags);
+                    for_group_specs_free(&gs);
                     xq_free_extra_bindings(x_names, x_poss, x_domains, n_x);
                     return NULL;
                 }
@@ -4173,16 +4367,35 @@ static XPathASTNode* parse_for_expr(XPathParser* parser) {
             snprintf(parser->error_msg, sizeof(parser->error_msg),
                      "Expected variable name after count");
             for (size_t i = 0; i < n_cnt; i++) free(cnt_vars[i]);
+            for_group_specs_free(&gs);
             return NULL;
         }
         cnt_vars[n_cnt] = token_to_string(cv);
         if (!cnt_vars[n_cnt]) {
             for (size_t i = 0; i < n_cnt; i++) free(cnt_vars[i]);
+            for_group_specs_free(&gs);
             return NULL;
         }
         advance_token(parser);
         n_cnt++;
     }
+
+        if (has_group && (n_ob > 0 || n_cnt > 0)) {
+            snprintf(parser->error_msg, sizeof(parser->error_msg),
+                     "order by / count after group by is not supported");
+            for (size_t i = 0; i < n_ob; i++) ast_node_free(ob_keys[i]);
+            free(ob_keys);
+            free(ob_flags);
+            for (size_t i = 0; i < n_cnt; i++) free(cnt_vars[i]);
+            for_group_specs_free(&gs);
+            ast_node_free(domain);
+            if (where_ast) ast_node_free(where_ast);
+            free(var_name);
+            free(var2_name);
+            free(pos_name);
+            xq_free_extra_bindings(x_names, x_poss, x_domains, n_x);
+            return NULL;
+        }
 
     XPathASTNode* ret = NULL;
     XPathToken* rt = current_token(parser);
@@ -4211,6 +4424,7 @@ static XPathASTNode* parse_for_expr(XPathParser* parser) {
             free(ob_keys);
             free(ob_flags);
             for (size_t i = 0; i < n_cnt; i++) free(cnt_vars[i]);
+            for_group_specs_free(&gs);
             xq_free_extra_bindings(x_names, x_poss, x_domains, n_x);
             return NULL;
         }
@@ -4227,11 +4441,12 @@ static XPathASTNode* parse_for_expr(XPathParser* parser) {
         free(ob_keys);
         free(ob_flags);
         for (size_t i = 0; i < n_cnt; i++) free(cnt_vars[i]);
+        for_group_specs_free(&gs);
         xq_free_extra_bindings(x_names, x_poss, x_domains, n_x);
         return NULL;
     }
 
-    if (where_ast) {
+    if (where_ast && !has_group) {
         /* if (W, R, ()) — the empty sequence is a zero-child
          * SEQUENCE. */
         XPathASTNode* guard = ast_node_new(XPATH_AST_OPERATOR);
@@ -4245,12 +4460,14 @@ static XPathASTNode* parse_for_expr(XPathParser* parser) {
             free(var_name);
             free(pos_name);
             for (size_t i = 0; i < n_cnt; i++) free(cnt_vars[i]);
+            for_group_specs_free(&gs);
             xq_free_extra_bindings(x_names, x_poss, x_domains, n_x);
             return NULL;
         }
         guard->number_value = (double)XPATH_OP_IF;
         empty->number_value = (double)XPATH_OP_SEQUENCE;
         ast_node_add_child(guard, where_ast);
+        where_ast = NULL;
         ast_node_add_child(guard, ret);
         ast_node_add_child(guard, empty);
         ret = guard;
@@ -4259,14 +4476,17 @@ static XPathASTNode* parse_for_expr(XPathParser* parser) {
     XPathASTNode* node = ast_node_new(XPATH_AST_OPERATOR);
     if (!node) {
         ast_node_free(domain);
+        if (where_ast) ast_node_free(where_ast);
         ast_node_free(ret);
         free(var_name);
         free(pos_name);
         for (size_t i = 0; i < n_cnt; i++) free(cnt_vars[i]);
+        for_group_specs_free(&gs);
         xq_free_extra_bindings(x_names, x_poss, x_domains, n_x);
         return NULL;
     }
-    node->number_value = (double)XPATH_OP_FOR;
+    node->number_value =
+        (double)(has_group ? XPATH_OP_GROUP : XPATH_OP_FOR);
     node->value = for_encode_binding(for_kind, allowing_empty, var_name,
                                      var2_name, pos_name);
     free(var_name);
@@ -4275,8 +4495,10 @@ static XPathASTNode* parse_for_expr(XPathParser* parser) {
     if (!node->value) {
         ast_node_free(node);
         ast_node_free(domain);
+        if (where_ast) ast_node_free(where_ast);
         ast_node_free(ret);
         for (size_t i = 0; i < n_cnt; i++) free(cnt_vars[i]);
+        for_group_specs_free(&gs);
         xq_free_extra_bindings(x_names, x_poss, x_domains, n_x);
         return NULL;
     }
@@ -4292,7 +4514,9 @@ static XPathASTNode* parse_for_expr(XPathParser* parser) {
             for (size_t i = 0; i < n_cnt; i++) free(cnt_vars[i]);
             ast_node_free(node);
             ast_node_free(domain);
+            if (where_ast) ast_node_free(where_ast);
             ast_node_free(ret);
+            for_group_specs_free(&gs);
             xq_free_extra_bindings(x_names, x_poss, x_domains, n_x);
             return NULL;
         }
@@ -4306,9 +4530,47 @@ static XPathASTNode* parse_for_expr(XPathParser* parser) {
         }
         *w = '\0';
     }
+    /* group by: append the grouping variable names as "\x07"-separated
+     * segments to the loop binding header. */
+    if (has_group) {
+        size_t vl = strlen(node->value);
+        size_t extra = 0;
+        for (size_t i = 0; i < gs.n; i++)
+            extra += 1 + strlen(gs.names[i]);
+        char* nv = (char*)realloc(node->value, vl + extra + 1);
+        if (!nv) {
+            for (size_t i = 0; i < n_cnt; i++) free(cnt_vars[i]);
+            ast_node_free(node);
+            ast_node_free(domain);
+            if (where_ast) ast_node_free(where_ast);
+            ast_node_free(ret);
+            for_group_specs_free(&gs);
+            xq_free_extra_bindings(x_names, x_poss, x_domains, n_x);
+            return NULL;
+        }
+        node->value = nv;
+        char* w = nv + vl;
+        for (size_t i = 0; i < gs.n; i++) {
+            size_t nl = strlen(gs.names[i]);
+            *w++ = '\x07';
+            memcpy(w, gs.names[i], nl);
+            w += nl;
+        }
+        *w = '\0';
+    }
     for (size_t i = 0; i < n_cnt; i++) free(cnt_vars[i]);
     ast_node_add_child(node, domain);
     ast_node_add_child(node, ret);
+    if (has_group) {
+        for (size_t i = 0; i < gs.n; i++) {
+            ast_node_add_child(node, gs.keys[i]);
+            gs.keys[i] = NULL;
+        }
+        if (where_ast) {
+            ast_node_add_child(node, where_ast);
+            where_ast = NULL;
+        }
+    }
     /* order-by keys ride after the return child: key, NUMBER-flag
      * pairs (0 asc / 1 desc, +2 for `empty least`) */
     for (size_t i = 0; i < n_ob; i++) {
@@ -4323,6 +4585,7 @@ static XPathASTNode* parse_for_expr(XPathParser* parser) {
     }
     free(ob_keys);
     free(ob_flags);
+    for_group_specs_free(&gs);
     /* Extra bindings fold innermost-last: for $a in A, $b in B
      * return R = FOR(a, [A, FOR(b, [B, R])]). */
     for (size_t i = n_x; i > 0; i--) {
