@@ -412,6 +412,10 @@ typedef struct xslt_pat_step {
                                      variable: the plain (variable-
                                      less) eval cannot bind it — the
                                      exec hook route must run */
+    unsigned pred_pos_mask;       /* bit i: predicate i calls
+                                     position() or last() — evaluated
+                                     with the sibling position/size */
+    unsigned pred_last_mask;      /* bit i: predicate i calls last() */
 } XsltPatStep;
 
 typedef struct xslt_template {
@@ -1257,6 +1261,12 @@ void xslt_type_map_set_attr(XsltTypeMap* m, const void* owner,
                             const char* local, const char* type_name);
 const char* xslt_type_map_lookup_attr(const void* map, const void* owner,
                                       const char* local);
+/* Schema-aware typed kind tests `element(name, T)` / `attribute(name, T)`
+ * (#2784): does the assessed type name derive from the test's type QName
+ * (base_local in base_uri)? */
+int xslt_type_map_type_matches(const void* map, const char* assessed,
+                               const char* base_local,
+                               const char* base_uri);
 
 /* xslt_pattern.c — pattern matching (§5.2). ns carries the owning
  * template's in-scope bindings so prefixed name tests resolve by
@@ -1268,6 +1278,7 @@ int xslt_pattern_matches(const XsltPattern* p, LeptrisElement node,
  * child-axis ladder alternative into per-step name/kind tests
  * with an optional last-step predicate; free with
  * xslt_pattern_steps_free at stylesheet teardown. */
+const char* xslt_pattern_skip_leading_desc(const char* src);
 void xslt_pattern_compile_steps(XsltPattern* p, const char* src);
 void xslt_pattern_steps_free(XsltPattern* p);
 

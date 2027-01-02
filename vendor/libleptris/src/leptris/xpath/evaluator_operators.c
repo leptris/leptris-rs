@@ -386,19 +386,9 @@ static void op_emit_lookup_buf(XPathContext* ctx, XPathNodeSet* out,
 
 /* ---- computed attribute constructors (static and dynamic) ---- */
 
-/* Does an AST subtree contain a computed attribute constructor?
- * The element-constructor evaluator pre-evaluates such expressions
- * (for instance `map:entries(...) ! attribute{...}{...}`) so their
- * attribute carriers join the start tag instead of the content. */
-static int ast_contains_attr_ctor(const XPathASTNode* n) {
-    if (!n) return 0;
-    if (n->type == XPATH_AST_OPERATOR &&
-        (XPathOperatorType)n->number_value == XPATH_OP_ATTRIBUTE_CTOR)
-        return 1;
-    for (size_t i = 0; i < n->child_count; i++)
-        if (ast_contains_attr_ctor(n->children[i])) return 1;
-    return 0;
-}
+/* Attribute-carrier helpers: the element-constructor evaluator
+ * pre-evaluates every content item so attribute carriers and
+ * attribute nodes produced by path steps alike join the start tag. */
 
 static void attr_ctor_append(char** out, size_t* len, size_t* cap,
                              const char* s) {
@@ -646,6 +636,70 @@ static int op_operand_is_agg(struct leptris_xpath_result* r) {
         return 0;
     const char* c = ((XPathTextNode*)nd)->content;
     return c && xpath_carrier_is_agg(c);
+}
+
+/* XPath 4.0 / XQuery 4.0 arithmetic operand typing: a plain xs:string
+ * operand is a TYPE ERROR (XPTY0004), not NaN (fold-left-012 /
+ * fold-right-009: `"" + 1`). Untyped atomics (real nodes, attribute
+ * and pointer carriers, \x03U carriers) still cast to xs:double, and
+ * numeric marks are numeric. */
+/* A plain (untyped/unmarked) carrier text is treated as xs:string for
+ * arithmetic unless it spells a number: the engine's accumulator and
+ * lookup channels carry numeric values unmarked (fn:generate /
+ * array lookups / declared-function params), so a numeric lexical
+ * keeps computing as before. */
+static int op_text_is_numeric_lexical(const char* c) {
+    const char* sp = c ? c : "";
+    while (*sp == ' ' || *sp == '\t' || *sp == '\n' || *sp == '\r')
+        sp++;
+    if (!*sp) return 0;   /* empty string is xs:string */
+    char* end = NULL;
+    errno = 0;
+    (void)strtod(sp, &end);
+    while (end && (*end == ' ' || *end == '\t' || *end == '\n' ||
+                   *end == '\r'))
+        end++;
+    return end && *end == '\0';
+}
+
+static int op_operand_is_string_typed(struct leptris_xpath_result* r) {
+    if (!r) return 0;
+    if (r->type == XPATH_RESULT_STRING) {
+        if (r->atomic_type) {
+            if (strcmp(r->atomic_type, "xs:untypedAtomic") == 0)
+                return 0;
+            if (strcmp(r->atomic_type, "xs:string") == 0) return 1;
+            /* typed atomics (durations, dates, binaries) ride their
+             * own branches or are non-numeric already */
+            return 0;
+        }
+        return !op_text_is_numeric_lexical(r->value.string_value
+                                               ? r->value.string_value
+                                               : "");
+    }
+    if (r->type == XPATH_RESULT_NODESET && r->value.nodeset_value) {
+        XPathNodeSet* ns = r->value.nodeset_value;
+        if (ns->count != 1) return 0;
+        void* nd = ns->nodes[0];
+        if (!nd || (int)XPATH_NODE_TYPE(nd) != (int)LEPTRIS_NODE_TEXT)
+            return 0;
+        const char* c = ((XPathTextNode*)nd)->content;
+        if (!c || c[0] != '\x03') {
+            /* Plain synthetic text: numeric accumulator channel —
+             * numeric lexical stays numeric (fn-apply-05); a
+             * non-numeric text ("") is xs:string and a type error. */
+            return !op_text_is_numeric_lexical(c ? c : "");
+        }
+        if (c[1] == 'U' || c[1] == 'A' || c[1] == 'P' || c[1] == 'E')
+            return 0;
+        if (c[1] == 'N' || c[1] == 'D' || c[1] == 'O') return 0;
+        if (c[1] == 'F' &&
+            !(c[2] == 'R' || (c[2] == 'N' && c[3] == '\x02')))
+            return 0;
+        if (c[1] == 'S' && c[2] == 'E' && c[3] == 'Q') return 0;
+        return 1;
+    }
+    return 0;
 }
 
 /* functions_ext31.c — shared value-level map builder (08). */
@@ -1544,13 +1598,23 @@ int leptris_atom_seq_eq_n(const char* a, const char* b, int nan_equal) {
     }
     /* Typed families (calendar/binary/QName) are comparable only
      * within the same family; mixed marked pairs (family vs
-     * numeric) never eq — both sides strtod to 0.0 otherwise. */
+     * numeric) never eq — both sides strtod to 0.0 otherwise.
+     * xs:hexBinary and xs:base64Binary share the binary value space
+     * (PR2168) and compare by octets across the two families. */
     if (ka && kb && ka != kb) {
+        int a_bin = (ka == 'X' || ka == 'W');
+        int b_bin = (kb == 'X' || kb == 'W');
+        if (a_bin && b_bin)
+            return xpath_binary_lexical_equal(ka == 'W', a + 2,
+                                              kb == 'W', b + 2);
         int na_num = (ka == 'N' || ka == 'F' || ka == 'D');
         int nb_num = (kb == 'N' || kb == 'F' || kb == 'D');
         if (!(na_num && nb_num)) return 0;
     }
     if (ka && ka == kb && strchr("ETtYJKQHXWZdU", ka)) {
+        if (ka == 'X' || ka == 'W')
+            return xpath_binary_lexical_equal(ka == 'W', a + 2,
+                                              kb == 'W', b + 2);
         if (ka == 'Z') {
             /* QName eq is namespace+local; a dual carrier embeds
              * "<lexical>\x1A{uri}local", a stored key is canonical-only.
@@ -1626,6 +1690,14 @@ static char* op_node_raw_text(void* node) {
 /* Order-by key compare: time-shaped keys order by the
  * timezone-normalized instant (cbcl-distinct-values-007). */
 static int ob_key_cmp(const char* ka, const char* kb) {
+    /* binary keys ride a \x03X / \x03W mark: order by octets, not
+     * by lexical text (hexBinary-lt-15 / base64Binary-lt-15). */
+    if (ka && kb && ka[0] == '\x03' && (ka[1] == 'X' || ka[1] == 'W') &&
+        kb[0] == '\x03' && (kb[1] == 'X' || kb[1] == 'W')) {
+        int bc = xpath_binary_compare(ka[1] == 'W', ka + 2,
+                                      kb[1] == 'W', kb + 2);
+        if (bc != -2) return bc;
+    }
     double ta, tb;
     if (leptris_time_norm_seconds(ka, NULL, &ta) &&
         leptris_time_norm_seconds(kb, NULL, &tb))
@@ -1988,6 +2060,15 @@ static int xq_temporal_lex_cmp(int op, const char* lvs, const char* rvs) {
     return -2;
 }
 
+/* xs:hexBinary / xs:base64Binary result classifier for value
+ * comparisons (1 = hexBinary, 2 = base64Binary, 0 = other). */
+static int xp40_binary_kind(const struct leptris_xpath_result* r) {
+    if (!r || r->type != XPATH_RESULT_STRING || !r->atomic_type) return 0;
+    if (strcmp(r->atomic_type, "xs:hexBinary") == 0) return 1;
+    if (strcmp(r->atomic_type, "xs:base64Binary") == 0) return 2;
+    return 0;
+}
+
 /* ---- XPath 4.0 (QT4CG drafts) helpers ---- */
 
 /* 1 when the result is the empty sequence: an empty nodeset, or no
@@ -2238,6 +2319,19 @@ static void xp40_classify_markup_item(Xp40Item* it, const char* raw) {
     }
 }
 
+/* Pointer-carrier item ("\x03P" + 16 hex): classify as the live DOM
+ * node it names so node()/element(name) sequence types match it
+ * (fold-left-009 closure parameter $this as node(), for-each over
+ * element sequences with node()-typed callbacks). */
+static void xp40_classify_node_carrier(Xp40Item* it, const char* raw) {
+    if (it->kind != 0) return;
+    void* np = xpath_carrier_node_of(raw);
+    if (!np) return;
+    it->kind = 3;
+    it->node_tag = (int)XPATH_NODE_TYPE(np);
+    it->node = np;
+}
+
 static int xp40_collect_items(struct leptris_xpath_result* v, Xp40Item** out,
                               size_t* out_n) {
     *out = NULL;
@@ -2261,6 +2355,7 @@ static int xp40_collect_items(struct leptris_xpath_result* v, Xp40Item** out,
                     (mc[2] == '\0' || mc[2] == '\x01' || mc[2] == '\x02'))
                     continue;   /* empty-sequence marker member */
                 xp40_classify_atomic_raw(&it, mc, 1);
+                xp40_classify_node_carrier(&it, mc);
             } else if (tag >= 0) {
                 it.kind = 3;
                 it.seq = 1;
@@ -2326,6 +2421,7 @@ static int xp40_items_from_raw(const char* raw, Xp40Item** out,
             memcpy(arena + o, arr[i], l + 1);
             xp40_classify_atomic_raw(&items[i], arena + o, 1);
             xp40_classify_markup_item(&items[i], arena + o);
+            xp40_classify_node_carrier(&items[i], arena + o);
             o += l + 1;
             free(arr[i]);
         }
@@ -2339,6 +2435,7 @@ static int xp40_items_from_raw(const char* raw, Xp40Item** out,
     if (!items) return 0;
     xp40_classify_atomic_raw(&items[0], raw, 1);
     xp40_classify_markup_item(&items[0], raw);
+    xp40_classify_node_carrier(&items[0], raw);
     *out = items;
     *out_n = 1;
     return 1;
@@ -2347,6 +2444,42 @@ static int xp40_items_from_raw(const char* raw, Xp40Item** out,
 static int xp40_item_matches_type(const Xp40Item* it, const char* type);
 static int xp40_seqtype_matches_items(const Xp40Item* items, size_t n,
                                       const char* ty);
+
+/* Function-conversion test for an xs:string callback parameter: a
+ * node/markup/untypedAtomic argument atomizes to its string value
+ * (and an empty sequence is the empty string), so only a numeric or
+ * boolean atomic or a multi-item sequence is XPTY0004. */
+static int xp40_raw_argv_string_ok(const char* raw);
+
+static int xp40_raw_argv_string_ok(const char* raw) {
+    const char* r = raw ? raw : "";
+    if (strncmp(r, "\x03SEQ", 4) == 0) {
+        char** mem = NULL;
+        size_t mn = 0;
+        if (!xpath_seq_members_of(r, &mem, &mn)) return 1;
+        int ok = mn <= 1;
+        if (ok && mn == 1) ok = xp40_raw_argv_string_ok(mem[0]);
+        for (size_t i = 0; i < mn; i++) free(mem[i]);
+        free(mem);
+        return ok;
+    }
+    if (r[0] == '\x03' && r[1] == 'E' &&
+        (r[2] == '\0' || r[2] == '\x01' || r[2] == '\x02'))
+        return 1;
+    if (xpath_carrier_node_of(r) || r[0] == '<') return 1;
+    if (r[0] == '\x03' && r[1]) {
+        char c1 = r[1];
+        if (c1 == 'N' || c1 == 'O' || c1 == 'D' || c1 == 'B')
+            return 0;
+        if (c1 == 'F' && !(r[2] == 'R' || r[2] == 'P' ||
+                           (r[2] == 'N' && r[3] == '\x02')))
+            return 0;
+        if (c1 == 'U' || c1 == 'A') return 1;
+        if (strchr("XYCWdTEtYJKQHZ", c1)) return 0;
+        return 1;
+    }
+    return 1;  /* plain text is xs:string */
+}
 
 /* Check a raw callback argument string (single item, "\x03SEQ"
  * multi-item carrier, or "\x03E" empty sequence) against a declared
@@ -3192,9 +3325,51 @@ static void xp40_return_type(const char* p, const char* pe, char* out,
 }
 
 static int xp40_type_is_enforced(const char* ty) {
-    return ty && ty[0] &&
-           (ty[0] == '(' || strncmp(ty, "enum(", 5) == 0 ||
-            strncmp(ty, "record(", 7) == 0);
+    if (!ty || !ty[0]) return 0;
+    if (ty[0] == '(') {
+        /* `(function(…) as …)` is a parenthesized function test, not
+         * a union choice type: stay advisory on the raw channel. */
+        if (strncmp(ty + 1, "function(", 9) == 0) return 0;
+        return 1;
+    }
+    return strncmp(ty, "enum(", 5) == 0 ||
+           strncmp(ty, "record(", 7) == 0;
+}
+
+/* Closure annotations enforced on the higher-order callback channel
+ * (xpath_call_function_item): xs:string plus the node-kind tests
+ * (element(name), attribute(...), node(), …) whose mismatch is a
+ * function-conversion error XPTY0004 (fold-left/right-011/013/014,
+ * -010/011/012). Numeric annotations stay advisory (the raw carrier
+ * channel does not track numeric promotion). */
+static int xp40_closure_kind_strict(const char* ty) {
+    if (!ty || !ty[0]) return 0;
+    if (strcmp(ty, "xs:string") == 0) return 1;
+    if (strncmp(ty, "element(", 8) == 0) return 1;
+    if (strncmp(ty, "schema-element(", 15) == 0) return 1;
+    if (strncmp(ty, "attribute(", 10) == 0) return 1;
+    if (strncmp(ty, "schema-attribute(", 17) == 0) return 1;
+    if (strncmp(ty, "document-node(", 14) == 0) return 1;
+    if (strncmp(ty, "comment(", 8) == 0) return 1;
+    if (strncmp(ty, "text(", 5) == 0) return 1;
+    if (strncmp(ty, "processing-instruction(", 23) == 0) return 1;
+    if (strncmp(ty, "namespace-node(", 15) == 0) return 1;
+    if (strcmp(ty, "node()") == 0) return 1;
+    return 0;
+}
+
+/* xs:string return-type conversion: numbers/booleans and non-string
+ * typed atomics fail; strings and nodes (atomized) pass. */
+static int xp40_closure_return_string_ok(struct leptris_xpath_result* out) {
+    if (!out) return 1;
+    if (out->type == XPATH_RESULT_NUMBER || out->type == XPATH_RESULT_BOOLEAN)
+        return 0;
+    if (out->type == XPATH_RESULT_STRING && out->atomic_type &&
+        strcmp(out->atomic_type, "xs:string") != 0 &&
+        strcmp(out->atomic_type, "xs:anyURI") != 0 &&
+        strcmp(out->atomic_type, "xs:untypedAtomic") != 0)
+        return 0;
+    return 1;
 }
 
 static int xp40_result_matches_type(struct leptris_xpath_result* v,
@@ -4506,6 +4681,61 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
         r->value.nodeset_value = out;
         return r;
     }
+    /* XPath 4.0 QName literal `#QName` (zero-child operator; value is
+     * the lexical QName). Forms: `#local`, `#prefix:local` and
+     * `#Q{uri}local`. The result is an xs:QName whose string value
+     * is the lexical form and whose expanded name ({uri}local) rides
+     * decimal_lex, matching the xs:QName()/fn:QName() constructor. */
+    if (op0 == XPATH_OP_QNAME_LITERAL && ast->type == XPATH_AST_OPERATOR) {
+        const char* lex = ast->value ? ast->value : "";
+        const char* uri = "";
+        char* uri_owned = NULL;
+        const char* local = lex;
+        const char* strval = lex;
+        if (lex[0] == 'Q' && lex[1] == '{') {
+            const char* close = strchr(lex + 2, '}');
+            if (!close) return NULL;
+            size_t ul = (size_t)(close - (lex + 2));
+            uri_owned = (char*)malloc(ul + 1);
+            if (!uri_owned) return NULL;
+            memcpy(uri_owned, lex + 2, ul);
+            uri_owned[ul] = 0;
+            uri = uri_owned;
+            local = close + 1;
+            strval = local;
+        } else {
+            const char* colon = strchr(lex, ':');
+            if (colon) {
+                size_t pl = (size_t)(colon - lex);
+                const char* u = xpath_expr_prefix_uri(ctx, lex, pl);
+                if (!u || !u[0]) u = xpath_qname_prefix_uri(ctx, lex, pl);
+                if (!u || !u[0]) {
+                    snprintf(ctx->error_code, sizeof(ctx->error_code),
+                             "XPST0081");
+                    snprintf(ctx->error_msg, sizeof(ctx->error_msg),
+                             "QName literal prefix not bound: %.*s",
+                             (int)pl, lex);
+                    free(uri_owned);
+                    return NULL;
+                }
+                uri = u;
+                local = colon + 1;
+            }
+        }
+        struct leptris_xpath_result* r =
+            xpath_result_new_ctx(ctx, XPATH_RESULT_STRING);
+        if (!r) { free(uri_owned); return NULL; }
+        r->value.string_value = leptris_strdup(strval);
+        r->atomic_type = "xs:QName";
+        {
+            size_t n = strlen(uri) + strlen(local) + 4;
+            r->decimal_lex = (char*)malloc(n);
+            if (r->decimal_lex)
+                snprintf(r->decimal_lex, n, "{%s}%s", uri, local);
+        }
+        free(uri_owned);
+        return r;
+    }
     /* Legal zero-child forms: SEQUENCE (the `()` literal and the
      * where-desugar's else-arm), EMPTY computed constructors
      * (`element n { }`, `attribute n { }`, `text { }`,
@@ -4679,6 +4909,21 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
         if (ast->child_count < 3) return NULL;
         struct leptris_xpath_result* cond = evaluate_expr(ctx, ast->children[0]);
         if (!cond) return NULL;
+        /* Effective boolean value of an atomic item: only boolean,
+         * numeric, string, anyURI and untypedAtomic have one; any
+         * other atomic type (xs:time, xs:date, xs:duration, xs:QName,
+         * …) raises FORG0006 (K-CondExpr-7: if(current-time())). */
+        if (cond->type == XPATH_RESULT_STRING && cond->atomic_type &&
+            strcmp(cond->atomic_type, "xs:string") != 0 &&
+            strcmp(cond->atomic_type, "xs:anyURI") != 0 &&
+            strcmp(cond->atomic_type, "xs:untypedAtomic") != 0) {
+            snprintf(ctx->error_code, sizeof(ctx->error_code), "FORG0006");
+            snprintf(ctx->error_msg, sizeof(ctx->error_msg),
+                     "if condition has no effective boolean value: %s",
+                     cond->atomic_type);
+            xpath_result_free_ctx(ctx, cond);
+            return NULL;
+        }
         int truth = xpath_to_boolean(cond);
         xpath_result_free_ctx(ctx,cond);
         return evaluate_expr(ctx, truth ? ast->children[1]
@@ -5466,6 +5711,49 @@ grp_cleanup:
                             struct leptris_xpath_result* kr =
                                 evaluate_expr(ctx, ast->children[2 + ki * 2]);
                             char* kv = kr ? xpath_to_string(kr) : NULL;
+                            /* binary order-by keys keep their atomic
+                             * family as a \x03X / \x03W mark so the
+                             * comparator orders by octets, not
+                             * lexical text. */
+                            if (kr && kv) {
+                                char bmark = 0;
+                                if (kr->type == XPATH_RESULT_STRING &&
+                                    kr->atomic_type) {
+                                    if (strcmp(kr->atomic_type,
+                                               "xs:hexBinary") == 0)
+                                        bmark = 'X';
+                                    else if (strcmp(kr->atomic_type,
+                                                    "xs:base64Binary") == 0)
+                                        bmark = 'W';
+                                } else if (kr->type == XPATH_RESULT_NODESET &&
+                                           kr->value.nodeset_value &&
+                                           kr->value.nodeset_value->count == 1) {
+                                    void* nd =
+                                        kr->value.nodeset_value->nodes[0];
+                                    const char* c =
+                                        (nd && XPATH_NODE_TYPE(nd) ==
+                                                   LEPTRIS_NODE_TEXT)
+                                            ? ((XPathTextNode*)nd)->content
+                                            : NULL;
+                                    if (c && c[0] == '\x03' &&
+                                        (c[1] == 'X' || c[1] == 'W')) {
+                                        bmark = c[1];
+                                        free(kv);
+                                        kv = leptris_strdup(c + 2);
+                                    }
+                                }
+                                if (bmark && kv) {
+                                    size_t kvl = strlen(kv);
+                                    char* mk = (char*)malloc(kvl + 3);
+                                    if (mk) {
+                                        mk[0] = '\x03';
+                                        mk[1] = bmark;
+                                        memcpy(mk + 2, kv, kvl + 1);
+                                        free(kv);
+                                        kv = mk;
+                                    }
+                                }
+                            }
                             if (n_obit == 0 && kr &&
                                 kr->type == XPATH_RESULT_STRING)
                                 ob_strmask |= 1u << ki;
@@ -7469,7 +7757,12 @@ grp_cleanup:
                 free(car);
                 continue;
             }
-            if (ast_contains_attr_ctor(ca)) {
+            /* Evaluate every content item once here so attribute
+             * nodes produced by path expressions (e.g.
+             * $folder/@name) join the start tag instead of leaking
+             * into the content; the result is cached for the content
+             * pass. */
+            if (1) {
                 struct leptris_xpath_result* r = evaluate_expr(ctx, ca);
                 if (!r) {
                     if (ctx->error_code[0]) {
@@ -7491,6 +7784,19 @@ grp_cleanup:
                     for (size_t k = 0; k < rns->count; k++) {
                         void* rnd = rns->nodes[k];
                         if (!rnd) continue;
+                        if ((int)XPATH_NODE_TYPE(rnd) ==
+                            (int)LEPTRIS_NODE_ATTRIBUTE) {
+                            /* real attribute node from an attribute
+                             * axis/path step: hoist into start tag */
+                            LeptrisAttributeNode* an_ =
+                                (LeptrisAttributeNode*)rnd;
+                            if (an_->name)
+                                element_attr_append(&buf, &len, &cap,
+                                                    an_->name,
+                                                    an_->value
+                                                        ? an_->value : "");
+                            continue;
+                        }
                         if ((int)XPATH_NODE_TYPE(rnd) ==
                             (int)LEPTRIS_NODE_TEXT) {
                             const char* rmc =
@@ -7553,6 +7859,10 @@ grp_cleanup:
                 for (size_t m = 0; m < v->value.nodeset_value->count;
                      m++) {
                     void* mnode = v->value.nodeset_value->nodes[m];
+                    if (mnode &&
+                        (int)XPATH_NODE_TYPE(mnode) ==
+                            (int)LEPTRIS_NODE_ATTRIBUTE)
+                        continue;   /* hoisted into the start tag */
                     if (mnode &&
                         (int)XPATH_NODE_TYPE(mnode) ==
                             (int)LEPTRIS_NODE_TEXT) {
@@ -8741,15 +9051,35 @@ grp_cleanup:
                          * matches the declared parameter count. */
                         m = mc && xpath_carrier_is_fn(mc);
                         if (m) {
-                            const char* close = strchr(base + 9, ')');
-                            size_t arity = 0;
-                            if (close && close > base + 9) {
-                                arity = 1;
-                                for (const char* q = base + 9; q < close;
-                                     q++)
-                                    if (*q == ',') arity++;
+                            int pdepth = 0;
+                            const char* close = NULL;
+                            for (const char* q = base + 9; *q; q++) {
+                                if (*q == '(') pdepth++;
+                                else if (*q == ')') {
+                                    if (pdepth == 0) { close = q; break; }
+                                    pdepth--;
+                                }
                             }
-                            if (xpath_fn_carrier_arity(mc) != arity)
+                            size_t arity = 0;
+                            int any = 0;
+                            int d = 0;
+                            if (close) {
+                                for (const char* q = base + 9;
+                                     q < close; q++) {
+                                    if (*q == '(') d++;
+                                    else if (*q == ')') d--;
+                                    else if (*q == ',' && d == 0) {
+                                        arity++;
+                                        any = 1;
+                                    } else if (d == 0 &&
+                                               !isspace((unsigned char)*q)) {
+                                        any = 1;
+                                    }
+                                }
+                            }
+                            if (any) arity++;
+                            if (!close ||
+                                xpath_fn_carrier_arity(mc) != arity)
                                 m = 0;
                         }
                     } else if (strcmp(base, "array(*)") == 0 ||
@@ -8758,6 +9088,17 @@ grp_cleanup:
                          * decides (#2612 slice 17). */
                         m = base[0] == 'a' ? xpath_carrier_is_array(mc)
                                            : xpath_carrier_is_map(mc);
+                    } else if (strncmp(base, "array(", 6) == 0) {
+                        /* typed array(T) member: reuse the member-type
+                         * matcher (empty arrays satisfy any T
+                         * vacuously — CurlyArray-002 / SquareArray-001
+                         * assert array(*), array(empty-sequence()) and
+                         * array(xs:string) on the empty array). */
+                        Xp40Item ait;
+                        memset(&ait, 0, sizeof(ait));
+                        if (mc) xp40_classify_atomic_raw(&ait, mc, 1);
+                        m = mc && xpath_carrier_is_array(mc) &&
+                            xp40_item_matches_type(&ait, base);
                     } else if (is_untyped_ty) {
                         /* untypedAtomic members: the \x03U-marked
                          * atomized assertion root (fn:data in the
@@ -8800,6 +9141,16 @@ grp_cleanup:
                                        leptris_dur_try_seconds(mc + 2,
                                                                &sv));
                         }
+                    } else if (strcmp(base, "xs:hexBinary") == 0 ||
+                               strcmp(base, "xs:base64Binary") == 0 ||
+                               strcmp(base, "xs:QName") == 0) {
+                        /* binary/QName sequence carriers keep their
+                         * atomic type as the \x03<mark> carrier */
+                        char want = strcmp(base, "xs:hexBinary") == 0
+                                        ? 'X'
+                                    : strcmp(base, "xs:base64Binary") == 0
+                                        ? 'W' : 'Z';
+                        m = mc && mc[0] == '\x03' && mc[1] == want;
                     } else if (is_num_ty) {
                         m = is_num_member;
                         if (m && is_int_ty && mc) {
@@ -8832,6 +9183,11 @@ grp_cleanup:
                         v->atomic_type &&
                         strcmp(v->atomic_type, base) == 0;
                 }
+                else if (strcmp(base, "xs:hexBinary") == 0 ||
+                         strcmp(base, "xs:base64Binary") == 0 ||
+                         strcmp(base, "xs:QName") == 0)
+                    m = v->type == XPATH_RESULT_STRING && v->atomic_type &&
+                        strcmp(v->atomic_type, base) == 0;
                 else if (is_num_ty) {
                     /* Map lookups decode stored numeric marks into a
                      * STRING result carrying atomic_type (#2612 slice
@@ -9452,6 +9808,15 @@ grp_cleanup:
                         mres->value.string_value =
                             leptris_strdup(mbuf);
                 } else if (op == XPATH_OP_DIV && lmo_ok && rmo_ok) {
+                    if (rmo == 0) {
+                        xpath_result_free_ctx(ctx,left);
+                        xpath_result_free_ctx(ctx,right);
+                        snprintf(ctx->error_code, sizeof(ctx->error_code),
+                                 "FOAR0001");
+                        snprintf(ctx->error_msg, sizeof(ctx->error_msg),
+                                 "division by zero");
+                        return NULL;
+                    }
                     mres = xpath_result_new_ctx(ctx, XPATH_RESULT_NUMBER);
                     if (mres)
                         mres->value.number_value = lmo / rmo;
@@ -9473,6 +9838,16 @@ grp_cleanup:
             /* month shift for date/dateTime lexicals */
             if ((op == XPATH_OP_PLUS || op == XPATH_OP_MINUS) &&
                 (lmo_ok != rmo_ok)) {
+                if (op == XPATH_OP_MINUS && lmo_ok) {
+                    /* duration - date/dateTime is XPTY0004 (K-DateAddYMD-3/4) */
+                    xpath_result_free_ctx(ctx,left);
+                    xpath_result_free_ctx(ctx,right);
+                    snprintf(ctx->error_code, sizeof(ctx->error_code),
+                             "XPTY0004");
+                    snprintf(ctx->error_msg, sizeof(ctx->error_msg),
+                             "duration subtraction from date is not defined");
+                    return NULL;
+                }
                 const char* ds = lmo_ok ? rs : ls;
                 double mo = lmo_ok ? lmo : rmo;
                 if (ds && ds[0] >= '0' && ds[0] <= '9') {
@@ -9529,6 +9904,15 @@ grp_cleanup:
                 /* op-date family: date/time/dateTime +- duration */
                 if ((op == XPATH_OP_PLUS || op == XPATH_OP_MINUS) &&
                     (ld != rd)) {
+                    if (op == XPATH_OP_MINUS && ld) {
+                        xpath_result_free_ctx(ctx,left);
+                        xpath_result_free_ctx(ctx,right);
+                        snprintf(ctx->error_code, sizeof(ctx->error_code),
+                                 "XPTY0004");
+                        snprintf(ctx->error_msg, sizeof(ctx->error_msg),
+                                 "duration subtraction from date is not defined");
+                        return NULL;
+                    }
                     const char* ds = ld ? rs : ls;
                     double dsec = ld ? lsec : rsec;
                     if (ds && ds[0] >= '0' && ds[0] <= '9') {
@@ -9607,6 +9991,19 @@ grp_cleanup:
                      "XPTY0004");
             snprintf(ctx->error_msg, sizeof(ctx->error_msg),
                      "arithmetic operand must be numeric");
+            xpath_result_free_ctx(ctx, left);
+            xpath_result_free_ctx(ctx, right);
+            return NULL;
+        }
+        /* XPath 4.0 arithmetic: an xs:string operand is a type error,
+         * not a NaN coercion (fold-left-012 / fold-right-009). */
+        if (ctx->xpath40 &&
+            (op_operand_is_string_typed(left) ||
+             op_operand_is_string_typed(right))) {
+            snprintf(ctx->error_code, sizeof(ctx->error_code),
+                     "XPTY0004");
+            snprintf(ctx->error_msg, sizeof(ctx->error_msg),
+                     "arithmetic operand must be numeric, not a string");
             xpath_result_free_ctx(ctx, left);
             xpath_result_free_ctx(ctx, right);
             return NULL;
@@ -10109,6 +10506,71 @@ grp_cleanup:
             else if ((is_equality_op || ctx->xquery_spelling) &&
                      left->type == XPATH_RESULT_STRING &&
                      right->type == XPATH_RESULT_STRING) {
+                /* xs:hexBinary / xs:base64Binary value comparison
+                 * (PR2168): compare by decoded octets, cross-family
+                 * allowed; a binary value compared with a non-binary
+                 * string is a type error (hexBinary-lt-26). */
+                int lbk = xp40_binary_kind(left);
+                int rbk = xp40_binary_kind(right);
+                if (lbk || rbk) {
+                    /* General comparison: an xs:untypedAtomic operand
+                     * casts to the binary type of the other operand
+                     * (hexBinary-lt-24/gt-24); any other non-binary
+                     * string comparison is a type error
+                     * (hexBinary-lt-26). */
+                    int lu = left->type == XPATH_RESULT_STRING &&
+                             left->atomic_type &&
+                             strcmp(left->atomic_type,
+                                    "xs:untypedAtomic") == 0;
+                    int ru = right->type == XPATH_RESULT_STRING &&
+                             right->atomic_type &&
+                             strcmp(right->atomic_type,
+                                    "xs:untypedAtomic") == 0;
+                    int lfam = lbk ? lbk : ((rbk && lu) ? rbk : 0);
+                    int rfam = rbk ? rbk : ((lbk && ru) ? lbk : 0);
+                    if (!lfam || !rfam) {
+                        snprintf(ctx->error_code,
+                                 sizeof(ctx->error_code), "XPTY0004");
+                        snprintf(ctx->error_msg, sizeof(ctx->error_msg),
+                                 "binary value compared with xs:string");
+                        xpath_result_free_ctx(ctx, left);
+                        xpath_result_free_ctx(ctx, right);
+                        if (result) xpath_result_free_ctx(ctx, result);
+                        return NULL;
+                    }
+                    int bcmp = xpath_binary_compare(
+                        lfam == 2,
+                        left->value.string_value
+                            ? left->value.string_value : "",
+                        rfam == 2,
+                        right->value.string_value
+                            ? right->value.string_value : "");
+                    if (bcmp != -2) {
+                        switch (op) {
+                            case XPATH_OP_EQUAL:
+                                result->value.boolean_value = (bcmp == 0);
+                                break;
+                            case XPATH_OP_NOT_EQUAL:
+                                result->value.boolean_value = (bcmp != 0);
+                                break;
+                            case XPATH_OP_LESS:
+                                result->value.boolean_value = (bcmp < 0);
+                                break;
+                            case XPATH_OP_LESS_EQUAL:
+                                result->value.boolean_value = (bcmp <= 0);
+                                break;
+                            case XPATH_OP_GREATER:
+                                result->value.boolean_value = (bcmp > 0);
+                                break;
+                            default:
+                                result->value.boolean_value = (bcmp >= 0);
+                                break;
+                        }
+                        xpath_result_free_ctx(ctx, left);
+                        xpath_result_free_ctx(ctx, right);
+                        return result;
+                    }
+                }
                 /* Canonical comparison lexical: QName atoms keep the
                  * lexical in string_value (the F&O string value) and
                  * the resolved "{uri}local" expanded name in
@@ -10653,6 +11115,16 @@ struct leptris_xpath_result* xpath_call_function_item(
             p = en;
         }
         const char* atype = NULL;
+        if (found && found[0] == '\x05') {
+            /* A member that is itself a sequence rides the "\x05"
+             * frame (SquareArray-007: [local:fun()](1) must return
+             * the member sequence (1,2,3,4,5)). */
+            struct leptris_xpath_result* seqr =
+                xpath_map_decode_seq_value(found);
+            free(found);
+            if (seqr) return seqr;
+            found = leptris_strdup("");
+        }
         if (found) {
             char* clean = xpath_map_value_decode_atom(found, &atype);
             if (clean) { free(found); found = clean; }
@@ -11112,8 +11584,10 @@ struct leptris_xpath_result* xpath_call_function_item(
         char ptype[512];
         xp40_param_type(param, ne, ptype, sizeof(ptype));
         if (ai < argc && argv && argv[ai] && ptype[0] &&
-            strcmp(ptype, "xs:string") == 0 &&
-            !xp40_raw_argv_matches_type(argv[ai], ptype)) {
+            xp40_closure_kind_strict(ptype) &&
+            !(strcmp(ptype, "xs:string") == 0
+                  ? xp40_raw_argv_string_ok(argv[ai])
+                  : xp40_raw_argv_matches_type(argv[ai], ptype))) {
             for (size_t z = 0; z < bound; z++) {
                 XPathVariable* pv = xpath_variable_set_get(
                     ctx->variable_set, saved_names[z]);
@@ -11233,6 +11707,29 @@ struct leptris_xpath_result* xpath_call_function_item(
     ctx->context_node = saved_fn_node;
     ctx->context_position = saved_fn_pos;
     ctx->context_size = saved_fn_size;
+    /* Declared return type (xs:string / node kind tests / P3
+     * enforced types) is checked on the callback channel. */
+    {
+        char fn_rtype[512];
+        xp40_return_type(p, pe, fn_rtype, sizeof(fn_rtype));
+        int ret_bad = 0;
+        if (out && fn_rtype[0]) {
+            if (strcmp(fn_rtype, "xs:string") == 0)
+                ret_bad = !xp40_closure_return_string_ok(out);
+            else if (xp40_type_is_enforced(fn_rtype) ||
+                     xp40_closure_kind_strict(fn_rtype))
+                ret_bad = !xp40_result_matches_type(out, fn_rtype);
+        }
+        if (ret_bad) {
+            xpath_result_free_ctx(ctx, out);
+            out = NULL;
+            snprintf(ctx->error_code, sizeof(ctx->error_code),
+                     "XPTY0004");
+            snprintf(ctx->error_msg, sizeof(ctx->error_msg),
+                     "result does not match declared type %s",
+                     fn_rtype);
+        }
+    }
 
     param = p;
     size_t bi = 0;

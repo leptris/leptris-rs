@@ -339,8 +339,12 @@ static XPathTokenType check_keyword(const char* str, size_t len, int peek_ahead,
         if (len == 4 && strncmp(str, "self", 4) == 0) return TOK_SELF;
     }
 
-    /* Check for node type tests (must be followed by '(') */
-    if (peek_ahead && lexer->pos < lexer->end && *lexer->pos == '(') {
+    /* Check for node type tests (must be followed by '('). An XQuery
+     * comment start `(:` is NOT a call paren: `comment(: c:){"x"}`
+     * (K2-XQueryComment-3) spells the computed comment constructor
+     * with a comment between the keyword and its brace. */
+    if (peek_ahead && lexer->pos < lexer->end && *lexer->pos == '(' &&
+        !(lexer->pos + 1 < lexer->end && lexer->pos[1] == ':')) {
         if (len == 7 && strncmp(str, "comment", 7) == 0) return TOK_COMMENT;
         if (len == 4 && strncmp(str, "text", 4) == 0) return TOK_TEXT;
         if (len == 4 && strncmp(str, "node", 4) == 0) return TOK_NODE;
@@ -379,6 +383,18 @@ XPathToken xpath_lexer_next_token(XPathLexer* lexer) {
         token.type = TOK_EOF;
         token.value = lexer->pos;
         token.value_len = 0;
+        return token;
+    }
+
+    /* XPath 4.0 Unicode division operator ÷ (U+00F7, UTF-8 C3 B7). */
+    if (lexer->end - lexer->pos >= 2 &&
+        (unsigned char)lexer->pos[0] == 0xC3 &&
+        (unsigned char)lexer->pos[1] == 0xB7) {
+        token.type = TOK_DIV;
+        token.value = lexer->pos;
+        token.value_len = 2;
+        lexer->pos += 2;
+        lexer->column += 2;
         return token;
     }
 

@@ -161,15 +161,22 @@ static int parse_pat_step(const char** pp, const char* end,
         blen = (size_t)(p - body);
         while (blen && (body[0] == ' ')) { body++; blen--; }
         while (blen && body[blen-1] == ' ') blen--;
-        /* Pattern predicates are positional over the node-list being
-         * PROCESSED (§11.5) — position()/last() here do not mean
-         * the singleton context the fast path evaluates in. Any
-         * mention disqualifies the fast path for this pattern. */
-        for (size_t k = 0; k + 8 <= blen; k++) {
-            if (strncmp(body + k, "position(", 9) == 0 ||
+        /* Pattern predicates are positional over the node-list the
+         * step's axis produces: position()/last() see the sibling
+         * list, not the singleton context. Record which predicates
+         * depend on that position/size so step_matches_at evaluates
+         * them with the computed sibling position and size
+         * (leptris#2800; the earlier k+8<=blen guard also missed
+         * short [last()] bodies). */
+        unsigned posdep = 0, lastdep = 0;
+        for (size_t k = 0; k < blen; k++) {
+            if (blen - k >= 9 &&
+                strncmp(body + k, "position(", 9) == 0)
+                posdep = 1;
+            if (blen - k >= 5 &&
                 strncmp(body + k, "last(", 5) == 0) {
-                pat_step_free(s);
-                return 0;
+                posdep = 1;
+                lastdep = 1;
             }
         }
         dup = (char*)malloc(blen + 1);
@@ -191,7 +198,10 @@ static int parse_pat_step(const char** pp, const char* end,
                 return 0;
             }
             s->preds = np;
+            int idx = s->n_preds;
             s->preds[s->n_preds++] = c;
+            if (posdep) s->pred_pos_mask |= 1u << idx;
+            if (lastdep) s->pred_last_mask |= 1u << idx;
         }
         p++;   /* past ']' */
         while (p < end && (*p == ' ' || *p == '\t')) p++;
@@ -201,9 +211,32 @@ static int parse_pat_step(const char** pp, const char* end,
     return 1;
 }
 
+/* XSLT match patterns: a leading '//' is the XPath abbreviation for
+ * /descendant-or-self::node()/ — as a pattern it constrains nothing
+ * beyond the relative steps that follow (any node's parent is in the
+ * document's descendant-or-self axis, and /.../child:: selects the
+ * root element from the document node). Strip it before compiling or
+ * evaluating the expression so a leading-double-slash wildcard pattern
+ * like the doc-container example takes the same relative compiled-
+ * ladder route as the bare *[local-name()='doc-container'] form;
+ * previously the general ladder re-evaluated the absolute descendant
+ * path once per ancestor rung of every candidate node (O(N^2);
+ * leptris#2800). */
+const char* xslt_pattern_skip_leading_desc(const char* src) {
+    if (!src) return src;
+    const char* p = src;
+    while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') p++;
+    if (p[0] == '/' && p[1] == '/' && p[2] != '/') {
+        p += 2;
+        while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') p++;
+        if (*p) return p;
+    }
+    return src;
+}
+
 void xslt_pattern_compile_steps(XsltPattern* p, const char* src) {
     if (!p || !src) return;
-    const char* q = src;
+    const char* q = xslt_pattern_skip_leading_desc(src);
     while (*q == ' ') q++;
     if (!*q) return;
     p->steps_absolute = (*q == '/');
@@ -335,6 +368,107 @@ static int step_position_matches(const XsltPatStep* s, LeptrisNodeRef n,
     return !seen_n && num == 1.0; /* n not in the chain: the old pos=1 */
 }
 
+/* Evaluate a non-positional predicate pi on sibling c for the active-
+ * list scan: 1 true, 0 false, -1 undetermined (numeric predicate
+ * result — the position of c is not computed for sibling scans). */
+static int step_pred_plain_at(const XsltPatStep* s, int pi,
+                              LeptrisNodeRef c, LeptrisDocument doc,
+                              LeptrisXPathNsSet ns,
+                              XsltPatternEvalFn hook, void* ud) {
+    LeptrisXPathCompiled pred = s->preds[pi];
+    struct leptris_xpath_result* r;
+    if (s->preds_have_vars) {
+        if (!hook) return -1;
+        r = hook(ud, pred, doc, (LeptrisElement)c);
+    } else {
+        r = ns ? leptris_xpath_compiled_eval_ns(pred, doc,
+                                                (LeptrisElement)c, ns)
+               : leptris_xpath_compiled_eval_plain(pred, doc,
+                                                   (LeptrisElement)c);
+    }
+    if (!r) return 0;
+    if (r->type == XPATH_RESULT_NUMBER) {
+        leptris_xpath_result_free(r);
+        return -1;
+    }
+    int m = xpath_to_boolean(r) ? 1 : 0;
+    leptris_xpath_result_free(r);
+    return m;
+}
+
+/* Evaluate a position-dependent predicate pi at n with the sibling
+ * proximity position/size: 1 true, 0 false, -1 undetermined (the hook
+ * route has no position/size binding). */
+static int step_pred_pos_at(const XsltPatStep* s, int pi,
+                            LeptrisNodeRef n, LeptrisDocument doc,
+                            LeptrisXPathNsSet ns, size_t pos,
+                            size_t size) {
+    if (s->preds_have_vars) return -1;
+    LeptrisXPathCompiled pred = s->preds[pi];
+    struct leptris_xpath_result* r =
+        leptris_xpath_compiled_eval_ctx(
+            pred, doc, (LeptrisElement)n,
+            (struct leptris_xpath_ns_map*)ns, NULL, pos, size);
+    if (!r) return 0;
+    if (r->type == XPATH_RESULT_NUMBER) {
+        double num = leptris_xpath_result_number(r);
+        leptris_xpath_result_free(r);
+        return ((double)pos == num) ? 1 : 0;
+    }
+    int m = xpath_to_boolean(r) ? 1 : 0;
+    leptris_xpath_result_free(r);
+    return m;
+}
+
+/* Proximity position and list size of node n at predicate index pi:
+ * siblings matching the step's node test filtered by the earlier
+ * predicates. Returns 1 with the position and size outputs set, 0
+ * when n is not in the list, -1 undetermined (an earlier predicate is
+ * positional or produced a numeric result — the general ladder
+ * decides). */
+static int step_active_position(const XsltPatStep* s, int pi,
+                                LeptrisNodeRef n, LeptrisDocument doc,
+                                LeptrisXPathNsSet ns,
+                                XsltPatternEvalFn hook, void* ud,
+                                size_t* out_pos, size_t* out_size) {
+    if (s->is_attr) return -1;
+    if (pi > 0 && (s->pred_pos_mask & ((1u << pi) - 1u))) return -1;
+    int need_size = pi >= 0 && ((s->pred_last_mask >> pi) & 1u);
+    LeptrisElement parent = leptris_node_parent_inline(n);
+    if (!parent) {
+        *out_pos = 1;
+        *out_size = 1;
+        return 1;
+    }
+    size_t pos = 0, total = 0;
+    int found = 0;
+    for (LeptrisNodeRef c = (LeptrisNodeRef)leptris_elem_first_child(parent);
+         c; c = (LeptrisNodeRef)leptris_tree_node_next_sibling(c)) {
+        if (step_nodetest_at(s, c, ns) != 1) continue;
+        if (c == n) {
+            total++;
+            pos = total;
+            found = 1;
+            if (!need_size) break;
+            continue;
+        }
+        if (pi > 0) {
+            int ok = 1;
+            for (int k = 0; k < pi && ok == 1; k++) {
+                int r = step_pred_plain_at(s, k, c, doc, ns, hook, ud);
+                if (r == -1) return -1;
+                ok = r;
+            }
+            if (ok != 1) continue;
+        }
+        total++;
+    }
+    if (!found) return 0;
+    *out_pos = pos;
+    *out_size = total;
+    return 1;
+}
+
 /* One ladder step against one node: node test + predicate. 1 match,
  * 0 no match, -1 undetermined (the general ladder decides). */
 static int step_matches_at(const XsltPatStep* s, LeptrisNodeRef n,
@@ -344,7 +478,20 @@ static int step_matches_at(const XsltPatStep* s, LeptrisNodeRef n,
     if (nt != 1) return nt;
     for (int pi = 0; pi < s->n_preds; pi++) {
         LeptrisXPathCompiled pred = s->preds[pi];
+        int posdep = (s->pred_pos_mask >> pi) & 1u;
         struct leptris_xpath_result* r;
+        if (posdep) {
+            if (s->is_attr) return -1;
+            size_t pos = 0, size = 0;
+            int ap = step_active_position(s, pi, n, doc, ns, hook, ud,
+                                          &pos, &size);
+            if (ap == -1) return -1;
+            if (ap == 0) return 0;
+            int m = step_pred_pos_at(s, pi, n, doc, ns, pos, size);
+            if (m == -1) return -1;
+            if (m == 0) return 0;
+            continue;
+        }
         if (s->preds_have_vars) {
             if (!hook) return -1;   /* no variable route here */
             /* Variables resolve through the exec hook (template
@@ -362,24 +509,30 @@ static int step_matches_at(const XsltPatStep* s, LeptrisNodeRef n,
                    : leptris_xpath_compiled_eval_plain(pred, doc,
                                                        (LeptrisElement)n);
         }
-        int m;
         if (!r) return 0;
         if (r->type == XPATH_RESULT_NUMBER) {
-            double num;
-            if (s->is_attr || pi != 0) {
-                /* attribute order — or a position over the node-set
-                 * a preceding predicate filters: general ladder */
-                leptris_xpath_result_free(r);
-                return -1;
-            }
-            /* A numeric predicate is true iff the context position
-             * equals the number (§2.4). */
-            num = leptris_xpath_result_number(r);
+            double num = leptris_xpath_result_number(r);
             leptris_xpath_result_free(r);
-            if (!step_position_matches(s, n, ns, num)) return 0;
+            if (s->is_attr) return -1;
+            if (pi == 0) {
+                /* A numeric predicate is true iff the context position
+                 * equals the number (§2.4); on the first predicate the
+                 * list is the step's node-test siblings. */
+                if (!step_position_matches(s, n, ns, num)) return 0;
+                continue;
+            }
+            /* After earlier predicates: position within the filtered
+             * sibling list (the general ladder decides when an earlier
+             * predicate is positional/numeric). */
+            size_t pos = 0, size = 0;
+            int ap = step_active_position(s, pi, n, doc, ns, hook, ud,
+                                          &pos, &size);
+            if (ap == -1) return -1;
+            if (ap == 0) return 0;
+            if ((double)pos != num) return 0;
             continue;
         }
-        m = xpath_to_boolean(r) ? 1 : 0;
+        int m = xpath_to_boolean(r) ? 1 : 0;
         leptris_xpath_result_free(r);
         if (!m) return 0;
     }
