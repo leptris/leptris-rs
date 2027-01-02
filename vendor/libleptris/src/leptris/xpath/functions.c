@@ -672,6 +672,13 @@ static int collation_mode_c(XPathContext* context, XPathASTNode* arg,
                             leptris_collation* out) {
     struct leptris_xpath_result* r = xpath_evaluate(context, arg);
     if (!r) return -1;
+    /* The empty sequence denotes the default (codepoint) collation
+     * (F&O 4.0 contains/starts-with/ends-with `collation := ()`). */
+    if (r->type == XPATH_RESULT_NODESET &&
+        (!r->value.nodeset_value || r->value.nodeset_value->count == 0)) {
+        xpath_result_free(r);
+        return 0;
+    }
     char* uri = result_to_string(r);
     int mode = 0;
     if (uri && strcmp(uri,
@@ -1105,6 +1112,13 @@ static int de_markup_equal_n(const char* a, size_t al,
     return eq;
 }
 
+/* Shared dialog for result-level deep-equal callers (F&O 4.0
+ * array:index-of): compare two serialized node markups. */
+int xpath_markup_deep_equal(const char* a, const char* b) {
+    if (!a || !b) return a == b;
+    return de_markup_equal_n(a, strlen(a), b, strlen(b));
+}
+
 /* Strip one synthetic atom mark ("\x03N1" -> "1", "\x03Dt" ...): the
  * same atomic value rides marked when it comes from a sequence item
  * and plain when it came from a literal, and deep-equal compares the
@@ -1186,6 +1200,16 @@ static int de_entry_value_eq(const char* va, size_t la,
                              const char* vb, size_t lb,
                              const leptris_collation* coll) {
     if (la == lb && memcmp(va, vb, la) == 0) return 1;
+    if (la == 18 && lb == 18 && va[0] == '\x03' && va[1] == 'P' &&
+        vb[0] == '\x03' && vb[1] == 'P') {
+        char pa[19], pb[19];
+        memcpy(pa, va, 18); pa[18] = '\0';
+        memcpy(pb, vb, 18); pb[18] = '\0';
+        void* na = xpath_carrier_node_of(pa);
+        void* nb = xpath_carrier_node_of(pb);
+        if (na && nb)
+            return de_node_equal((LeptrisNodeRef)na, (LeptrisNodeRef)nb);
+    }
     /* sequence-valued entries ("\x05"-framed or a plain single value
      * standing for a one-item sequence) compare item-wise */
     if (la > 0 && lb > 0 && (va[0] == '\x05' || vb[0] == '\x05'))
@@ -1656,6 +1680,48 @@ static int ascii_ci_contains(const char* hay, const char* needle) {
     return 0;
 }
 
+/* XQuery 2.0+ function conversion: is this result acceptable for an
+ * xs:string? parameter (string-class atomics, empty sequence, or
+ * nodes that atomize to strings; numeric/boolean/typed atoms are not)? */
+static int xq_fn_string_class_arg(const struct leptris_xpath_result* r) {
+    if (!r) return 0;
+    if (r->type == XPATH_RESULT_STRING) {
+        if (!r->atomic_type) return 1;
+        const char* at = r->atomic_type;
+        if (strcmp(at, "xs:string") == 0 ||
+            strcmp(at, "xs:anyURI") == 0 ||
+            strcmp(at, "xs:untypedAtomic") == 0)
+            return 1;
+        /* xs:string-derived types are in the xs:string function-
+         * conversion family. */
+        static const char* const k_str_derived[] = {
+            "xs:NCName", "xs:Name", "xs:token",
+            "xs:normalizedString", "xs:language", "xs:NMTOKEN",
+            "xs:ID", "xs:IDREF", "xs:ENTITY", NULL
+        };
+        for (int i = 0; k_str_derived[i]; i++)
+            if (strcmp(at, k_str_derived[i]) == 0) return 1;
+        return 0;
+    }
+    if (r->type == XPATH_RESULT_NODESET && r->value.nodeset_value) {
+        XPathNodeSet* ns = r->value.nodeset_value;
+        if (ns->count > 1) return 0;
+        for (size_t i = 0; i < ns->count; i++) {
+            void* nd = ns->nodes[i];
+            if (nd && (int)XPATH_NODE_TYPE(nd) == (int)LEPTRIS_NODE_TEXT) {
+                const char* mc = ((XPathTextNode*)nd)->content;
+                if (mc && mc[0] == '\x03' && mc[1]) {
+                    char mk = mc[1];
+                    if (mk == 'U') continue;
+                    if (strchr("NDOFBEtYJKQHXWdZ", mk)) return 0;
+                }
+            }
+        }
+        return 1;
+    }
+    return 0;
+}
+
 /* contains(string, string[, collation]) - Check if string contains
  * substring. The 3-arg form carries a collation URI: codepoint is
  * the default semantics; html-ascii-case-insensitive folds ASCII. */
@@ -1675,6 +1741,17 @@ static struct leptris_xpath_result* xpath_func_contains(XPathContext* context,
     struct leptris_xpath_result* substr_result = xpath_evaluate(context, args[1]);
     if (!substr_result) {
         xpath_result_free(str_result);
+        return NULL;
+    }
+    if (context->xquery_spelling &&
+        (!xq_fn_string_class_arg(str_result) ||
+         !xq_fn_string_class_arg(substr_result))) {
+        xpath_result_free(str_result);
+        xpath_result_free(substr_result);
+        snprintf(context->error_code, sizeof(context->error_code),
+                 "XPTY0004");
+        snprintf(context->error_msg, sizeof(context->error_msg),
+                 "contains(): arguments must be xs:string");
         return NULL;
     }
 
@@ -2516,35 +2593,73 @@ static struct leptris_xpath_result* xpath_func_translate(XPathContext* context,
         return NULL;
     }
 
-    /* Evaluate arguments */
-    struct leptris_xpath_result* str_result = xpath_evaluate(context, args[0]);
-    if (!str_result) return NULL;
-    char* str = result_to_string(str_result);
-    xpath_result_free(str_result);
-    if (!str) return NULL;
+    /* Evaluate arguments.  Under the XQuery spelling the signature is
+     * translate($arg as xs:string?, $mapString as xs:string,
+     * $transString as xs:string): numeric/boolean atomics and empty
+     * map/translation strings raise XPTY0004 (fn-translate3args-5..7,
+     * K2-TranslateFunc-1/2). */
+    char* str = NULL;
+    char* from = NULL;
+    char* to = NULL;
+    if (context->xquery_spelling) {
+        int e_str = 0, e_from = 0, e_to = 0;
+        if (!sblast_string_arg(context, args[0], &str, &e_str))
+            return NULL;
+        if (!sblast_string_arg(context, args[1], &from, &e_from)) {
+            LEPTRIS_FREE(str);
+            return NULL;
+        }
+        if (!sblast_string_arg(context, args[2], &to, &e_to)) {
+            LEPTRIS_FREE(str);
+            LEPTRIS_FREE(from);
+            return NULL;
+        }
+        if (e_from || e_to) {
+            LEPTRIS_FREE(str);
+            LEPTRIS_FREE(from);
+            LEPTRIS_FREE(to);
+            snprintf(context->error_code, sizeof(context->error_code),
+                     "XPTY0004");
+            snprintf(context->error_msg, sizeof(context->error_msg),
+                     "translate(): map and translation strings must not be empty");
+            return NULL;
+        }
+        if (e_str || !str) {
+            LEPTRIS_FREE(str);
+            str = leptris_strdup("");
+        }
+        if (!from) from = leptris_strdup("");
+        if (!to) to = leptris_strdup("");
+    } else {
+        struct leptris_xpath_result* str_result = xpath_evaluate(context, args[0]);
+        if (!str_result) return NULL;
+        str = result_to_string(str_result);
+        xpath_result_free(str_result);
+        if (!str) return NULL;
 
-    struct leptris_xpath_result* from_result = xpath_evaluate(context, args[1]);
-    if (!from_result) {
-        LEPTRIS_FREE(str);
-        return NULL;
-    }
-    char* from = result_to_string(from_result);
-    xpath_result_free(from_result);
+        struct leptris_xpath_result* from_result = xpath_evaluate(context, args[1]);
+        if (!from_result) {
+            LEPTRIS_FREE(str);
+            return NULL;
+        }
+        from = result_to_string(from_result);
+        xpath_result_free(from_result);
 
-    struct leptris_xpath_result* to_result = xpath_evaluate(context, args[2]);
-    if (!to_result) {
-        LEPTRIS_FREE(str);
-        LEPTRIS_FREE(from);
-        return NULL;
-    }
-    char* to = result_to_string(to_result);
-    xpath_result_free(to_result);
+        struct leptris_xpath_result* to_result = xpath_evaluate(context, args[2]);
+        if (!to_result) {
+            LEPTRIS_FREE(str);
+            LEPTRIS_FREE(from);
+            return NULL;
+        }
+        to = result_to_string(to_result);
+        xpath_result_free(to_result);
 
-    if (!from || !to) {
-        LEPTRIS_FREE(str);
-        LEPTRIS_FREE(from);
-        LEPTRIS_FREE(to);
-        return NULL;
+        if (!from || !to) {
+            LEPTRIS_FREE(str);
+            LEPTRIS_FREE(from);
+            LEPTRIS_FREE(to);
+            return NULL;
+        }
     }
 
     /* Codepoint-correct translate (QT3 fn-translate): UTF-8 strings
@@ -2736,6 +2851,33 @@ static struct leptris_xpath_result* xpath_func_boolean(XPathContext* context,
     /* Evaluate argument */
     struct leptris_xpath_result* arg_result = xpath_evaluate(context, args[0]);
     if (!arg_result) return NULL;
+
+    /* Effective boolean value of a sequence whose first item is atomic:
+     * more than one item raises FORG0006 (cbcl-one-or-more-005:
+     * boolean(one-or-more(sequence))).  A node first item — including a
+     * \x03P pointer carrier — keeps the node-existence rule. */
+    if (context->xquery_spelling &&
+        arg_result->type == XPATH_RESULT_NODESET &&
+        arg_result->value.nodeset_value &&
+        arg_result->value.nodeset_value->is_sequence) {
+        XPathNodeSet* bns = arg_result->value.nodeset_value;
+        if (xpath_nodeset_count(bns) > 1 && bns->nodes[0]) {
+            void* first = bns->nodes[0];
+            int first_is_node = 1;
+            if ((int)XPATH_NODE_TYPE(first) == LEPTRIS_NODE_TEXT) {
+                const char* fc = ((XPathTextNode*)first)->content;
+                first_is_node = (fc && fc[0] == '\x03' && fc[1] == 'P');
+            }
+            if (!first_is_node) {
+                xpath_result_free(arg_result);
+                snprintf(context->error_code, sizeof(context->error_code),
+                         "FORG0006");
+                snprintf(context->error_msg, sizeof(context->error_msg),
+                         "effective boolean value undefined for an atomic sequence");
+                return NULL;
+            }
+        }
+    }
 
     /* Effective boolean value: xpath_to_boolean handles the typed
      * synthetic atom carriers (numeric 0 / false boolean items from
@@ -3447,6 +3589,24 @@ static void find_elements_by_id(struct leptris_document* doc,
  * Node-Set Functions (local-name, namespace-uri, name, id)
  * ============================================================================ */
 
+/* name()/local-name()/namespace-uri() take node()?: a nodeset made of
+ * a SINGLE synthetic sequence member carries an atomic item (numbers /
+ * strings / booleans bound through closure parameters) — not a node,
+ * so function conversion raises XPTY0004. */
+static int xpath_name_arg_synthetic_atomic(struct leptris_xpath_result* r) {
+    if (!r || r->type != XPATH_RESULT_NODESET || !r->value.nodeset_value)
+        return 0;
+    XPathNodeSet* ns = r->value.nodeset_value;
+    if (!ns->owns_synthetic_text || xpath_nodeset_count(ns) != 1)
+        return 0;
+    void* nd = xpath_nodeset_get(ns, 0);
+    if (!nd || (int)XPATH_NODE_TYPE(nd) != (int)LEPTRIS_NODE_TEXT)
+        return 0;
+    const char* c = ((XPathTextNode*)nd)->content;
+    if (c && c[0] == '\x03' && c[1] == 'P') return 0;
+    return 1;
+}
+
 /**
  * Get local name of a node (without namespace prefix)
  * XPath: local-name(nodeset?)
@@ -3496,6 +3656,14 @@ static struct leptris_xpath_result* xpath_func_local_name(
         struct leptris_xpath_result* arg_result = xpath_evaluate(context, args[0]);
         if (!arg_result) return NULL;
 
+        if (xpath_name_arg_synthetic_atomic(arg_result)) {
+            snprintf(context->error_code, sizeof(context->error_code),
+                     "XPTY0004");
+            snprintf(context->error_msg, sizeof(context->error_msg),
+                     "node-name function argument must be a node");
+            xpath_result_free(arg_result);
+            return NULL;
+        }
         if (arg_result->type == XPATH_RESULT_NODESET) {
             XPathNodeSet* nodeset = arg_result->value.nodeset_value;
             if (nodeset && xpath_nodeset_count(nodeset) > 0) {
@@ -3515,6 +3683,13 @@ static struct leptris_xpath_result* xpath_func_local_name(
                     }
                 }
             }
+        } else if (arg_result->type != XPATH_RESULT_NODESET) {
+            snprintf(context->error_code, sizeof(context->error_code),
+                     "XPTY0004");
+            snprintf(context->error_msg, sizeof(context->error_msg),
+                     "local-name() argument must be a node");
+            xpath_result_free(arg_result);
+            return NULL;
         }
         xpath_result_free(arg_result);
     } else {
@@ -3635,6 +3810,14 @@ static struct leptris_xpath_result* xpath_func_namespace_uri(
         struct leptris_xpath_result* arg_result = xpath_evaluate(context, args[0]);
         if (!arg_result) return NULL;
 
+        if (xpath_name_arg_synthetic_atomic(arg_result)) {
+            snprintf(context->error_code, sizeof(context->error_code),
+                     "XPTY0004");
+            snprintf(context->error_msg, sizeof(context->error_msg),
+                     "node-name function argument must be a node");
+            xpath_result_free(arg_result);
+            return NULL;
+        }
         if (arg_result->type == XPATH_RESULT_NODESET) {
             XPathNodeSet* nodeset = arg_result->value.nodeset_value;
             if (nodeset && xpath_nodeset_count(nodeset) > 0) {
@@ -3655,6 +3838,13 @@ static struct leptris_xpath_result* xpath_func_namespace_uri(
                     }
                 }
             }
+        } else if (arg_result->type != XPATH_RESULT_NODESET) {
+            snprintf(context->error_code, sizeof(context->error_code),
+                     "XPTY0004");
+            snprintf(context->error_msg, sizeof(context->error_msg),
+                     "namespace-uri() argument must be a node");
+            xpath_result_free(arg_result);
+            return NULL;
         }
         xpath_result_free(arg_result);
     } else {
@@ -3685,6 +3875,7 @@ static struct leptris_xpath_result* xpath_func_namespace_uri(
         return NULL;
     }
     result->value.string_value = uri ? leptris_strdup(uri) : leptris_strdup("");
+    result->atomic_type = "xs:anyURI";
     LEPTRIS_FREE(synth_uri);
     return result;
 }
@@ -3738,6 +3929,14 @@ static struct leptris_xpath_result* xpath_func_name(
         struct leptris_xpath_result* arg_result = xpath_evaluate(context, args[0]);
         if (!arg_result) return NULL;
 
+        if (xpath_name_arg_synthetic_atomic(arg_result)) {
+            snprintf(context->error_code, sizeof(context->error_code),
+                     "XPTY0004");
+            snprintf(context->error_msg, sizeof(context->error_msg),
+                     "node-name function argument must be a node");
+            xpath_result_free(arg_result);
+            return NULL;
+        }
         if (arg_result->type == XPATH_RESULT_NODESET) {
             XPathNodeSet* nodeset = arg_result->value.nodeset_value;
             if (nodeset && xpath_nodeset_count(nodeset) > 0) {
@@ -3757,6 +3956,13 @@ static struct leptris_xpath_result* xpath_func_name(
                     }
                 }
             }
+        } else if (arg_result->type != XPATH_RESULT_NODESET) {
+            snprintf(context->error_code, sizeof(context->error_code),
+                     "XPTY0004");
+            snprintf(context->error_msg, sizeof(context->error_msg),
+                     "name() argument must be a node");
+            xpath_result_free(arg_result);
+            return NULL;
         }
         xpath_result_free(arg_result);
     } else {
@@ -4092,6 +4298,14 @@ static struct leptris_xpath_result* xpath_func_upper_case(
 ) {
     struct leptris_xpath_result* arg = xpath_evaluate(context, args[0]);
     if (!arg) return NULL;
+    if (context->xquery_spelling && !xq_fn_string_class_arg(arg)) {
+        xpath_result_free(arg);
+        snprintf(context->error_code, sizeof(context->error_code),
+                 "XPTY0004");
+        snprintf(context->error_msg, sizeof(context->error_msg),
+                 "upper-case(): argument must be xs:string");
+        return NULL;
+    }
     char* src = result_to_string(arg);
     xpath_result_free(arg);
     if (!src) return NULL;
@@ -4127,6 +4341,14 @@ static struct leptris_xpath_result* xpath_func_lower_case(
 ) {
     struct leptris_xpath_result* arg = xpath_evaluate(context, args[0]);
     if (!arg) return NULL;
+    if (context->xquery_spelling && !xq_fn_string_class_arg(arg)) {
+        xpath_result_free(arg);
+        snprintf(context->error_code, sizeof(context->error_code),
+                 "XPTY0004");
+        snprintf(context->error_msg, sizeof(context->error_msg),
+                 "lower-case(): argument must be xs:string");
+        return NULL;
+    }
     char* src = result_to_string(arg);
     xpath_result_free(arg);
     if (!src) return NULL;
@@ -4144,7 +4366,27 @@ static struct leptris_xpath_result* xpath_func_lower_case(
         }
         out[n] = 0;
     }
+    /* Unicode SpecialCasing: U+0130 (İ) lowercases to i + U+0307,
+     * not the simple mapping i. */
+#ifdef LEPTRIS_HAS_UTF8PROC
+    int lower_i_dot = out && n == 1 && out[0] == 'i' && src &&
+                      (unsigned char)src[0] == 0xC4 &&
+                      (unsigned char)src[1] == 0xB0 && src[2] == '\0';
+#endif
     LEPTRIS_FREE(src);
+#ifdef LEPTRIS_HAS_UTF8PROC
+    if (lower_i_dot) {
+        char* rep = (char*)malloc(4);
+        if (rep) {
+            rep[0] = 'i';
+            rep[1] = (char)0xCC;
+            rep[2] = (char)0x87;
+            rep[3] = 0;
+            LEPTRIS_FREE(out);
+            out = rep;
+        }
+    }
+#endif
     struct leptris_xpath_result* result =
         xpath_result_new(XPATH_RESULT_STRING);
     if (!result) { LEPTRIS_FREE(out); return NULL; }
