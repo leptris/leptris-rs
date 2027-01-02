@@ -80,6 +80,43 @@ typedef enum {
     LEPTRIS_XPATH_31 = 3    /* full 3.1 grammar */
 } LeptrisXPathVersion;
 
+/* Kind of one item in the typed result view
+ * (leptris_xpath_result_item_kind). */
+typedef enum {
+    LEPTRIS_XPATH_ITEM_NODE = 0,   /* real DOM or synthetic attribute/namespace node */
+    LEPTRIS_XPATH_ITEM_ATOMIC,     /* atomic value (typed or untyped) */
+    LEPTRIS_XPATH_ITEM_MAP,        /* XPath 3.1 map */
+    LEPTRIS_XPATH_ITEM_ARRAY,      /* XPath 3.1 array */
+    LEPTRIS_XPATH_ITEM_FUNCTION    /* function item (named/inline/partial/builtin) */
+} LeptrisXPathItemKind;
+
+/* Kind of an XPath 3.0/4.0 function item
+ * (leptris_xpath_function_kind). Appended — existing values keep
+ * their ABI numbers. */
+typedef enum {
+    LEPTRIS_XPATH_FN_NAMED = 0,    /* named function reference name#arity */
+    LEPTRIS_XPATH_FN_INLINE,       /* inline function / closure */
+    LEPTRIS_XPATH_FN_PARTIAL,      /* partial application (fn:partial-apply or ? hole) */
+    LEPTRIS_XPATH_FN_BUILTIN       /* builtin closure (e.g. fn:parse-csv()?get) */
+} LeptrisXPathFunctionKind;
+
+/* Evaluation options for leptris_xpath_eval_with_options (append-only
+ * ABI: pass struct_size = sizeof(LeptrisXPathEvalOptions)).
+ *
+ * Injected clock (moxml #136): when has_clock is set, the XPath
+ * current-dateTime() / current-date() / current-time() functions and
+ * fn:implicit-timezone() read this instant and offset instead of the
+ * system clock. Without has_clock the engine keeps its default
+ * (system UTC clock, implicit timezone PT0S). */
+typedef struct LeptrisXPathEvalOptions {
+    size_t struct_size;          /* sizeof(LeptrisXPathEvalOptions) */
+    int has_clock;               /* 1 = injected clock below applies */
+    long long current_time;      /* seconds since 1970-01-01T00:00:00Z */
+    int has_timezone;            /* 1 = tz_offset_minutes applies */
+    int tz_offset_minutes;       /* offset from UTC, e.g. 120 = +02:00 */
+    unsigned flags;              /* reserved: 0 */
+} LeptrisXPathEvalOptions;
+
 /* ============================================================================
  * Node Kinds
  * ============================================================================ */
